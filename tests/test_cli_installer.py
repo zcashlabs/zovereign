@@ -118,7 +118,8 @@ class Installer(ReleaseFixture):
         self.assertFalse(self.profile.exists())
 
     def test_verified_wallet_asset(self):
-        for tool in ("ls", "cat", "tar"):
+        # GNU tar invokes gzip through the isolated PATH to read the wallet archive.
+        for tool in ("ls", "cat", "tar", "gzip"):
             (self.tools / tool).symlink_to(shutil.which(tool))
         dest = self.root / "wallet"
         dest.mkdir()
@@ -137,12 +138,14 @@ class Installer(ReleaseFixture):
             self.sign_fixture()
 
         archive(unsafe=True)
-        self.install("--wallet", self.tag, str(dest), success=False)
+        result = self.install("--wallet", self.tag, str(dest), success=False)
+        self.assertIn("Wallet bundle contains links or special files", result.stderr)
         self.assertEqual(list(dest.iterdir()), [])
         archive()
         good = asset.read_bytes()
         asset.write_bytes(b"tampered")
-        self.install("--wallet", self.tag, str(dest), success=False)
+        result = self.install("--wallet", self.tag, str(dest), success=False)
+        self.assertIn("SHA-256 mismatch", result.stderr)
         self.assertEqual(list(dest.iterdir()), [])
         asset.write_bytes(good)
         self.install("--wallet", self.tag, str(dest))
