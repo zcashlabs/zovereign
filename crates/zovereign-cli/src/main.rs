@@ -15,7 +15,9 @@ use zovereign_core::{
     startup, Manager, StateStore,
 };
 
+mod connect;
 mod self_update;
+mod wallet;
 
 // Shared by Clap's explicit setup and the command-free first-run path.
 const DEFAULT_CONTAINER: &str = "zovereign";
@@ -52,6 +54,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Create or inspect a private local wallet (Linux).
+    Wallet(wallet::Wallet),
     /// Install and start the node and lightwalletd; downloads begin after checks.
     #[command(visible_alias = "up")]
     Setup {
@@ -93,7 +97,8 @@ enum Commands {
         #[arg(long, default_value_t = 100)]
         tail: u32,
     },
-    Connect,
+    /// Connect a wallet on this computer or one private Tailscale device.
+    Connect(connect::Connect),
     Doctor,
     /// Safe targeted recovery. Databases are never deleted by this command.
     Repair {
@@ -307,6 +312,16 @@ fn run(cli: &Cli) -> Result<i32> {
     if cli.command.is_some() && (cli.health || cli.stats || cli.update) {
         bail!("Use a command or a --health/--stats/--update alias, not both");
     }
+    if let Some(Commands::Wallet(command)) = &cli.command {
+        print_value(&wallet::run(command)?, cli)?;
+        return Ok(0);
+    }
+    if let Some(Commands::Connect(options)) = &cli.command {
+        if let Some(url) = &options.test {
+            print_value(&connect::test(url)?, cli)?;
+            return Ok(0);
+        }
+    }
     let root = cli
         .config_dir
         .clone()
@@ -446,6 +461,7 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
         release_notice(m).ok();
     }
     let v = match command {
+        Commands::Wallet(command) => wallet::run(command)?,
         Commands::Check => m.preflight()?,
         Commands::Setup {
             image,
@@ -529,7 +545,7 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
             )?;
             return Ok(0);
         }
-        Commands::Connect => m.connect()?,
+        Commands::Connect(options) => connect::run(m, options, cli)?,
         Commands::Doctor => m.doctor()?,
         Commands::Repair { action } => {
             confirm(

@@ -415,6 +415,106 @@ impl Manager {
             json!({"bindings":i["HostConfig"]["PortBindings"]["9067/tcp"],"tls":e.contains_key("TLS_CERT"),"docker_context":c.context,"instructions":"Bindings are on the Docker host. For localhost access use a wallet supporting custom servers. For another device use a trusted tunnel or TLS; never expose plaintext gRPC publicly."}),
         )
     }
+    /// Discover the live loopback socket for a wallet on the Docker host.
+    ///
+    /// # Errors
+    /// Rejects remote contexts, routed networks, publicly published wallet/RPC ports,
+    /// native TLS backends, and installations without a live loopback mapping.
+    pub fn local_wallet_backend(&self) -> Result<std::net::SocketAddr> {
+        let c = self.config()?;
+        let contexts = self.docker.json(&s(&["context", "inspect", &c.context]))?;
+        if !contexts[0]["Endpoints"]["docker"]["Host"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("unix:///"))
+        {
+            bail!("Run guided connect on the Docker host using its local Unix socket context");
+        }
+        let i = self.installation(&c)?;
+        if i["State"]["Running"] != true {
+            bail!("Start your node before connecting a wallet");
+        }
+        if environment(&i)
+            .get("TLS_CERT")
+            .is_some_and(|cert| !cert.is_empty())
+        {
+            bail!("This installation already manages TLS. Use connect --test https://HOST:PORT with its certificate hostname");
+        }
+        let networks = i["NetworkSettings"]["Networks"]
+            .as_object()
+            .context("Cannot verify the node's Docker networks")?;
+        if networks.is_empty() {
+            bail!("Cannot verify an empty network configuration");
+        }
+        for attachment in networks.values() {
+            let id = attachment["NetworkID"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("Missing Docker network identity")?;
+            let network = self
+                .docker
+                .inspect("network", id)?
+                .context("Docker network disappeared")?;
+            let options = &network["Options"];
+            if network["Driver"] != "bridge"
+                || ["ipv4", "ipv6"].iter().any(|family| {
+                    options[format!("com.docker.network.bridge.gateway_mode_{family}")]
+                        .as_str()
+                        .is_some_and(|m| m != "nat")
+                })
+                || options["com.docker.network.bridge.trusted_host_interfaces"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            {
+                bail!("Guided connections require an ordinary NAT bridge without direct-routing overrides");
+            }
+        }
+        let ports = &i["NetworkSettings"]["Ports"];
+        let mut live = Vec::new();
+        for name in ["9067/tcp", "8232/tcp"] {
+            for bindings in [&i["HostConfig"]["PortBindings"][name], &ports[name]] {
+                if bindings.is_null() {
+                    continue;
+                }
+                for bind in bindings
+                    .as_array()
+                    .context("Invalid Docker port bindings")?
+                {
+                    let ip: std::net::IpAddr = bind["HostIp"]
+                        .as_str()
+                        .context("Missing bind address")?
+                        .parse()
+                        .context("Wallet and RPC ports must have explicit loopback addresses")?;
+                    if !ip.is_loopback() {
+                        bail!("Wallet and RPC ports must be bound exclusively to loopback");
+                    }
+                }
+            }
+        }
+        for bind in ports["9067/tcp"]
+            .as_array()
+            .context("No live wallet port binding")?
+        {
+            let ip = bind["HostIp"]
+                .as_str()
+                .context("Missing wallet address")?
+                .parse()
+                .context("Invalid wallet address")?;
+            let port: u16 = bind["HostPort"]
+                .as_str()
+                .context("Missing wallet port")?
+                .parse()
+                .context("Invalid wallet port")?;
+            if port != 0 {
+                live.push(std::net::SocketAddr::new(ip, port));
+            }
+        }
+        live.sort_by_key(|addr| !addr.is_ipv4());
+        live.into_iter()
+            .next()
+            .context("No usable published wallet port")
+            .map_err(Into::into)
+    }
+
     /// Collect actionable observations without modifying services or databases.
     ///
     /// # Errors

@@ -68,7 +68,7 @@ zv --health
 zv stats
 zv --stats
 zv logs --tail 50
-zv connect
+zv --json connect
 zv doctor
 zv --json status
 ```

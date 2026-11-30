@@ -20,6 +20,10 @@ def finish(value=None, error=None):
 def find(name):
     return next((c for c in s['containers'].values() if c['Id'] == name or c['Name'].lstrip('/') == name), None)
 if a == ['context','show']: finish('fake-vm')
+if a[:2] == ['context', 'inspect']:
+    finish([{'Endpoints': {'docker': {'Host': s.get('socket', 'unix:///var/run/docker.sock')}}}])
+if a[:2] == ['network', 'inspect']:
+    finish([{'Driver': s.get('network_driver', 'bridge'), 'Options': s.get('network_options', {})}])
 if a[0] == 'info': finish({'ID':s.get('engine','vm-1'),'OSType':'linux','Architecture':s.get('arch','aarch64'),'NCPU':4,'MemTotal':s.get('memory',16*1024**3)})
 if a[:2] == ['container','inspect']:
     if s.get('inspect_errors', {}).get('container'): finish(error=s['inspect_errors']['container'])
