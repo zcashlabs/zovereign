@@ -80,11 +80,12 @@ locally built or preloaded image, explicitly select local mode:
 
 Local mode never pulls and fails if the image is missing from the selected
 engine. Both modes enforce the same version and capacity checks. Setup and
-adoption currently support Zakura `1.8.7`, database major `30` and lightwalletd
+adoption currently support Zakura `1.9.0`, database major `32` and lightwalletd
 `v0.6.0`; other or incomplete version tuples are rejected. Update this policy
 alongside the bundled image after reviewing compatibility. The runtime validates
 Mainnet/archive mode and snapshot compatibility before serving compact blocks.
-Adoption preserves the existing container and never refreshes its image.
+Adoption preserves the existing container and never refreshes its image. For a
+format-30 installation, see the [upgrade options and current CLI limits](single-container.md#upgrading-to-the-format-32-archive).
 
 After setup, `status --watch` follows snapshot progress and live node checkpoints.
 If your runtime image predates structured status, use `logs` and `health` to

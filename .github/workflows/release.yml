@@ -152,10 +152,10 @@ jobs:
 
           Follow the [startup and deployment guide]({server}/{repo}/blob/{version}/docs/single-container.md) to run the image with a persistent data volume.
 
-          - Zakura 1.8.7, mainnet archive database major 30.
+          - Zakura 1.9.0, mainnet archive database major 32.
           - lightwalletd v0.6.0, connected to the bundled node's private RPC.
           - Bootstrap, lifecycle and bundled-binary tests run natively on both architectures.
-          - Full mainnet restore has been verified on Linux AMD64. ARM64 and Docker Desktop full-mainnet validation is still pending.
+          - Previous full mainnet acceptance on Linux AMD64 used Zakura 1.8.7. Full mainnet acceptance for 1.9.0 is pending.
 
           {cli}
 

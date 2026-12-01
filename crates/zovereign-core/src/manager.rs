@@ -11,8 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// The published image selected by setup unless the caller chooses another.
 pub const DEFAULT_IMAGE: &str = "ghcr.io/zcashlabs/zovereign:latest";
 // Keep this approved runtime contract aligned with the root Dockerfile.
-const SUPPORTED_ZAKURA_VERSION: &str = "1.8.7";
-const SUPPORTED_DATABASE_MAJOR: &str = "30";
+const SUPPORTED_ZAKURA_VERSION: &str = "1.9.0";
+const SUPPORTED_DATABASE_MAJOR: &str = "32";
 const SUPPORTED_LIGHTWALLETD_VERSION: &str = "v0.6.0";
 const STATUS_SCRIPT: &str = "import json,pathlib,sys; sys.path.insert(0,'/opt/zovereign'); import stack; print(json.dumps(stack.status(pathlib.Path('/data'))) if hasattr(stack,'status') else json.dumps({'phase':'unknown','message':'This image predates structured status; use logs.'}))";
 const CAPACITY_SCRIPT: &str = "import json,shutil,pathlib,platform; d=shutil.disk_usage('/data'); c=pathlib.Path('/proc/cpuinfo').read_text(); print(json.dumps({'free_bytes':d.free,'total_bytes':d.total,'cpu_compatible':platform.machine() not in ('x86_64','amd64') or all(any(x==f for x in c.split()) for f in ('bmi2','adx'))}))";
@@ -968,7 +968,7 @@ pub(crate) fn recreate_args(
 mod tests {
     use super::*;
     fn image() -> Value {
-        json!({"Config":{"Env":["ZAKURA_VERSION=1.8.7","ZAKURA_DB_MAJOR=30","LIGHTWALLETD_VERSION=v0.6.0","DATA_DIR=/data"],"Entrypoint":["/usr/bin/tini","--","python3","/opt/zovereign/stack.py"],"Cmd":["run"]}})
+        json!({"Config":{"Env":["ZAKURA_VERSION=1.9.0","ZAKURA_DB_MAJOR=32","LIGHTWALLETD_VERSION=v0.6.0","DATA_DIR=/data"],"Entrypoint":["/usr/bin/tini","--","python3","/opt/zovereign/stack.py"],"Cmd":["run"]}})
     }
     fn container() -> Value {
         let mut i = image();
@@ -994,7 +994,7 @@ mod tests {
         ] {
             assert!(args.contains(&expected.to_string()), "{expected}");
         }
-        assert!(!args.contains(&"ZAKURA_DB_MAJOR=30".into()));
+        assert!(!args.contains(&"ZAKURA_DB_MAJOR=32".into()));
     }
     #[test]
     fn update_uses_new_image_provenance_and_keeps_user_labels() {

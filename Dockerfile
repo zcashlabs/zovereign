@@ -14,7 +14,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       -ldflags="-X github.com/zcash/lightwalletd/common.Version=v0.6.0 -X github.com/zcash/lightwalletd/common.GitCommit=e7436d2adb9ab5828eb8a27de534e16218841fc2" \
       -o /usr/local/bin/lightwalletd .
 FROM fullstorydev/grpcurl:v1.9.3@sha256:085e183ca334eb4e81ca81ee12cbb2b2737505d1d77f5e33dabc5d066593d998 AS grpcurl
-FROM zakuracore/zakura:1.8.7@sha256:6004f49d81fe07cce40d2e96d9f66fdff6fffcb5971e11070fb2f8007087933d
+FROM zakuracore/zakura:1.9.0@sha256:b866f34987aac997fcce522a91a6ab11cf92c8e5075cf64f222c648344c4d20e
 
 USER root
 RUN apt-get update \
@@ -26,8 +26,8 @@ COPY docker/stack.py /opt/zovereign/stack.py
 RUN zakurad --version && lightwalletd version && grpcurl --version
 
 ENV DATA_DIR=/data \
-    ZAKURA_VERSION=1.8.7 \
-    ZAKURA_DB_MAJOR=30 \
+    ZAKURA_VERSION=1.9.0 \
+    ZAKURA_DB_MAJOR=32 \
     LIGHTWALLETD_VERSION=v0.6.0 \
     PYTHONUNBUFFERED=1
 WORKDIR /opt/zovereign
