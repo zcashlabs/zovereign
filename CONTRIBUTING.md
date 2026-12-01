@@ -5,6 +5,34 @@ container. The [deployment guide](docs/single-container.md) describes startup,
 on-disk state, failure recovery, and the trust boundary. Read [AGENTS.md](AGENTS.md)
 before changing the runtime.
 
+## Host CLI
+
+See [the CLI guide](docs/cli.md) for architecture, commands and platform limits.
+Run `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+`cargo test --workspace --locked`, `cargo build --locked`, then
+`python3 -m unittest discover -s tests -p 'test_cli_*.py' -v`. The default suite
+uses a fake Docker boundary and skips opt-in engine tests. Self-update tests need
+a versioned build, because source builds never update themselves:
+
+```bash
+ZOVEREIGN_RELEASE_VERSION=0.0.0 cargo build --release --locked --bin zovereign
+ZOVEREIGN_TEST_BINARY="$PWD/target/release/zovereign" python3 tests/test_cli_self_update.py -v
+```
+
+ With an existing
+Docker engine running, also run:
+
+```bash
+ZOVEREIGN_DOCKER_INTEGRATION=1 python3 tests/test_cli_docker.py -v
+```
+
+This builds tiny fixture images and exercises the real Docker CLI, isolated
+containers and persistent volumes without downloading blockchain data. It uses
+your current context; set `ZOVEREIGN_DOCKER_CONTEXT` to choose another. See
+[the CLI verification guide](docs/cli.md#real-docker-management-integration)
+for platform-neutral commands, coverage and cleanup. Linux amd64/arm64 CI runs these tests too.
+Full-runtime, VM reboot and mainnet acceptance remain separate release gates.
+
 ## Build and test without a blockchain download
 
 Use a Linux amd64 or arm64 Docker host. From the repository root:
@@ -81,6 +109,21 @@ Only the publish job has registry write permission. Publication uses the
 workflow's `GITHUB_TOKEN`; no registry password is required in repository
 secrets. Forks use their own repository namespace.
 
+Every Monday at 00:00 UTC, the same workflow rebuilds `main` with the Docker
+layer cache disabled so the runtime package installation runs again. The build
+uses the upstream versions and digests pinned in the Dockerfile. After both
+native test jobs pass, it publishes `weekly-YYYY-MM-DD` (UTC) and promotes
+that image to `latest` after verifying both platforms in the manifest. The
+weekly build uses its own tag so it can refresh the same source revision
+without overwriting its commit tag. If `main` advances before the scheduled
+publish step, that run skips publication. Numbered releases still use the
+manual Release workflow below.
+
+To rehearse the uncached build and both runtime test suites on your Docker
+engine, run `bash scripts/test-weekly-image.sh`. To select a remote engine,
+pass its named Docker context as the argument. The script reports the tested
+platform and the local `zovereign:weekly-test-*` image tag.
+
 Zakura and grpcurl use pinned multi-platform upstream images. The upstream
 lightwalletd v0.6.0 image is amd64-only, so both architectures compile the same
 commit (`e7436d2adb9ab5828eb8a27de534e16218841fc2`) with Go 1.27.3. The Dockerfile
@@ -107,7 +150,13 @@ gh workflow run release.yml --ref main -f version=v0.1.0
 
 The workflow validates the version, calls the complete native build/test and
 publication pipeline, tags that tested multi-platform image with the version,
-then creates the Git tag and published GitHub Release with installation notes.
+and reuses the CLI test matrix to build and exercise four native release binaries.
+The publish job signs their versioned checksum manifest with Sigstore using the
+release workflow's GitHub OIDC identity. It verifies the signature and digests
+before publishing the manifest, signature bundle, and four binaries
+as release assets. The installer pins the Cosign bootstrap binary digests for
+all four platforms in `scripts/install-cli.sh`. Update those digests together
+with the verifier version and the release workflow's Cosign version.
 Choose a new version for each release. A failed build or test prevents the
 GitHub Release from being created. The release's Docker tag and source tag
 refer to the same commit. The GitHub release archives contain source code;

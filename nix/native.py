@@ -23,7 +23,7 @@ def configure_environment():
     os.environ["DATA_DIR"] = str(Path(os.environ["DATA_DIR"]).expanduser().resolve())
     os.environ.setdefault("GRPC_BIND_ADDR", "127.0.0.1:9067")
     # Compatibility metadata describes the packaged binaries, not user config.
-    os.environ.update(ZAKURA_VERSION="1.8.7", ZAKURA_DB_MAJOR="30", LIGHTWALLETD_VERSION="v0.6.0")
+    os.environ.update(ZAKURA_VERSION="1.9.0", ZAKURA_DB_MAJOR="32", LIGHTWALLETD_VERSION="v0.6.0")
 
 
 def main():

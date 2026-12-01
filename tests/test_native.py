@@ -51,10 +51,11 @@ class NativeTests(unittest.TestCase):
             self.assertFalse(data.exists())
 
     def test_binary_metadata_is_pinned_and_runtime_settings_are_retained(self):
-        with patch.dict(os.environ, {"ZAKURA_DB_MAJOR": "999", "LIGHTWALLETD_VERSION": "other",
+        with patch.dict(os.environ, {"ZAKURA_VERSION": "other", "ZAKURA_DB_MAJOR": "999", "LIGHTWALLETD_VERSION": "other",
                                      "DOWNLOAD_WORKERS": "6", "GRPC_BIND_ADDR": "0.0.0.0:19067"}):
             native.configure_environment()
-            self.assertEqual(os.environ["ZAKURA_DB_MAJOR"], "30")
+            self.assertEqual(os.environ["ZAKURA_VERSION"], "1.9.0")
+            self.assertEqual(os.environ["ZAKURA_DB_MAJOR"], "32")
             self.assertEqual(os.environ["LIGHTWALLETD_VERSION"], "v0.6.0")
             self.assertEqual(os.environ["DOWNLOAD_WORKERS"], "6")
             self.assertEqual(os.environ["GRPC_BIND_ADDR"], "0.0.0.0:19067")
@@ -99,17 +100,18 @@ class NativeTests(unittest.TestCase):
                     stack.grpc_bind_address()
 
     def test_process_group_signal_races_only_ignore_exited_children(self):
-        for error in (ProcessLookupError, PermissionError):
-            with self.subTest(error=error):
-                child = Mock(pid=123)
-                child.poll.return_value = None
-                with patch.object(stack.os, "killpg", side_effect=error):
-                    stack.stop(child, grace=5)
-                self.assertEqual([call.kwargs["timeout"] for call in child.wait.call_args_list], [1, 5])
-                child.wait.side_effect = subprocess.TimeoutExpired("child", 1)
-                with patch.object(stack.os, "killpg", side_effect=error):
-                    with self.assertRaises(error):
-                        stack.signal_group(child, signal.SIGTERM)
+        for platform, timeout in (("linux", 0.1), ("darwin", 1)):
+            for error in (ProcessLookupError, PermissionError):
+                with self.subTest(platform=platform, error=error), patch.object(stack.sys, "platform", platform):
+                    child = Mock(pid=123)
+                    child.poll.return_value = None
+                    with patch.object(stack.os, "killpg", side_effect=error):
+                        stack.stop(child, grace=5)
+                    self.assertEqual([call.kwargs["timeout"] for call in child.wait.call_args_list], [timeout, 5])
+                    child.wait.side_effect = subprocess.TimeoutExpired("child", timeout)
+                    with patch.object(stack.os, "killpg", side_effect=error):
+                        with self.assertRaises(error):
+                            stack.signal_group(child, signal.SIGTERM)
 
     def test_native_lifecycle_uses_current_user_loopback_and_preserves_data(self):
         with tempfile.TemporaryDirectory() as temporary, test_stack.publisher() as server:
@@ -121,6 +123,19 @@ class NativeTests(unittest.TestCase):
                 path = binaries / name
                 path.write_text(test_stack.FAKE_SERVICE)
                 path.chmod(0o755)
+            grpcurl = binaries / "grpcurl"
+            grpcurl.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "assert sys.argv[-2] == '127.0.0.1:9067'\n"
+                "if sys.argv[-1].endswith('/GetBlock'):\n"
+                "    assert json.loads(sys.argv[sys.argv.index('-d') + 1]) == {'height': 99}\n"
+                "    print(json.dumps({'height': 99}))\n"
+                "else:\n"
+                "    assert sys.argv[-1].endswith('/GetLightdInfo')\n"
+                "    print(json.dumps({'chainName': 'main'}))\n"
+            )
+            grpcurl.chmod(0o755)
             data = base / "persistent chain data"
             env = {**os.environ, "PATH": str(binaries) + ":" + os.environ["PATH"], "DATA_DIR": str(data),
                    "PYTHONPATH": str(test_stack.MODULE.parent),
@@ -153,6 +168,18 @@ class NativeTests(unittest.TestCase):
                     self.assertTrue(all(e["uid"] == os.getuid() for e in started))
                     self.assertEqual(started[0]["rpc"], "127.0.0.1:8232")
                     self.assertIn("--grpc-bind-addr=127.0.0.1:9067", started[1]["args"])
+                    marker = json.loads((data / "zakura" / ".bootstrap.json").read_text())
+                    self.assertEqual((marker["zakura_version"], marker["db_major"]), ("1.9.0", 32))
+                    self.assertTrue((data / "zakura" / "state/v32/mainnet/CURRENT").is_file())
+
+                    def reports_ready():
+                        status_path = data / "status.json"
+                        if not status_path.is_file():
+                            return False
+                        status = json.loads(status_path.read_text())
+                        return status.get("phase") == "ready" and status.get("compact_block_height") == 99
+
+                    wait_for(reports_ready)
                     second = subprocess.run(command, env=env, capture_output=True, timeout=10)
                     self.assertEqual(second.returncode, 1)
                     self.assertIn(b"Another stack", second.stdout)
@@ -172,6 +199,30 @@ class NativeTests(unittest.TestCase):
                     if process.poll() is None:
                         process.terminate()
                         process.wait(timeout=15)
+
+    def test_native_leaves_format_30_data_and_provenance_intact(self):
+        with tempfile.TemporaryDirectory() as temporary, test_stack.publisher() as server:
+            data = Path(temporary)
+            database = data / "zakura" / "state/v30/mainnet"
+            database.mkdir(parents=True)
+            existing = database / "CURRENT"
+            existing.write_bytes(b"existing database")
+            marker_path = data / "zakura" / ".bootstrap.json"
+            marker = {"network": "mainnet", "snapshot_kind": "archive", "height": 100,
+                      "zakura_version": "1.8.7", "db_major": 30, "size": 1,
+                      "sha256": "0" * 64, "url": server["url"] + "/old.tar.zst"}
+            marker_path.write_text(json.dumps(marker))
+            original_marker = marker_path.read_bytes()
+            env = {**os.environ, "DATA_DIR": str(data), "PYTHONPATH": str(test_stack.MODULE.parent),
+                   "ZAKURA_SNAPSHOT_MANIFEST": server["url"] + "/node.json"}
+            result = subprocess.run([sys.executable, str(NATIVE_MODULE)], env=env,
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b"supported database major", result.stdout)
+            self.assertEqual(existing.read_bytes(), b"existing database")
+            self.assertEqual(marker_path.read_bytes(), original_marker)
+            self.assertFalse((data / "zakura" / "state/v32").exists())
+            self.assertEqual(server["requests"], [])
 
     def test_real_lightwalletd_logs_as_current_user(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -197,7 +248,7 @@ finally:
 
 
 if __name__ == "__main__":
-    for binary, args, version in (("zakurad", ["--version"], "1.8.7"),
+    for binary, args, version in (("zakurad", ["--version"], "1.9.0"),
                                   ("lightwalletd", ["version"], "v0.6.0"),
                                   ("grpcurl", ["--version"], "1.9.")):
         if not shutil.which(binary):

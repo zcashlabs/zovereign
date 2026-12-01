@@ -2,13 +2,30 @@
 
 ## Project
 
-Zovereign provides a multi-platform Linux amd64/arm64 Docker image containing Zakura 1.8.7
-(archive database major 30), lightwalletd v0.6.0, and a Python bootstrap and
+Zovereign provides a multi-platform Linux amd64/arm64 Docker image containing Zakura 1.9.0
+(archive database major 32), lightwalletd v0.6.0, and a Python bootstrap and
 supervision process. It restores published mainnet snapshots, then serves
 lightwalletd against the bundled node's private RPC. Read README.md,
 CONTRIBUTING.md, and docs/single-container.md first.
 
 ## Code map
+
+- `crates/zovereign-core`: shared host management; never remove data volumes.
+- `crates/zovereign-cli`: terminal commands and prompts; keep `--json` usable.
+  `src/self_update.rs` compiles in `scripts/install-cli.sh`, so CLI self-update
+  reuses the release signature checks. Keep the installer usable both ways.
+- `docs/cli.md`: host CLI commands, platform limits and pending VM acceptance.
+- `tests/test_cli_workflows.py`: fast workflows against a fake Docker boundary.
+- `tests/test_cli_installer.py` and `tests/test_cli_self_update.py`: installer and
+  self-update against a local release fixture in `tests/cli_test_support.py`.
+  Self-update tests need `ZOVEREIGN_TEST_BINARY` set to a versioned release build.
+- `tests/test_cli_docker.py` and `tests/docker_fixture/`: opt-in real Docker
+  lifecycle tests; small HTTP fixtures, no Zcash data. Pin the selected context
+  and remove only this test run's labelled resources, never deployment volumes.
+- Keep public CLI/test commands independent of a Docker provider and user path.
+  Discover/select a context, preserve its identity, and keep platform startup
+  adapters separate from shared lifecycle operations. Both service formats must
+  preserve the installer's Docker environment; test nondefault executable/config paths.
 
 - `docker/stack.py`: snapshot selection, range download, checksum verification,
   staged extraction, privilege dropping, supervision, and health probes.
@@ -94,3 +111,12 @@ when upgrading. Never commit credentials, `.env`, node databases, downloaded
 archives, Terraform state, or raw private deployment reports. Keep the Docker
 context allowlist narrow. Public registry visibility requires verification;
 do not advertise anonymous pulls before they work.
+
+## Rust management code
+
+Use the installed BeautifulRust `rust-best-practices` and `rust-review` skills
+when available. Workspace lints enforce selected rules: no production unwraps,
+explicit shared operation modes, documented errors and safe-code explanations.
+Keep CLI presentation in the CLI crate and shared lifecycle operations reusable.
+Run `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`,
+`cargo test --workspace --locked` and `cargo doc --workspace --no-deps --locked`.

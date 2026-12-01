@@ -2,14 +2,14 @@
 
 rustPlatform.buildRustPackage {
   pname = "zakura";
-  version = "1.8.7";
+  version = "1.9.0";
 
   src = fetchurl {
-    name = "zakura-1.8.7.tar.gz";
-    url = "https://codeload.github.com/zakura-core/zakura/tar.gz/1b2418c151a184f2a83cc161ddbbd6c017b5675b";
-    hash = "sha256-XNC9NebtBaFUAiMHVK/ICf8clJQ2xHqeR9eydRcHBY0=";
+    name = "zakura-1.9.0.tar.gz";
+    url = "https://codeload.github.com/zakura-core/zakura/tar.gz/78aecf4bb194228c1c6c636383ce4ca105e4a090";
+    hash = "sha256-X92kM2ipjKFyYBqSUErCz0pohWIfhno3vDaT4LdRKPo=";
   };
-  cargoHash = "sha256-iLdiayHcfDBYhemZxMEQ4Uj8pBv9MMHpkd3Fb8WZYvQ=";
+  cargoHash = "sha256-E1pnERxY9bAMrYl2HqywpHklEydPpRIQsJnzxmAjdhw=";
 
   cargoBuildFlags = [ "--package" "zakura" "--bin" "zakurad" ];
   buildFeatures = lib.optional stdenv.hostPlatform.isx86_64 "portable";

@@ -21,7 +21,7 @@ import unittest
 from unittest.mock import patch
 
 
-MODULE = Path(os.environ.get("STACK_MODULE", Path(__file__).resolve().parents[1] / "docker/stack.py"))
+MODULE = Path(os.environ.get("STACK_MODULE") or Path(__file__).resolve().parents[1] / "docker/stack.py")
 spec = importlib.util.spec_from_file_location("stack", MODULE)
 stack = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(stack)
@@ -95,12 +95,14 @@ def publisher():
 
 
 def fixtures(server):
-    node = archive({"state/v30/mainnet/CURRENT": b"MANIFEST-000001\n",
-                    "state/v30/mainnet/MANIFEST-000001": b"manifest",
-                    "state/v30/mainnet/000001.sst": os.urandom(8192)})
+    node = archive({"state/v32/mainnet/CURRENT": b"MANIFEST-000001\n",
+                    "state/v32/mainnet/MANIFEST-000001": b"manifest",
+                    "state/v32/mainnet/000001.sst": os.urandom(8192),
+                    **{f"state/v32/mainnet/static_files/static_file_transactions_1_499999{ext}": b"fixture"
+                       for ext in ("", ".conf", ".off", ".blk", ".sum")}})
     light = archive({"./db/main/blocks": os.urandom(8192), "./db/main/lengths": b"lengths"})
-    node_info = {"network": "mainnet", "snapshot_kind": "archive", "roles": ["latest"],
-                 "zakura_version": "1.8.7", "db_major": 30, "size_bytes": len(node),
+    node_info = {"network": "mainnet", "snapshot_kind": "archive", "roles": ["latest"], "height": 100,
+                 "zakura_version": "1.9.0", "db_major": 32, "size_bytes": len(node),
                  "sha256": hashlib.sha256(node).hexdigest(), "url": server["url"] + "/node.tar.zst"}
     light_info = {"format_version": 1, "network": "mainnet", "lightwalletd_version": "v0.6.0",
                   "size": len(light), "sha256": hashlib.sha256(light).hexdigest(),
@@ -118,6 +120,146 @@ class BootstrapTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_selects_highest_compatible_archive_from_mixed_catalog(self):
+        with publisher() as server:
+            fixtures(server)
+            item = json.loads(server["files"]["/node.json"])[0]
+            older = {**item, "roles": ["monthly"], "height": "9",
+                     "url": server["url"] + "/older.tar.zst"}
+            newest = {**item, "roles": ["daily"], "height": "100"}
+            incompatible = {**item, "db_major": 31, "zakura_version": "1.8.9", "height": 200}
+            other_network = {**item, "network": "testnet", "height": 300}
+            pruned = {**item, "snapshot_kind": "pruned", "height": 400}
+            server["files"]["/node.json"] = json.dumps(
+                [older, incompatible, None, newest, other_network, pruned]).encode()
+
+            selected = stack.choose_snapshot("zakura", server["url"] + "/node.json")
+
+            self.assertEqual(selected["url"], newest["url"])
+            self.assertEqual(selected["height"], newest["height"])
+            self.assertEqual(selected["manifest_url"], server["url"] + "/node.json")
+            self.assertEqual(server["requests"], [("/node.json", None)])
+
+    def test_bootstrap_restores_compatible_fallback_and_reuses_it_offline(self):
+        with publisher() as server:
+            fixtures(server)
+            item = json.loads(server["files"]["/node.json"])[0]
+            compatible = {**item, "roles": ["daily"], "zakura_version": "1.9.0-rc2"}
+            incompatible = {**item, "db_major": 31, "zakura_version": "1.8.9", "height": 200,
+                            "url": server["url"] + "/incompatible.tar.zst"}
+            server["files"]["/node.json"] = json.dumps([incompatible, compatible]).encode()
+
+            stack.bootstrap("zakura", self.root, server["url"] + "/node.json", 2048, 0)
+
+            marker = json.loads((self.root / "zakura/.bootstrap.json").read_text())
+            self.assertEqual(marker["url"], compatible["url"])
+            self.assertEqual(marker["zakura_version"], "1.9.0-rc2")
+            self.assertEqual(marker["db_major"], 32)
+            self.assertTrue(stack.valid_database("zakura", self.root / "zakura"))
+            self.assertFalse(any(path == "/incompatible.tar.zst" for path, _ in server["requests"]))
+
+            requests = list(server["requests"])
+            server["fail"] = True
+            stack.bootstrap("zakura", self.root, server["url"] + "/node.json", 2048, 0)
+            self.assertEqual(server["requests"], requests)
+
+    def test_reuse_requires_v32_static_transaction_files(self):
+        with publisher() as server:
+            fixtures(server)
+            url = server["url"] + "/node.json"
+            stack.bootstrap("zakura", self.root, url, 65536, 0)
+            segment = self.root / "zakura/state/v32/mainnet/static_files/static_file_transactions_1_499999"
+            segment.unlink()
+            server["requests"].clear()
+            with self.assertRaisesRegex(stack.StackError, "incomplete"):
+                stack.bootstrap("zakura", self.root, url, 65536, 0)
+            self.assertTrue(segment.with_suffix(".off").is_file())
+            self.assertEqual(server["requests"], [])
+
+    def test_archive_requires_a_complete_first_transaction_segment(self):
+        with publisher() as server:
+            fixtures(server)
+            stack.bootstrap("zakura", self.root, server["url"] + "/node.json", 65536, 0)
+
+        node = self.root / "zakura"
+        files = node / "state/v32/mainnet/static_files"
+        first = files / "static_file_transactions_1_499999"
+        later = files / "static_file_transactions_500000_999999"
+        extensions = ("", ".conf", ".off", ".blk", ".sum")
+        for ext in extensions:
+            later.with_suffix(ext).write_bytes(b"fixture")
+        for ext in extensions:
+            with self.subTest(missing=ext):
+                part = first.with_suffix(ext)
+                data = part.read_bytes()
+                part.unlink()
+                self.assertFalse(stack.valid_database("zakura", node))
+                part.write_bytes(data)
+
+        for ext in extensions:
+            first.with_suffix(ext).rename(files / f"static_file_transactions_0_499999{ext}")
+        self.assertTrue(stack.valid_database("zakura", node))
+
+    def test_legacy_installation_is_preserved(self):
+        with publisher() as server:
+            fixtures(server)
+            url = server["url"] + "/node.json"
+            item = stack.choose_snapshot("zakura", url)
+            target = self.root / "zakura"
+            old_db = target / "state/v30/mainnet"
+            old_db.mkdir(parents=True)
+            (old_db / "CURRENT").write_text("MANIFEST-000001")
+            marker = target / ".bootstrap.json"
+            stack.write_json(marker, {**item, "db_major": 30, "zakura_version": "1.8.7"})
+            original = marker.read_bytes()
+            server["requests"].clear()
+            with self.assertRaisesRegex(stack.StackError, "database major"):
+                stack.bootstrap("zakura", self.root, url, 65536, 0)
+            self.assertEqual(marker.read_bytes(), original)
+            self.assertEqual((old_db / "CURRENT").read_text(), "MANIFEST-000001")
+            self.assertEqual(server["requests"], [])
+
+    def test_no_compatible_archive_fails_before_pinning_or_downloading(self):
+        with publisher() as server:
+            fixtures(server)
+            item = json.loads(server["files"]["/node.json"])[0]
+            server["files"]["/node.json"] = json.dumps([
+                {**item, "db_major": 31},
+                {**item, "network": "testnet"},
+                {**item, "snapshot_kind": "pruned"},
+                None,
+            ]).encode()
+
+            with self.assertRaisesRegex(stack.StackError, "No compatible mainnet archive.*database major 32"):
+                stack.bootstrap("zakura", self.root, server["url"] + "/node.json", 2048, 0)
+
+            self.assertEqual(server["requests"], [("/node.json", None)])
+            self.assertFalse((self.root / "bootstrap/zakura.json").exists())
+            self.assertFalse((self.root / "bootstrap/zakura.tar.zst.part").exists())
+            self.assertFalse((self.root / "zakura").exists())
+
+    def test_selected_compatible_archive_still_requires_valid_metadata(self):
+        with publisher() as server:
+            fixtures(server)
+            item = json.loads(server["files"]["/node.json"])[0]
+            older = {**item, "roles": ["monthly"], "height": 90}
+            for field, value, error in (
+                ("height", None, "snapshot height"),
+                ("height", -1, "snapshot height"),
+                ("height", True, "snapshot height"),
+                ("height", "invalid", "snapshot height"),
+                ("sha256", "invalid", "SHA-256"),
+                ("url", "file:///tmp/snapshot", "HTTP or HTTPS"),
+                ("size_bytes", 0, "snapshot size"),
+            ):
+                with self.subTest(field=field, value=value):
+                    invalid = {**item, "roles": ["daily"], field: value}
+                    server["files"]["/node.json"] = json.dumps([older, invalid]).encode()
+                    with self.assertRaisesRegex(stack.StackError, error):
+                        stack.choose_snapshot("zakura", server["url"] + "/node.json")
+
+            self.assertTrue(all(path == "/node.json" for path, _ in server["requests"]))
 
     def test_both_snapshots_restore_and_restart_offline(self):
         with publisher() as server:
@@ -310,7 +452,7 @@ class RealBinaryTests(unittest.TestCase):
             config = root / "offline.toml"
             config.write_text("[network]\ninitial_mainnet_peers = []\n")
             output_path = root / "node.log"
-            with patch.dict(os.environ, {"ZAKURA_DB_MAJOR": "30", "ZAKURA_VERSION": "1.8.7", "ZAKURA_SNAPSHOT_MANIFEST": "http://example.invalid/snapshots.json"}):
+            with patch.dict(os.environ, {"ZAKURA_DB_MAJOR": "32", "ZAKURA_VERSION": "1.9.0", "ZAKURA_SNAPSHOT_MANIFEST": "http://example.invalid/snapshots.json"}):
                 env = stack.zakura_environment(root)
             with output_path.open("w") as output:
                 process = subprocess.Popen(["zakurad", "--config", str(config), "start"], env=env,
