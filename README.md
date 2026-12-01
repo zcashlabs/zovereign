@@ -62,8 +62,8 @@ the Linux image through Docker Desktop; on Windows, use Linux containers and
 run the commands in WSL 2. Allocate the resources above to Docker's VM.
 
 CI builds and runs fixture and bundled-binary tests on both architectures.
-A complete mainnet restore has been verified on Linux amd64; full-mainnet
-validation on ARM64 and Docker Desktop is still pending.
+The previous Linux amd64 full-mainnet restore used Zakura 1.8.7. Full-mainnet
+acceptance for the 1.9.0 image is pending.
 
 ## Run the published image directly
 
@@ -156,12 +156,16 @@ run `docker compose up -d --build` to apply changes.
 - [Snapshot creation and publishing](docs/snapshot-publishing.md): maintain the
   publisher or restore standalone lightwalletd against an existing RPC server.
 
-This image bundles Zakura **1.8.7** (archive database major **30**) and
+This image bundles Zakura **1.9.0** (archive database major **32**) and
 lightwalletd **v0.6.0**. Base images are pinned by digest; lightwalletd is built
-from a fixed upstream commit with a verified source archive checksum. It passed 16
+from a fixed upstream commit with a verified source archive checksum. The previous 1.8.7 image passed 16
 bootstrap and lifecycle tests and a complete mainnet restore on a clean Linux
 VPS on 14 November 2026. lightwalletd loaded **3,571,794 cached blocks**, served
 blocks near the bundled node's tip, and restarted without downloading again.
+
+Zakura can migrate an existing format-30 archive on the same volume. The current
+Zovereign CLI supports fresh format-32 restores and blocks in-place major upgrades.
+See [Upgrading to the format-32 archive](docs/single-container.md#upgrading-to-the-format-32-archive).
 
 Snapshots skip the initial historical sync, so their imported history depends
 on the publishers. SHA-256 verifies download integrity; it does not authenticate

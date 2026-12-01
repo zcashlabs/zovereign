@@ -10,7 +10,7 @@ from cli_test_support import monitor_environment
 
 ROOT=Path(__file__).parents[1]
 BINARY=Path(os.environ.get('ZOVEREIGN_TEST_BINARY',ROOT/'target/debug/zovereign'))
-ENV=['ZAKURA_VERSION=1.8.7','ZAKURA_DB_MAJOR=30','LIGHTWALLETD_VERSION=v0.6.0','DATA_DIR=/data']
+ENV=['ZAKURA_VERSION=1.9.0','ZAKURA_DB_MAJOR=32','LIGHTWALLETD_VERSION=v0.6.0','DATA_DIR=/data']
 IMAGE={'Id':'sha256:old','Config':{'Env':ENV,'Entrypoint':['/usr/bin/tini','--','python3','/opt/zovereign/stack.py'],'Cmd':['run']}}
 CONTAINER={'Id':'original','Name':'/zovereign','Image':'sha256:old','Config':IMAGE['Config'],'Mounts':[{'Type':'volume','Name':'zovereign-data','Destination':'/data','RW':True}], 'HostConfig':{'NetworkMode':'bridge','RestartPolicy':{'Name':'unless-stopped','MaximumRetryCount':0},'PortBindings':{'9067/tcp':[{'HostIp':'127.0.0.1','HostPort':'9067'}]}},'State':{'Running':True,'Status':'running','Health':{'Status':'healthy'}}}
 class Workflows(unittest.TestCase):
@@ -83,7 +83,7 @@ class Workflows(unittest.TestCase):
         self.assertFalse(self.state()['containers']['original']['State']['Running'])
         self.cli('start');self.assertTrue(self.state()['containers']['original']['State']['Running'])
     def test_incompatible_update_never_stops_runtime(self):
-        s=self.state();s['images']['candidate']['Config']['Env']=[x.replace('DB_MAJOR=30','DB_MAJOR=31') for x in ENV];self.save(s)
+        s=self.state();s['images']['candidate']['Config']['Env']=[x.replace('DB_MAJOR=32','DB_MAJOR=31') for x in ENV];self.save(s)
         self.cli('update','--image','candidate','--yes',ok=False)
         self.assertFalse(any(c[0]=='stop' for c in self.state()['calls']))
     def test_local_image_check_and_update_do_not_pull(self):

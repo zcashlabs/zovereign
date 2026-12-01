@@ -148,7 +148,7 @@ def validate_snapshot(kind, item):
     http_url(item.get("url"))
     positive_int(item.get("size"), f"{kind} snapshot size")
     if kind == "zakura":
-        if item.get("snapshot_kind") != "archive" or item.get("db_major") != int(os.environ.get("ZAKURA_DB_MAJOR", "30")):
+        if item.get("snapshot_kind") != "archive" or item.get("db_major") != int(os.environ.get("ZAKURA_DB_MAJOR", "32")):
             raise StackError("Zakura snapshot must be an archive with the image's supported database major")
     elif item.get("lightwalletd_version") != os.environ.get("LIGHTWALLETD_VERSION", "v0.6.0"):
         raise StackError("lightwalletd snapshot version does not match the bundled binary")
@@ -159,7 +159,7 @@ def choose_snapshot(kind, manifest_url):
     if kind == "zakura":
         if not isinstance(manifest, list):
             raise StackError("Zakura manifest must contain a snapshot list")
-        supported_major = int(os.environ.get("ZAKURA_DB_MAJOR", "30"))
+        supported_major = int(os.environ.get("ZAKURA_DB_MAJOR", "32"))
         candidates = [entry for entry in manifest if isinstance(entry, dict)
                       and entry.get("network") == "mainnet"
                       and entry.get("snapshot_kind") == "archive"
@@ -290,8 +290,14 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
 
 def valid_database(kind, path):
     if kind == "zakura":
-        database = path / "state" / f"v{os.environ.get('ZAKURA_DB_MAJOR', '30')}" / "mainnet"
-        return (database / "CURRENT").is_file() and any(database.glob("MANIFEST-*"))
+        database = path / "state" / f"v{os.environ.get('ZAKURA_DB_MAJOR', '32')}" / "mainnet"
+        if not (database / "CURRENT").is_file() or not any(database.glob("MANIFEST-*")):
+            return False
+        # A native v32 migration keeps genesis in RocksDB and starts its first jar at 1.
+        # Continue recognizing the previously accepted block-zero layout as well.
+        segments = (database / "static_files").glob("static_file_transactions_[01]_[0-9]*.conf")
+        return any(all(segment.with_suffix(ext).is_file() for ext in ("", ".off", ".blk", ".sum"))
+                   for segment in segments)
     return all((path / "db/main" / name).is_file() and (path / "db/main" / name).stat().st_size > 0
                for name in ("blocks", "lengths"))
 

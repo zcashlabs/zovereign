@@ -2,8 +2,8 @@
 
 ## Project
 
-Zovereign provides a multi-platform Linux amd64/arm64 Docker image containing Zakura 1.8.7
-(archive database major 30), lightwalletd v0.6.0, and a Python bootstrap and
+Zovereign provides a multi-platform Linux amd64/arm64 Docker image containing Zakura 1.9.0
+(archive database major 32), lightwalletd v0.6.0, and a Python bootstrap and
 supervision process. It restores published mainnet snapshots, then serves
 lightwalletd against the bundled node's private RPC. Read README.md,
 CONTRIBUTING.md, and docs/single-container.md first.
