@@ -33,6 +33,18 @@ your current context; set `ZOVEREIGN_DOCKER_CONTEXT` to choose another. See
 for platform-neutral commands, coverage and cleanup. Linux amd64/arm64 CI runs these tests too.
 Full-runtime, VM reboot and mainnet acceptance remain separate release gates.
 
+### Test wallet connections
+
+From the repository root on the Linux host, use Python 3, Node.js, OpenSSL, and standard Caddy. If you already built the Linux wallet helper, `export PATH="$ZOVEREIGN_TEST_WALLET_BUNDLE/bin:$PATH"` makes its Node runtime available. Point `ZOVEREIGN_TEST_CADDY` at the Caddy executable if it is outside `PATH`.
+
+```sh
+cargo build --locked --bin zovereign &&
+  node --version && openssl version && "${ZOVEREIGN_TEST_CADDY:-caddy}" version &&
+  ZOVEREIGN_TEST_BINARY="$PWD/target/debug/zovereign" python3 tests/test_cli_connect.py -v
+```
+
+A complete Linux run currently reports `Ran 10 tests` and `OK`. Check that `test_tls_trust_and_hostname` and `test_real_caddy_config_and_grpc_data_path` both say `ok`. The latter is skipped when Caddy is unavailable. The suite uses temporary profiles, simulated Tailscale peers, and real TLS and gRPC on loopback. It checks that a trusted hostname works, a mismatched or untrusted certificate fails, and Caddy allows or denies a wallet request when its access rule changes.
+
 ## Build and test without a blockchain download
 
 Use a Linux amd64 or arm64 Docker host. From the repository root:
@@ -110,7 +122,12 @@ commit (`e7436d2adb9ab5828eb8a27de534e16218841fc2`) with Go 1.27.3. The Dockerfi
 pins the Go image digest and verifies the source tarball's SHA-256. Go modules
 are checked against upstream `go.sum` and built with `-mod=readonly`; CGO is
 disabled, as in upstream's Dockerfile. Preserve the release version and commit
-metadata when updating this build.
+metadata when updating this build. The Zovereign additions in `docker/lightwalletd/`
+attach one concurrency controller to both gRPC transports. The Go build stage
+tests simultaneous clients, stream cancellation, and scan completion. The
+runtime suite exercises the packaged lightwalletd on a disposable Darkside chain.
+When changing the upstream pin, recheck scanning methods, interceptor wiring,
+and the limits reported by `GetLightdInfo`.
 
 The Linux images also run through Docker Desktop on macOS and Windows/WSL 2.
 They are not native macOS or Windows images. Other CPU architectures are not

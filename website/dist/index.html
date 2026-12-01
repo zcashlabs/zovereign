@@ -47,7 +47,7 @@
     <div class="hero-copy">
       <p class="kicker"><span class="dot" aria-hidden="true"></span> Self-hosted Zcash infrastructure · one Docker image</p>
       <h1 id="hero-title" class="display">Run your own Zcash stack.</h1>
-      <p class="lede">Zovereign lets you run <strong>lightwalletd</strong> and a <strong>Zcash archive full node</strong> with one command. Connect your wallets to your own infrastructure, transact without a third-party RPC provider, and build privacy-focused apps.</p>
+      <p class="lede">Zovereign lets you run <strong>lightwalletd</strong> and a <strong>Zcash archive full node</strong> with one command. Connect your local wallet to your own infrastructure, transact without a third-party RPC provider, and build privacy-focused apps.</p>
       <p class="platform-note"><strong>Native AMD64 &amp; ARM64.</strong> Run on Linux, or use Docker Desktop on macOS and Windows.</p>
       <div class="hero-actions">
         <a class="btn btn-gold" href="#install">Get started <span aria-hidden="true">→</span></a>
@@ -63,7 +63,7 @@
     <figure class="hero-fig">
       <svg class="stack-illustration" viewBox="0 0 600 575" role="img" aria-labelledby="fig1-t fig1-d">
         <title id="fig1-t">One box. Your Zcash infrastructure.</title>
-        <desc id="fig1-d">One Zovereign container runs a Zakura full archive node and lightwalletd. The node supplies lightwalletd inside the box. Your Zcash wallets connect directly to lightwalletd on your own infrastructure. Both services bootstrap from published snapshots.</desc>
+        <desc id="fig1-d">One Zovereign container runs a Zakura full archive node and lightwalletd. The node supplies lightwalletd inside the box. A wallet on the node host connects to lightwalletd over loopback. Both services bootstrap from published snapshots.</desc>
 
         <rect class="stack-box" x="100" y="48" width="400" height="304" rx="18"/>
         <text class="stack-brand" x="300" y="88" text-anchor="middle">ZOVEREIGN</text>
@@ -79,22 +79,16 @@
         <text class="stack-service" x="300" y="292" text-anchor="middle">lightwalletd</text>
         <path class="stack-link" d="M300 319 V352"/>
 
-        <path class="stack-wallet-link" d="M300 352 V394 M180 428 V394 H420 V444"/>
+        <path class="stack-wallet-link" d="M300 352 V444"/>
         <circle class="stack-port" cx="300" cy="352" r="5"/>
 
         <g aria-hidden="true">
-          <rect class="stack-device" x="148" y="428" width="64" height="100" rx="11"/>
-          <rect class="stack-screen" x="156" y="442" width="48" height="66" rx="3"/>
-          <path class="stack-rule" d="M174 435 H186"/>
-          <circle class="stack-device-dot" cx="180" cy="518" r="3"/>
-          <text class="stack-wallet-mark" x="180" y="482" text-anchor="middle">ZEC</text>
-
-          <rect class="stack-device" x="366" y="444" width="108" height="70" rx="7"/>
-          <rect class="stack-screen" x="374" y="452" width="92" height="50" rx="2"/>
-          <path class="stack-laptop-base" d="M350 514 H490 L482 525 H358 Z"/>
-          <text class="stack-wallet-mark" x="420" y="485" text-anchor="middle">ZEC</text>
+          <rect class="stack-device" x="246" y="444" width="108" height="70" rx="7"/>
+          <rect class="stack-screen" x="254" y="452" width="92" height="50" rx="2"/>
+          <path class="stack-laptop-base" d="M230 514 H370 L362 525 H238 Z"/>
+          <text class="stack-wallet-mark" x="300" y="485" text-anchor="middle">ZEC</text>
         </g>
-        <text class="stack-wallet-label" x="300" y="562" text-anchor="middle">Your Zcash wallets</text>
+        <text class="stack-wallet-label" x="300" y="562" text-anchor="middle">Local Zcash wallet</text>
       </svg>
 
     </figure>
@@ -174,7 +168,7 @@ docker compose up -d --build</code></pre>
         <h3>Connect your wallet</h3>
         <p class="after-note">Once healthy, set your wallet’s custom server to:</p>
         <p class="endpoint"><code>127.0.0.1:9067</code></p>
-        <p class="after-note">Use a wallet that supports plaintext connections. For remote access, use a trusted tunnel or <a href="https://github.com/zcashlabs/zovereign/blob/main/docs/single-container.md#serving-remote-clients-with-tls">configure TLS</a>.</p>
+        <p class="after-note">On the computer running Docker, use a wallet that supports a custom plaintext server. Save the address and sync the wallet.</p>
       </li>
     </ol>
     <p class="keep"><strong>Keep the volume.</strong> Stop gracefully with <code>docker stop -t 120 zovereign</code>. Removing or replacing the container keeps <code>zovereign-data</code>; deleting the volume means downloading ~300 GB again.</p>
@@ -250,7 +244,7 @@ docker compose up -d --build</code></pre>
       <figure class="blueprint">
         <svg viewBox="0 0 1000 560" role="img" aria-labelledby="bp-t bp-d">
           <title id="bp-t">Blueprint of the Zovereign container</title>
-          <desc id="bp-d">Inside the container boundary, Tini handles PID 1 and a Python supervisor manages the Zakura node and lightwalletd. They are joined by private RPC on 127.0.0.1:8232. Both store data in the zovereign-data volume. Port 8233 connects Zakura to Zcash peers outside. Port 9067 connects lightwalletd to a wallet on the host's loopback, or to a remote wallet through a tunnel or TLS.</desc>
+          <desc id="bp-d">Inside the container boundary, Tini handles PID 1 and a Python supervisor manages the Zakura node and lightwalletd. They are joined by private RPC on 127.0.0.1:8232. Both store data in the zovereign-data volume. Port 8233 connects Zakura to Zcash peers outside. Port 9067 connects lightwalletd to a wallet on the host’s loopback. A separate remote client connection is shown through a tunnel or TLS.</desc>
           <defs>
             <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" class="bp-grid"/></pattern>
             <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="bp-arrow"/></marker>
@@ -315,7 +309,7 @@ docker compose up -d --build</code></pre>
             <path d="M732 210 H754" class="bp-line"/>
             <rect x="754" y="196" width="20" height="28" rx="3" class="bp-port gold"/>
             <text x="786" y="194" class="bp-t sm">127.0.0.1:9067</text>
-            <g class="bp-wallet"><rect x="914" y="166" width="52" height="86" rx="10"/><rect x="922" y="180" width="36" height="52" rx="3" class="scr"/><text x="940" y="274" text-anchor="middle" class="bp-s">your wallet</text></g>
+            <g class="bp-wallet"><rect x="908" y="186" width="64" height="44" rx="4"/><rect x="914" y="192" width="52" height="31" rx="2" class="scr"/><rect x="926" y="230" width="28" height="4"/><text x="940" y="254" text-anchor="middle" class="bp-s">local wallet</text></g>
             <path d="M764 224 V392 H898" class="bp-dash wide" marker-end="url(#arr)"/>
             <text x="782" y="380" class="bp-s">tunnel or TLS</text>
             <g class="bp-wallet far"><rect x="908" y="370" width="64" height="44" rx="6"/><text x="940" y="436" text-anchor="middle" class="bp-s">remote client</text></g>
@@ -360,10 +354,6 @@ docker compose up -d --build</code></pre>
       <details>
         <summary>Do I need a separate full node, RPC provider or credentials?</summary>
         <p>No. Zakura is bundled, its RPC listens on loopback inside the container, and lightwalletd connects to it there. There is no Docker socket, no registry login and no credentials file to manage.</p>
-      </details>
-      <details>
-        <summary>Can my phone wallet use it from elsewhere?</summary>
-        <p>Not by default, deliberately. gRPC binds to your host’s loopback. To serve another machine, use an SSH tunnel or a private network, or mount a certificate and key and set <code>TLS_CERT</code> / <code>TLS_KEY</code>. The <a href="https://github.com/zcashlabs/zovereign/blob/main/docs/single-container.md#serving-remote-clients-with-tls">deployment guide</a> shows the exact command.</p>
       </details>
       <details>
         <summary>What happens if one of the daemons crashes?</summary>

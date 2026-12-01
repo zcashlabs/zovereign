@@ -19,9 +19,34 @@ your Mac, allocate those resources to Docker's Linux VM.
 3. **Wait for readiness.** Run `zovereign status --watch`. When it shows
    `ready`, press Ctrl+C to leave the watch. The node keeps running.
 4. **Connect your wallet.** Run `zovereign health` to verify that lightwalletd
-   serves a recent block, then `zovereign connect` for the endpoint. The default
-   address is local to the Docker host. For a wallet on another device, use
-   a [trusted tunnel or TLS](single-container.md#serving-remote-clients-with-tls).
+   serves a recent block. Run `zovereign connect --device local` on the Docker
+   host to verify and display the local wallet endpoint. [Connect a wallet](#connect-a-wallet)
+
+## Connect a wallet
+
+Run setup commands on the machine running Docker. If your node is on a VM or bare-metal server, SSH into that host. The printed loopback address is for a wallet running on that host.
+
+If you started a compatible container with Compose or Docker and haven’t configured the CLI yet, run `zovereign adopt --container zovereign` first, substituting your container name. Run `zovereign health`. Continue when it reports `ready: true`, which means lightwalletd served a recent compact block. If the node is catching up, run `zovereign status --watch` and press Ctrl+C when it shows `ready`.
+
+### Wallet on the node host
+
+1. On the host, run `zovereign connect --device local`. Look for `ready: true` and copy the printed `endpoint`. A default installation prints `http://127.0.0.1:9067`. The CLI discovers a custom published port automatically.
+2. In your wallet’s **custom server** setting, enter that URL and save. If it asks for separate fields, use the printed host and port with TLS off for this loopback connection. This route requires a wallet that accepts a local plaintext server.
+3. Run the wallet’s server test or sync. A successful server test or a wallet scan that catches up to your node confirms the connection.
+
+**Using the bundled Linux wallet?** On a supported Linux host with util-linux, the connect command also saves the endpoint for the current user and asks before changing an existing one. Run `zovereign wallet sync` followed by `zovereign wallet balance`. For a new wallet, first follow [First use](wallet.md#first-use). To select another profile, pass the same `--wallet-dir PATH` to `connect --device local` and to `wallet`.
+
+### Wallet request limits
+
+The protected runtime allows **32 active gRPC requests** across the node. At most **4** may be block-range scans, including compact-block, nullifier and transparent-address history ranges. The limits apply across all wallet connections. An accepted sync keeps its slot until the handler finishes. When a limit is reached, lightwalletd returns gRPC `RESOURCE_EXHAUSTED` to the excess call. Retry after a delay. Other requests can still use the remaining capacity while the scan slots are busy.
+
+To see the limits, run this on the node host. Substitute the loopback URL printed by `zovereign connect --device local` if you use a custom port.
+
+```sh
+zovereign --json connect --test http://127.0.0.1:9067
+```
+
+Look for `wallet_limits.max_active_rpcs` and `wallet_limits.max_block_scans`. If a legacy server reports `wallet_limits: null`, update the runtime image to enable concurrency protection.
 
 ## Install a release
 
@@ -101,7 +126,7 @@ zovereign --health                 # alias for health; exit 1 when not ready
 zovereign --stats                  # alias for stats
 zovereign stats --watch
 zovereign logs --follow
-zovereign connect
+zovereign connect --device local
 zovereign doctor
 zovereign repair --action restart
 zovereign up                       # alias for setup

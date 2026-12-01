@@ -30,7 +30,10 @@ and run `zovereign --version` to confirm the install.
 
 1. Start Docker on the node host. Run `zovereign check` to check its resources, then `zovereign up` to start guided installation. Later, `zovereign update --search` lists available updates and `zovereign update` updates the CLI and the node.
 2. Run `zovereign status --watch` to follow the snapshot download, restoration, and chain sync. When it shows `ready`, press Ctrl+C to leave the watch.
-3. Run `zovereign health` to confirm the node serves a recent compact block. Run `zovereign connect` to see the wallet endpoint and connection instructions.
+3. Run `zovereign health` on the node host. When it reports `ready: true`, run `zovereign connect --device local` there. If you use SSH, run both commands in that session.
+4. In a wallet on the same host that supports a custom plaintext lightwalletd server, enter the printed loopback address and sync. The bundled Linux wallet uses the saved endpoint directly. [Local wallet instructions](docs/cli.md#wallet-on-the-node-host)
+
+Connecting an existing wallet only changes which server it uses. Your recovery phrase stays with your wallet. To create a new wallet with the Linux CLI, follow the [wallet setup guide](docs/wallet.md#first-use). The node limits simultaneous wallet requests and block scans. [Wallet request limits](docs/cli.md#wallet-request-limits)
 
 For everyday use, see the [CLI commands for stats, logs, start/stop, diagnostics, updates, and rollback](docs/cli.md#commands).
 
@@ -104,8 +107,9 @@ the network tip and lightwalletd can serve an actual compact block through it.
 Point a local wallet or gRPC client that supports a custom plaintext server at
 `127.0.0.1:9067`. The default gRPC port is bound to your machine's loopback
 interface. Port `8233` accepts Zcash peers; node RPC stays private inside the
-container. For remote wallets, use a trusted tunnel or configure TLS using
-[the deployment guide](docs/single-container.md#serving-remote-clients-with-tls).
+container. To use the CLI with this existing container, run `zovereign adopt --container zovereign`
+on the Docker host, then follow the [wallet connection guide](docs/cli.md#connect-a-wallet).
+For a deployment that manages its own certificates, see [native lightwalletd TLS](docs/single-container.md#serving-remote-clients-with-tls).
 
 The container includes grpcurl, so you can also query it directly:
 

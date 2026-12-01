@@ -173,6 +173,8 @@ grpcurl -plaintext 127.0.0.1:9067 \
 | `ZAKURA_SNAPSHOT_MANIFEST` | `https://zakura.valargroup.dev/mainnet/snapshots.json` | Zakura snapshot catalog. |
 | `LIGHTWALLETD_SNAPSHOT_MANIFEST` | `https://165-232-183-161.sslip.io/latest.json` | Our lightwalletd manifest. |
 | `DOWNLOAD_CHUNK_MIB` | `256` | Size of each retryable HTTP range. |
+| `ZOVEREIGN_MAX_ACTIVE_RPCS` | `32` | Total concurrent lightwalletd calls across connections and wallets. Maximum 4096. |
+| `ZOVEREIGN_MAX_BLOCK_SCANS` | `4` | Concurrent block-range and transparent-address history scans within the total. Must be at least 1 and strictly below the RPC limit. |
 | `DOWNLOAD_WORKERS` | `3` | Parallel range requests, from 1 to 8. Completed ranges commit in order; uncommitted ranges are discarded on shutdown. |
 | `DISK_RESERVE_GIB` | `20` | Free space retained during bootstrap. |
 | `RPC_READY_TIMEOUT` | `86400` | Seconds allowed for Zakura RPC startup and catch-up. |

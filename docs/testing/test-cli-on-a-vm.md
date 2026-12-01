@@ -246,13 +246,13 @@ saved. Return to `zv status --watch` and wait for readiness before continuing.
 ```bash
 zv --json health | jq -e '.ready == true'
 zv stats
-zv connect
+zv --json connect
 zd exec "$node" grpcurl -plaintext 127.0.0.1:9067 \
   cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock
 ```
 
 **Pass:** health serves a compact block near the tip, the direct request returns
-a block height, and `connect` reports the VM's configured gRPC binding.
+a block height, and `--json connect` reports the VM's configured gRPC binding. To verify the route from an actual wallet, follow [Connect a wallet](../cli.md#connect-a-wallet). To run the TLS and access-control tests on the host, see [Test wallet connections](../../CONTRIBUTING.md#test-wallet-connections).
 
 ### 3. Prove restart and data reuse
 

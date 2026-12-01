@@ -58,7 +58,7 @@ canonical and Open Graph URLs in `index.html`.
 - Never show `docker compose down -v` as an ordinary stop command. It
   deletes the persistent volume.
 - The hero uses a simple inline SVG: one container holding the Zakura archive
-  node and lightwalletd, with wallets connected to lightwalletd. Edit the SVG
+  node and lightwalletd, with a local wallet connected to lightwalletd. Edit the SVG
   directly; its `.stack-*` styles use the page's colour and typography tokens.
   Keep snapshot bootstrap described accurately; the image does not rebuild
   historical state from genesis.
