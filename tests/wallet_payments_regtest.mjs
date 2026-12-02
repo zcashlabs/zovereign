@@ -1,9 +1,9 @@
-/** Run with the bundled Linux Node. Starts a disposable native THS Regtest with manual mining. */
+/** Run with the bundled Node.js runtime. Starts a disposable native THS Regtest with manual mining. */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, symlink, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { resolve, join } from 'node:path';
+import { resolve, join, dirname, delimiter } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -176,11 +176,11 @@ try {
     ].join('\n'));
     await symlink('helper.js', join(testBundle, 'dist/payment-helper.js'));
     if (process.env.ZOVEREIGN_WALLET_TEST_MODE === 'interactive') {
-      // The shell, these profiles and this Regtest helper live only inside this test container.
+      // The shell, these profiles and this Regtest helper live only in this disposable test.
       console.log('Disposable wallet Regtest. ENDPOINT, ALICE, BOB and REGTEST_NAME are set. Type exit to finish.');
       const shell = spawn('/bin/bash', ['--noprofile', '--norc', '-i'], {
         stdio: 'inherit', cwd: root,
-        env: { ...process.env, PATH: '/test:/tools:' + process.env.PATH, ZOVEREIGN_DEV_WALLET_BUNDLE: testBundle,
+        env: { ...process.env, PATH: [dirname(process.env.ZOVEREIGN_TEST_BINARY), dirname(process.env.THS_BINARY), process.env.PATH].join(delimiter), ZOVEREIGN_DEV_WALLET_BUNDLE: testBundle,
           REGTEST_NAME: config.instance, ENDPOINT: config.lightwalletd, ALICE: join(profiles, 'alice'),
           BOB: join(profiles, 'bob'), HISTFILE: '/dev/null', PS1: 'wallet-regtest> ' },
       });

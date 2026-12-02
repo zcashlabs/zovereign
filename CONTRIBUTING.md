@@ -1,7 +1,7 @@
 # Contributing to Zovereign
 
 Zovereign runs a snapshot-restored mainnet Zakura node and lightwalletd in one
-container. The [deployment guide](docs/single-container.md) describes startup,
+container. The [node runtime reference](docs/single-container.md) describes startup,
 on-disk state, failure recovery, and the trust boundary. Read [AGENTS.md](AGENTS.md)
 before changing the runtime.
 
@@ -29,7 +29,7 @@ ZOVEREIGN_DOCKER_INTEGRATION=1 python3 tests/test_cli_docker.py -v
 This builds tiny fixture images and exercises the real Docker CLI, isolated
 containers and persistent volumes without downloading blockchain data. It uses
 your current context; set `ZOVEREIGN_DOCKER_CONTEXT` to choose another. See
-[the CLI verification guide](docs/cli.md#real-docker-management-integration)
+[the automated Docker test guide](docs/testing/test-cli-on-a-vm.md#a-test-cli-workflows-with-real-docker)
 for platform-neutral commands, coverage and cleanup. Linux amd64/arm64 CI runs these tests too.
 Full-runtime, VM reboot and mainnet acceptance remain separate release gates.
 
@@ -70,7 +70,7 @@ the runtime's Python version, zstd, curl, and binaries are part of the contract.
 above for ordinary development, and never use `down -v` against someone else's
 deployment. An integration test or an upgrade should use its own volume.
 
-For full-mainnet acceptance, provision the capacity in the deployment guide,
+For full-mainnet acceptance, provision the capacity in the [node guide](README.md#1-check-your-machine),
 start the stack with a fresh volume, and run on that Docker host:
 
 ```bash
@@ -82,6 +82,20 @@ This is an opt-in check that waits for readiness and restarts the selected
 container to prove database reuse. It can take hours and download hundreds of
 gigabytes. Acceptance reports can contain deployment details; keep them out
 of commits unless reviewed and sanitized.
+
+## Wallet verification
+
+<a id="1-build-the-native-cli-and-wallet-helper"></a>
+<a id="2-reach-your-own-mainnet-node"></a>
+<a id="3-sync-and-restore-a-mac-or-linux-wallet-on-mainnet"></a>
+<a id="4-check-encrypted-storage-and-installation"></a>
+<a id="5-test-funded-payments-and-recovery-on-regtest"></a>
+<a id="6-use-two-wallets-by-hand-on-regtest"></a>
+<a id="additional-wallet-checks"></a>
+<a id="send-and-receive-between-two-local-wallets"></a>
+<a id="run-the-wallet-commands-by-hand-on-regtest"></a>
+
+Follow the [macOS and Linux wallet test guide](docs/testing/test-wallet.md) to verify sync and recovery against your node, then run the [automated payments test](docs/testing/test-wallet.md#send-and-receive-between-two-local-wallets) or [try the wallet commands by hand](docs/testing/test-wallet.md#run-the-wallet-commands-by-hand-on-regtest).
 
 ## Continuous integration and image publication
 
@@ -163,8 +177,7 @@ The project's image has been verified with an unauthenticated pull. For new
 packages or forks, check visibility: if GitHub creates a private package, an
 administrator must set it to **Public** in GitHub package settings before
 anonymous pulls work. Confirm an unauthenticated pull on a clean Docker host
-before advertising a prebuilt image. The source quick start works
-independently of registry visibility. See
+before advertising a prebuilt image. See
 [GitHub's registry guide](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
 
 Use immutable `sha-<full-commit>` tags or image digests for controlled upgrades.

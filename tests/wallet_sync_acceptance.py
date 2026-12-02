@@ -1,4 +1,4 @@
-"""Opt-in Linux SDK acceptance with a known chain point and an independent wallet total."""
+"""Opt-in native SDK acceptance with a known chain point and an independent wallet total."""
 
 import argparse
 from getpass import getpass

@@ -61,7 +61,7 @@ for the reboot and failure-recovery exercises.
 Docker selects the native Linux image for amd64 (x86_64) or arm64 (aarch64).
 The repository has CI coverage on both engine architectures and records a full
 Mainnet restore on Linux amd64. Full Mainnet acceptance on arm64 and Docker
-Desktop is still pending. [Repository platform coverage](../../README.md#quick-start)
+Desktop is still pending. [Repository platform coverage](../single-container.md#capacity-and-first-startup)
 
 On the CLI host, use Bash (type `bash` if your login shell is different),
 Git, a C linker/build tools, Python 3.9+, jq, curl, Rust 1.89+ with Cargo,
@@ -153,10 +153,8 @@ skipped. The explicit Docker run prints the selected context, executes the
 fixture tests and finishes with `OK`. It creates and cleans up its own labelled
 containers, volumes and images. Keep `real-docker.log` if a case fails.
 
-You can finish here on a small VM. To operate the fixture yourself, follow the
-[manual CLI walkthrough](../manual-cli.md) for health, stats, logs, updates and
-rollback. A Mainnet capacity warning from `zovereign check` on a small VM is
-compatible with a passing fixture suite.
+You can finish here on a small VM. Continue to B to test a real node on a host
+that meets the [mainnet requirements](../../README.md#1-check-your-machine).
 
 ## B. Test a real Mainnet node
 

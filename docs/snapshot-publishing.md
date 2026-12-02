@@ -10,7 +10,7 @@ requires an existing synchronized Zakura/Zcash RPC server; the combined image
 in the [quick start](../README.md) runs its own.
 
 For the combined image's startup sequence, recovery behavior, validation, and
-trust boundary, see [the deployment guide](single-container.md).
+trust boundary, see [the node runtime reference](single-container.md#trust-and-validation-boundary).
 
 ## Requirements
 

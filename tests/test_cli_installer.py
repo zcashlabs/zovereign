@@ -151,6 +151,17 @@ class Installer(ReleaseFixture):
         self.install("--wallet", self.tag, str(dest))
         self.assertEqual((dest / "VERSION").read_text(), self.tag)
         self.assertFalse(self.bin.exists())
+        for system, machine, platform_name in (("Linux", "aarch64", "linux-arm64"),
+                                               ("Darwin", "arm64", "darwin-arm64"),
+                                               ("Darwin", "x86_64", "darwin-amd64")):
+            with self.subTest(platform=platform_name):
+                self.env.update(OS_NAME=system, ARCH=machine)
+                asset = self.assets / f"zovereign-wallet-{self.tag}-{platform_name}.tar.gz"
+                archive()
+                dest = self.root / platform_name
+                dest.mkdir()
+                self.install("--wallet", self.tag, str(dest))
+                self.assertEqual((dest / "VERSION").read_text(), self.tag)
 
     @unittest.skipUnless(os.environ.get("ZOVEREIGN_SIGNED_DIST"), "release workflow only")
     def test_signed_release(self):

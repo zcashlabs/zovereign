@@ -1,9 +1,11 @@
-"""Exercise the bundled Linux Node, real wallet WASM and encrypted SQLite offline."""
+"""Exercise the bundled Node.js runtime, real wallet WASM and encrypted SQLite offline."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
 import secrets
+import select
 import subprocess
 import tempfile
 import unittest
@@ -41,6 +43,45 @@ class EncryptedWallet(unittest.TestCase):
         self.assertEqual(events[-1]["type"], "error" if fails else "result", events)
         self.assertEqual(run.returncode == 0, not fails)
         return events[-1]["data"]
+
+    def test_crashed_owner_releases_encrypted_database(self):
+        account = self.request("restore", secret="abandon " * 23 + "art")
+        original = self.request("probe")
+        # Open the encrypted database with the shipped SDK in a separate process.
+        hold = """
+const {createWalletClient} = await import(process.argv[2]);
+import { readFileSync } from 'node:fs';
+const {path, key} = JSON.parse(readFileSync(0, 'utf8'));
+const wallet = await createWalletClient('http://127.0.0.1:1', {network: 'mainnet',
+  storage: {kind: 'node-filesystem', path, encryptionKey: Buffer.from(key, 'hex')}});
+await wallet.accounts.list();
+console.log('locked');
+setInterval(() => {}, 60000);
+"""
+        holder = Path(self.root.name, "hold.mjs")
+        holder.write_text(hold)
+        sdk = self.bundle / "node_modules/@zcashlabs/zcash.js/dist/src/index.js"
+        with subprocess.Popen([self.bundle / "bin/node", holder, sdk.as_uri()],
+                              cwd=self.bundle, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as owner:
+            try:
+                owner.stdin.write(json.dumps({"path": str(self.db), "key": self.key}))
+                owner.stdin.close()
+                self.assertTrue(select.select([owner.stdout], [], [], 30)[0])
+                self.assertEqual(owner.stdout.readline().strip(), "locked")
+                # The CLI uses the same kernel lock before copying a database for an upgrade.
+                with (self.db / "owner.lock").open("r+b") as fd:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(self.request("restore", fails=True, secret="abandon " * 23 + "art"),
+                                 "STORAGE_BUSY")
+            finally:
+                owner.kill()
+                owner.wait(timeout=10)
+        self.assertEqual(self.request("probe"), original)
+        self.assertEqual(original["account"]["id"], account["id"])
+        self.assertEqual(self.request("balance", fails=True, key=secrets.token_hex(32)),
+                         "STORAGE_KEY_MISMATCH")
 
     def test_watch_only_reopen(self):
         # Public mainnet vector from zcash/zcash-test-vectors, unified_full_viewing_keys.json.

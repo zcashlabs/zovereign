@@ -1,71 +1,14 @@
-# One container for a snapshot-bootstrapped Zcash node and lightwalletd
+# Node runtime reference
 
-The root `Dockerfile` packages Zakura 1.9.0 and lightwalletd v0.6.0 into one
-Linux amd64/arm64 image. It restores the latest mainnet archive from the Zakura
-publisher and the latest compatible compact-block cache from our publisher,
-then runs both services. lightwalletd uses the Zakura RPC inside the same
-container at `127.0.0.1:8232`.
+`zovereign up` runs the Zakura archive node and lightwalletd in one Docker
+container. For first-time setup, follow the [node guide](../README.md#run-a-node-and-local-wallet)
+and the [wallet guide](wallet.md). This reference explains what happens to your
+data during startup, recovery and upgrades.
 
-No separate full node, Docker socket, or RPC credentials are required. The
-plain Docker commands below do not require Compose. The image contains the binaries and bootstrap tools;
-the large snapshots download at first startup, rather than being baked into
-the image.
-
-## Build and run
-
-The [README quick start](../README.md#quick-start) uses `docker compose up -d
---build` from a clean checkout. Compose creates the same single container with
-bounded log rotation, a two-minute shutdown grace period, and a persistent
-`zovereign-data` volume. Copy `.env.example` to `.env` to adjust its optional
-host settings. `.env` is read by Compose; plain `docker run` uses explicit `-e`
-arguments instead.
-
-From the repository root, build the image once:
-
-```bash
-docker build -t zovereign:local .
-```
-
-Start the complete stack with one command:
-
-```bash
-docker run -d \
-  --name zovereign \
-  --restart unless-stopped \
-  --stop-timeout 120 \
-  --log-driver json-file --log-opt max-size=20m --log-opt max-file=3 \
-  --mount type=volume,src=zovereign-data,dst=/data \
-  -p 8233:8233 \
-  -p 127.0.0.1:9067:9067 \
-  zovereign:local
-```
-
-Docker creates the named volume automatically. Keep it when replacing or
-updating the container. Databases and unfinished downloads persist there.
-Run one stack per volume; the entrypoint locks the volume to prevent two
-containers from opening the same database.
-
-Port `8233` accepts mainnet peer connections. Port `9067` serves lightwalletd
-gRPC on the host's loopback interface. For another machine, use an SSH tunnel,
-or configure TLS as shown below. RPC port `8232` and the lightwalletd HTTP
-listener stay on the container's loopback interface.
-
-## Updating a published image
-
-The [README](../README.md#run-the-published-image-directly) also provides a
-prebuilt image command. To replace that container while keeping the databases:
-
-```bash
-docker pull ghcr.io/zcashlabs/zovereign:latest
-docker stop -t 120 zovereign
-docker rm zovereign
-```
-
-Run the README's published-image command again with the same `zovereign-data`
-volume. Read the version's compatibility notes before upgrading; use an
-immutable commit tag or digest when you need a controlled deployment. Removing
-the container does not remove this named volume. If you customized bindings,
-TLS mounts, or environment variables, preserve those options when recreating it.
+The default `zovereign-data` volume holds the databases and download progress
+under `/data`. Keep it when replacing a container. One container can use the
+volume at a time. Port `8233` accepts Zcash peers. Wallet connections use
+`127.0.0.1:9067` on the host, and node RPC stays inside the container.
 
 ## Capacity and first startup
 
@@ -137,18 +80,15 @@ databases are preserved. If a pinned archive has expired on the publisher,
 stop the container and clear only that service's unfinished files under
 `/data/bootstrap/` to select a fresh archive; preserve installed databases.
 
-Stop gracefully with `docker stop -t 120 zovereign`. Both services receive
+For a CLI-managed node, use `zovereign stop` for graceful shutdown. Both services receive
 SIGTERM, allowing their databases to flush. An external SIGKILL or power loss
 cannot guarantee graceful flushing; the next startup relies on the databases'
 normal recovery.
 
 ## Logs and application health
 
-```bash
-docker logs -f zovereign
-docker inspect --format '{{.State.Health.Status}}' zovereign
-docker exec zovereign python3 /opt/zovereign/stack.py health
-```
+Use `zovereign logs --tail 50` for recent startup messages and `zovereign health`
+to check whether the wallet can read a recent compact block.
 
 Docker health remains `starting` during the initial bootstrap, with a 24-hour
 start period. The probe can report `healthy` earlier as soon as it succeeds.
@@ -157,13 +97,6 @@ estimated tip, calls lightwalletd's `GetLightdInfo`, and requests an actual
 compact block one block behind the node tip with `GetBlock`. An open TCP port
 alone is insufficient. Docker's standalone restart policy responds to process
 exit, not to an `unhealthy` status.
-
-To test the frontend directly from the host with grpcurl installed:
-
-```bash
-grpcurl -plaintext 127.0.0.1:9067 \
-  cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
-```
 
 ## Configuration
 
@@ -231,27 +164,11 @@ window, through block 3,643,309.
 
 ## Serving remote clients with TLS
 
-Provide a certificate for your hostname and a key readable by UID `10001`:
-
-```bash
-docker run -d \
-  --name zovereign \
-  --restart unless-stopped \
-  --stop-timeout 120 \
-  --mount type=volume,src=zovereign-data,dst=/data \
-  --mount type=bind,src=/absolute/path/to/tls,dst=/tls,readonly \
-  -e TLS_CERT=/tls/fullchain.pem \
-  -e TLS_KEY=/tls/privkey.pem \
-  -p 8233:8233 \
-  -p 9067:9067 \
-  zovereign:local
-```
-
-The certificate and key must already exist; this image does not provision or
-renew them. Without them, gRPC uses plaintext, suitable for the loopback-bound
-default or a trusted tunnel. The internal TLS health probe skips certificate
-hostname verification on loopback; wallet clients must verify the public
-server certificate normally.
+To connect a phone, follow the [private wallet connection guide](wallet.md#connect-a-phone-wallet).
+For deployments that manage their own TLS, mount the certificate and key read-only
+and set `TLS_CERT` and `TLS_KEY` to their paths inside the container. UID `10001`
+needs read access. The operator handles certificate renewal. The internal health
+probe connects over loopback. Wallets must verify the server certificate against its hostname.
 
 ## Trust and validation boundary
 
@@ -288,33 +205,21 @@ publisher. It published gRPC on localhost and the VPS's Tailscale IP, retaining
 loopback-only RPC inside the container. Docker log rotation was bounded to
 three 20 MiB files. Build caches and superseded images were pruned after builds.
 
-Raw acceptance reports stay on the development host because they can contain
-deployment details. To reproduce the checks, use the commands below and keep
-your report outside the repository or in the ignored `output/` directory.
+For the commands and pass criteria, see [mainnet acceptance on a test host](testing/test-cli-on-a-vm.md#b-test-a-real-mainnet-node).
 
-Run the same tests inside the actual runtime image:
+## Run the published image directly
 
 ```bash
-docker run --rm --entrypoint python3 \
-  -e STACK_MODULE=/opt/zovereign/stack.py \
-  --mount type=bind,src="$(pwd)/tests",dst=/tests,readonly \
-  zovereign:local /tests/test_stack.py
+docker run -d \
+  --name zovereign --restart unless-stopped --stop-timeout 120 \
+  --log-driver json-file --log-opt max-size=20m --log-opt max-file=3 \
+  --mount type=volume,src=zovereign-data,dst=/data \
+  -p 8233:8233 -p 127.0.0.1:9067:9067 \
+  ghcr.io/zcashlabs/zovereign:latest
 ```
 
-For full acceptance on a clean volume, require `healthy`, confirm logs report
-loading the restored lightwalletd cache, compare both services' tips, call
-`GetBlock` and `GetLightdInfo`, restart the container, and confirm neither
-snapshot downloads again. Never use the production publisher's data volume
-for this test.
+Docker pulls the image on first use. For release tags and the weekly build
+schedule, see [image publication](../CONTRIBUTING.md#continuous-integration-and-image-publication).
 
-On the Docker host, run the opt-in real-mainnet acceptance check after starting
-the container:
-
-```bash
-python3 tests/accept_mainnet.py --container zovereign --restart \
-  --output /absolute/path/to/mainnet-validation.json
-```
-
-It waits for application readiness, checks the imported snapshot height and
-temporary archive cleanup, captures cache-load logs, and verifies database reuse
-after restarting the container. This test does not run in fixture CI.
+If you already run this container, `zovereign adopt --container zovereign` lets
+the CLI manage it using its existing volume. See [compatible updates and rollback](cli.md#update-contract-and-recovery).

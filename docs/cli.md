@@ -1,40 +1,20 @@
-# Zovereign CLI
+# Node CLI reference
 
-## Run your own Zcash mainnet node
+<a id="run-your-own-zcash-mainnet-node"></a>
 
-The CLI manages a Docker container that runs Zakura and lightwalletd. For a
-fresh node, Docker needs at least **4 CPUs, 15 GiB of usable RAM, and 700 GiB
-free on its data volume**. Plan for 16 GiB of RAM and a 1 TB SSD. On Intel
-and AMD machines, the CPU must expose BMI2 and ADX. If the node will run on
-a Linux server, SSH into it and follow these steps there. If it will run on
-your Mac, allocate those resources to Docker's Linux VM.
+For first-time setup, follow [Run a node and local wallet](../README.md#run-a-node-and-local-wallet).
+The commands below cover operating an installed node.
 
-1. **Install the CLI and start Docker.** Once the first signed CLI release is
-   published, use the [one-command installer](../README.md#install-the-cli-on-macos-or-linux)
-   and open a fresh terminal or SSH session. Until then, [build from source](#build-from-source)
-   and use `./target/debug/zovereign` in place of `zovereign` below.
-2. **Start the node.** Run `zovereign check` to check Docker and its resources,
-   then `zovereign up` (an alias for `zovereign setup`). Setup checks free space on the data volume and starts
-   the snapshot download. The first sync can take several hours.
-3. **Wait for readiness.** Run `zovereign status --watch`. When it shows
-   `ready`, press Ctrl+C to leave the watch. The node keeps running.
-4. **Connect your wallet.** Run `zovereign health` to verify that lightwalletd
-   serves a recent block. Run `zovereign connect --device local` on the Docker
-   host to verify and display the local wallet endpoint. [Connect a wallet](#connect-a-wallet)
+<a id="wallet-on-the-node-host"></a>
+<a id="connect-a-phone-wallet"></a>
 
 ## Connect a wallet
 
-Run setup commands on the machine running Docker. If your node is on a VM or bare-metal server, SSH into that host. The printed loopback address is for a wallet running on that host.
-
-If you started a compatible container with Compose or Docker and haven’t configured the CLI yet, run `zovereign adopt --container zovereign` first, substituting your container name. Run `zovereign health`. Continue when it reports `ready: true`, which means lightwalletd served a recent compact block. If the node is catching up, run `zovereign status --watch` and press Ctrl+C when it shows `ready`.
-
-### Wallet on the node host
-
-1. On the host, run `zovereign connect --device local`. Look for `ready: true` and copy the printed `endpoint`. A default installation prints `http://127.0.0.1:9067`. The CLI discovers a custom published port automatically.
-2. In your wallet’s **custom server** setting, enter that URL and save. If it asks for separate fields, use the printed host and port with TLS off for this loopback connection. This route requires a wallet that accepts a local plaintext server.
-3. Run the wallet’s server test or sync. A successful server test or a wallet scan that catches up to your node confirms the connection.
-
-**Using the bundled Linux wallet?** On a supported Linux host with util-linux, the connect command also saves the endpoint for the current user and asks before changing an existing one. Run `zovereign wallet sync` followed by `zovereign wallet balance`. For a new wallet, first follow [First use](wallet.md#first-use). To select another profile, pass the same `--wallet-dir PATH` to `connect --device local` and to `wallet`.
+From the node host, check `zovereign health` and look for `ready: true`. Choose
+the instructions for a [bundled wallet on the node host](wallet.md#connect-and-create-your-wallet),
+[a Mac or Linux wallet on another computer](wallet.md#connect-to-a-node-on-another-computer),
+[an app on the same computer](wallet.md#wallet-on-the-node-host) or
+[a phone](wallet.md#connect-a-phone-wallet).
 
 ### Wallet request limits
 
@@ -50,9 +30,15 @@ Look for `wallet_limits.max_active_rpcs` and `wallet_limits.max_block_scans`. If
 
 ## Install a release
 
-Use the [README install command](../README.md#install-the-cli-on-macos-or-linux)
-in Bash or Zsh on your Mac or Linux host. For a specific version, use that
-release's pinned command from its release notes. The downloaded script
+When a signed CLI release is available, use its pinned install command from
+the release notes, or use the command below on macOS or Linux. The current
+[source installation instructions](../README.md#2-install-zovereign) work before that release.
+
+```sh
+installer=$(curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/zcashlabs/zovereign/main/scripts/install-cli.sh) && /bin/sh -c "$installer"
+```
+
+The downloaded script
 fetches assets from that same version, checks the Sigstore signature on
 `SHA256SUMS` against this project's release workflow on `main`, and checks the
 binary's SHA-256 before replacing `~/.local/bin/zovereign`.
@@ -67,6 +53,8 @@ immediately. To update later, run `zovereign update`; see
 installer again also updates the CLI binary.
 
 ## Build from source
+
+To install the CLI for everyday use, follow [the node guide](../README.md#2-install-zovereign). To run it directly from a development checkout, use the commands below.
 
 Requires Rust 1.89+ to build, and the Docker CLI with access to a running Linux
 Docker engine to operate the stack. Compose, Node.js, Python and Rust are not
@@ -127,6 +115,7 @@ zovereign --stats                  # alias for stats
 zovereign stats --watch
 zovereign logs --follow
 zovereign connect --device local
+zovereign connect --device private
 zovereign doctor
 zovereign repair --action restart
 zovereign up                       # alias for setup
@@ -330,94 +319,12 @@ PR binaries report the workspace version. The workflow run identifies the exact
 revision. The installer downloads signed binaries from numbered GitHub Releases.
 To build or test the PR yourself, follow the [VM and bare-metal test guide](testing/test-cli-on-a-vm.md#prepare-a-clean-checkout).
 
+<a id="real-docker-management-integration"></a>
+
 ## Verification
 
-Use the [VM test guide](testing/test-cli-on-a-vm.md) from a Linux guest, a Mac with a Docker VM,
-or a macOS/Linux workstation with a named remote Docker context. It covers small Docker fixtures
-and full Mainnet acceptance on a Linux engine with enough CPU, RAM and volume space.
-
-```bash
-cargo fmt --check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --locked
-cargo doc --workspace --no-deps --locked
-cargo build --locked
-python3 -m unittest discover -s tests -p 'test_cli_*.py' -v
-```
-
-The default suite uses a fake Docker boundary and covers argument parsing, adoption, engine identity changes, intentional
-stops, compatibility rejection before shutdown, retained-container rollback,
-interrupted update recovery, TLS/settings preservation and structured progress.
-CLI self-update tests run only with `ZOVEREIGN_TEST_BINARY` set to a versioned
-release build (see CONTRIBUTING.md). They cover signature rejection, in-place
-replacement and the runtime hand-off, using a local release fixture.
-The real-Docker tests below are skipped unless explicitly enabled. When enabled,
-a missing CLI or unavailable engine fails the suite rather than skipping it.
-
-### Real Docker management integration
-
-These POSIX-shell commands are identical on macOS and Linux hosts or VMs.
-Start your chosen Docker engine first using its normal platform tools. Neither
-the CLI nor the test suite creates or resets a VM, starts Docker, switches Docker
-contexts, or requires a particular provider. The suite selects the current named
-context once and pins it for the run, including cleanup.
-
-```bash
-cd /path/to/zovereign
-docker context show
-docker info
-cargo build --locked
-ZOVEREIGN_DOCKER_INTEGRATION=1 python3 tests/test_cli_docker.py -v
-```
-
-To select a different existing engine without changing your default context,
-replace `my-engine` with its context name:
-
-```bash
-ZOVEREIGN_DOCKER_CONTEXT=my-engine ZOVEREIGN_DOCKER_INTEGRATION=1 \
-  python3 tests/test_cli_docker.py -v
-```
-
-For local Mac prerequisites, start Docker Desktop or your existing Colima profile
-as you normally do; then select its context yourself. For Linux, start/access
-Docker using that distribution's setup, including rootless Docker where appropriate.
-Remote engines use named Docker contexts with existing authentication. Engine-side
-checks and named volumes do not depend on the controlling host's filesystem.
-For interactive command-by-command testing with a persistent small deployment,
-see [the manual CLI walkthrough](manual-cli.md).
-
-The host needs Python 3.9+ for the test harness, the Docker CLI, and a compiled
-CLI. The first run pulls a small, digest-pinned Python Alpine base image, then
-builds two compatible image revisions and one incompatible image. Registry
-access is needed for the base pull. Updates use `--local-image`. Set `ZOVEREIGN_TEST_BINARY`
-if your binary is outside `target/debug/zovereign`. Unset `ZOVEREIGN_DOCKER`
-and `FAKE_DOCKER_STATE`; the suite rejects fake-engine overrides.
-
-Coverage uses real Docker adoption (including setup's adoption path), health,
-stats, logs, port settings, start/stop, durable volume identity, compatible
-image replacement, acceptance, rollback, incompatible/missing-image rejection,
-and recovery from a seeded interrupted-update journal. Environment overrides,
-read-only mounts and logging options must survive replacement. The monitor
-respects intentional stops. Both native monitor formats are exercised with nondefault
-Docker paths/configuration and a service environment lacking the installing shell's PATH.
-Recovery seeds real stopped
-and renamed containers with a saved update journal.
-Adoption must preserve container identity, mounts and runtime settings, including
-when rejecting an unsupported database version.
-
-Each run has unique names and a run label. Cleanup inspects that label before
-removing only its own containers, volumes and images, including after failures.
-It never prunes Docker or mounts deployment data. An interrupted test process
-can leave objects under the printed `zovereign-it-*` prefix; inspect them before
-removing them. No Mainnet data or large disk allocation is required.
-
-The tiny HTTP fixture follows the management contract; it contains neither
-Zakura nor lightwalletd. These tests verify the host CLI's Docker lifecycle,
-not Zcash synchronization, gRPC readiness, snapshot restoration, host reboot,
-or a fresh full-runtime installation. Production capacity checks stay enforced.
-Run the existing runtime image tests when changing the supervisor, then opt-in
-mainnet acceptance on a capable host with dedicated volumes before claiming a
-full restore. Never use a production volume for failure injection.
+Contributors can run the [automated Docker tests](../CONTRIBUTING.md#host-cli)
+or follow the [VM test guide](testing/test-cli-on-a-vm.md) to verify a full mainnet installation.
 
 ## Rust guidance
 

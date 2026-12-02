@@ -92,8 +92,12 @@ jobs:
             platform: linux-amd64
           - runner: ubuntu-24.04-arm
             platform: linux-arm64
+          - runner: macos-15
+            platform: darwin-arm64
+          - runner: macos-15-intel
+            platform: darwin-amd64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v4
@@ -116,6 +120,11 @@ jobs:
           cp -a "$RUNNER_TEMP/wallet" "$RUNNER_TEMP/dev-wallet"
           printf 'dev\n' > "$RUNNER_TEMP/dev-wallet/VERSION"
           ZOVEREIGN_DEV_WALLET_BUNDLE="$RUNNER_TEMP/dev-wallet" python3 tests/wallet_cli_linux.py -v
+      - uses: actions/setup-go@v5
+        if: runner.os == 'macOS'
+        with:
+          go-version: '1.27.3'
+          cache: false
       - name: Exercise funded payments and interrupted submissions on Regtest
         env:
           ZOVEREIGN_TEST_WALLET_BUNDLE: ${{ runner.temp }}/wallet

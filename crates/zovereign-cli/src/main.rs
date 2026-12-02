@@ -54,7 +54,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Commands {
-    /// Create or inspect a private local wallet (Linux).
+    /// Create or inspect a private local wallet (macOS or Linux).
     Wallet(wallet::Wallet),
     /// Install and start the node and lightwalletd; downloads begin after checks.
     #[command(visible_alias = "up")]

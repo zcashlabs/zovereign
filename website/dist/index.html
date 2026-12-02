@@ -48,7 +48,7 @@
       <p class="kicker"><span class="dot" aria-hidden="true"></span> Self-hosted Zcash infrastructure · one Docker image</p>
       <h1 id="hero-title" class="display">Run your own Zcash stack.</h1>
       <p class="lede">Zovereign lets you run <strong>lightwalletd</strong> and a <strong>Zcash archive full node</strong> with one command. Connect your local wallet to your own infrastructure, transact without a third-party RPC provider, and build privacy-focused apps.</p>
-      <p class="platform-note"><strong>Native AMD64 &amp; ARM64.</strong> Run on Linux, or use Docker Desktop on macOS and Windows.</p>
+      <p class="platform-note"><strong>Native AMD64 &amp; ARM64.</strong> Run the node and wallet on Linux or macOS. On a Mac, Docker Desktop runs the node.</p>
       <div class="hero-actions">
         <a class="btn btn-gold" href="#install">Get started <span aria-hidden="true">→</span></a>
         <a class="btn btn-ghost" href="#inside">How it works</a>
@@ -100,79 +100,37 @@
   <div class="wrap">
     <div class="sec-head on-dark">
       <h2 id="install-title" class="h2">Get started</h2>
-      <p class="sec-intro">No registry login, separate RPC provider, Docker-in-Docker or RPC credentials. Pick one way to run it. Both create the same <code>zovereign</code> container and <code>zovereign-data</code> volume.</p>
+      <p class="sec-intro">Install the CLI on the machine that will run your node. Once the node is ready, connect a wallet to it.</p>
     </div>
 
     <div class="tabs" data-tabs>
-      <div class="tablist" role="tablist" aria-label="Install method" hidden>
-        <button role="tab" id="tab-run" aria-controls="panel-run" aria-selected="true">Published image</button>
-        <button role="tab" id="tab-compose" aria-controls="panel-compose" aria-selected="false">Build with Compose</button>
+      <div class="tablist" role="tablist" aria-label="Setup guides" hidden>
+        <button role="tab" id="tab-node" aria-controls="panel-node" aria-selected="true">Set up a node</button>
+        <button role="tab" id="tab-wallet" aria-controls="panel-wallet" aria-selected="false">Connect a wallet</button>
       </div>
-
-      <div class="panel" id="panel-run" role="tabpanel" aria-labelledby="tab-run">
-        <h3 class="panel-h">Published image <span>· nothing to clone</span></h3>
+      <div class="panel" id="panel-node" role="tabpanel" aria-labelledby="tab-node">
+        <h3 class="panel-h">Run your node</h3>
+        <p>Docker needs 4 CPUs, 15 GiB of usable RAM and 700 GiB free on the data volume. Follow the node guide to install the CLI. Then run these commands one at a time.</p>
         <div class="code">
-          <div class="code-bar"><span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="code-name">shell</span><button class="copy" type="button" data-copy="cmd-run" hidden><span class="copy-label">Copy</span></button></div>
-<pre id="cmd-run"><code>docker run -d \
-  --name zovereign --restart unless-stopped --stop-timeout 120 \
-  --log-driver json-file --log-opt max-size=20m --log-opt max-file=3 \
-  --mount type=volume,src=zovereign-data,dst=/data \
-  -p 8233:8233 -p 127.0.0.1:9067:9067 \
-  ghcr.io/zcashlabs/zovereign:latest</code></pre>
+          <div class="code-bar"><span class="code-name">node</span><button class="copy" type="button" data-copy="cmd-node" hidden><span class="copy-label">Copy</span></button></div>
+<pre id="cmd-node"><code>zovereign check
+zovereign up
+zovereign status --watch</code></pre>
         </div>
-        <ul class="flag-notes">
-          <li>Docker automatically selects the AMD64 or ARM64 image. Use the same command on either.</li>
-          <li><code>--mount …zovereign-data</code> keeps databases and download progress across container replacement.</li>
-          <li><code>127.0.0.1:9067</code> publishes wallet gRPC to your machine only.</li>
-          <li><code>--stop-timeout 120</code> gives both databases time to flush on stop.</li>
-        </ul>
+        <p>When the status shows <code>ready</code>, press Ctrl+C and run <code>zovereign health</code>.</p>
+        <p class="docs-cta"><a class="btn btn-gold" href="https://github.com/zcashlabs/zovereign/blob/main/README.md#run-a-node-and-local-wallet">Open the node setup guide <span aria-hidden="true">→</span></a></p>
       </div>
-
-      <div class="panel" id="panel-compose" role="tabpanel" aria-labelledby="tab-compose">
-        <h3 class="panel-h">From source <span>· build locally with Compose</span></h3>
+      <div class="panel" id="panel-wallet" role="tabpanel" aria-labelledby="tab-wallet">
+        <h3 class="panel-h">Use your wallet</h3>
+        <p>When <code>zovereign health</code> reports <code>ready: true</code>, follow the wallet guide to install the helper on macOS or Linux. Run <code>zovereign connect --device local</code> to save your node’s address. For a new wallet, run <code>zovereign wallet init</code> once and back up the recovery words.</p>
         <div class="code">
-          <div class="code-bar"><span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="code-name">shell</span><button class="copy" type="button" data-copy="cmd-compose" hidden><span class="copy-label">Copy</span></button></div>
-<pre id="cmd-compose"><code>git clone https://github.com/zcashlabs/zovereign.git
-cd zovereign
-docker compose up -d --build</code></pre>
+          <div class="code-bar"><span class="code-name">wallet</span><button class="copy" type="button" data-copy="cmd-wallet" hidden><span class="copy-label">Copy</span></button></div>
+<pre id="cmd-wallet"><code>zovereign wallet sync
+zovereign wallet balance</code></pre>
         </div>
-        <ul class="flag-notes">
-          <li>Builds natively for your machine’s AMD64 or ARM64 CPU.</li>
-          <li>Same defaults: bounded logs, two-minute shutdown grace, loopback gRPC, persistent volume.</li>
-          <li>Optional: copy <code>.env.example</code> to <code>.env</code> to change ports, download concurrency or disk reserve.</li>
-          <li>Pause with <code>docker compose stop</code>; resume with <code>docker compose start</code>.</li>
-        </ul>
+        <p class="docs-cta"><a class="btn btn-gold" href="https://github.com/zcashlabs/zovereign/blob/main/docs/wallet.md">Open the wallet guide <span aria-hidden="true">→</span></a> <a href="https://github.com/zcashlabs/zovereign/blob/main/docs/wallet.md#connect-a-phone-wallet">Connect a phone wallet</a></p>
       </div>
     </div>
-
-    <ol class="after" aria-label="Connect your wallet in three steps" role="list">
-      <li class="after-step">
-        <h3>Check logs</h3>
-        <p class="after-note">Follow the download and startup progress.</p>
-        <div class="code sm">
-          <div class="code-bar"><span class="code-name">logs</span><button class="copy" type="button" data-copy="cmd-logs" hidden><span class="copy-label">Copy</span></button></div>
-<pre id="cmd-logs"><code>docker logs -f --tail=100 zovereign</code></pre>
-        </div>
-        <span class="after-arrow" aria-hidden="true">→</span>
-      </li>
-      <li class="after-step">
-        <h3>Wait for healthy</h3>
-        <p class="after-note">Check until the status changes from <code>starting</code> to <code>healthy</code>.</p>
-        <div class="code sm">
-          <div class="code-bar"><span class="code-name">health</span><button class="copy" type="button" data-copy="cmd-health" hidden><span class="copy-label">Copy</span></button></div>
-<pre id="cmd-health"><code>docker inspect --format '{{.State.Health.Status}}' zovereign</code></pre>
-        </div>
-        <span class="after-arrow" aria-hidden="true">→</span>
-      </li>
-      <li class="after-step">
-        <h3>Connect your wallet</h3>
-        <p class="after-note">Once healthy, set your wallet’s custom server to:</p>
-        <p class="endpoint"><code>127.0.0.1:9067</code></p>
-        <p class="after-note">On the computer running Docker, use a wallet that supports a custom plaintext server. Save the address and sync the wallet.</p>
-      </li>
-    </ol>
-    <p class="keep"><strong>Keep the volume.</strong> Stop gracefully with <code>docker stop -t 120 zovereign</code>. Removing or replacing the container keeps <code>zovereign-data</code>; deleting the volume means downloading ~300 GB again.</p>
-    <p class="docs-cta"><a class="btn btn-gold" href="https://github.com/zcashlabs/zovereign/blob/main/docs/single-container.md">Read the deployment guide <span aria-hidden="true">→</span></a> <span>Updating, storage, recovery, configuration and TLS.</span></p>
   </div>
 </section>
 
@@ -369,7 +327,7 @@ docker compose up -d --build</code></pre>
       </details>
       <details>
         <summary>How do I update without losing anything?</summary>
-        <p>Pull the new image, stop with a 120-second grace period, remove the container, and run the same command again with the same <code>zovereign-data</code> volume. The databases stay put. Check release notes first: an incompatible database is refused, not silently replaced. Choose a version tag from the <a href="https://github.com/zcashlabs/zovereign/releases">releases page</a>, or pin a <code>sha-&lt;commit&gt;</code> tag or digest for controlled upgrades.</p>
+        <p>For a CLI-managed node, run <code>zovereign update --runtime-only --check</code> to check compatibility. A compatible update keeps the data volume. Follow the <a href="https://github.com/zcashlabs/zovereign/blob/main/docs/cli.md#update-the-cli-and-runtime">update and rollback instructions</a>.</p>
       </details>
     </div>
   </div>
@@ -408,7 +366,8 @@ docker compose up -d --build</code></pre>
       <ul>
         <li><a href="https://github.com/zcashlabs/zovereign">Source on GitHub</a></li>
         <li><a href="https://github.com/zcashlabs/zovereign/releases/latest">Latest release</a></li>
-        <li><a href="https://github.com/zcashlabs/zovereign/blob/main/docs/single-container.md">Deployment guide</a></li>
+        <li><a href="https://github.com/zcashlabs/zovereign/blob/main/README.md#run-a-node-and-local-wallet">Node setup guide</a></li>
+        <li><a href="https://github.com/zcashlabs/zovereign/blob/main/docs/wallet.md">Wallet guide</a></li>
         <li><a href="https://github.com/zcashlabs/zovereign/blob/main/CONTRIBUTING.md">Contributing &amp; tests</a></li>
         <li><a href="https://github.com/zcashlabs/zovereign/blob/main/docs/single-container.md#trust-and-validation-boundary">Trust boundary</a></li>
       </ul>

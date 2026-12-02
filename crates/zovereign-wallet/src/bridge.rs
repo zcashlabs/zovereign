@@ -128,7 +128,7 @@ pub(super) fn exchange(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("Start bundled wallet runtime (requires Linux with glibc)")?;
+        .context("Start bundled wallet runtime (check the bundle matches your host)")?;
     let result = (|| {
         let mut input = child.stdin.take().context("Open wallet request pipe")?;
         serde_json::to_writer(&mut input, request)?;

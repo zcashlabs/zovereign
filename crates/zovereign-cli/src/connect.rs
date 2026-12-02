@@ -27,7 +27,7 @@ pub(super) struct Connect {
     /// Exact Tailscale device DNS name, stable ID, or IP. Omit to select from your devices.
     #[arg(long, requires = "device")]
     peer: Option<String>,
-    /// Local Linux wallet profile to configure (defaults to the standard wallet directory).
+    /// Local wallet profile to configure (defaults to the standard wallet directory).
     #[arg(long, requires = "device")]
     wallet_dir: Option<std::path::PathBuf>,
     /// Test this wallet endpoint from this computer, without a Docker installation.
@@ -142,12 +142,11 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
     if local {
         let address = format!("http://{backend}");
         let mut result = probe::test(&address)?;
-        let supports_wallet =
-            cfg!(target_os = "linux") && std::path::Path::new("/usr/bin/flock").exists();
-        ensure!(
-            supports_wallet || args.wallet_dir.is_none(),
-            "Saving a wallet profile requires Linux with util-linux"
-        );
+        let support = zovereign_wallet::Wallet::check_host();
+        let supports_wallet = support.is_ok();
+        if args.wallet_dir.is_some() {
+            support?;
+        }
         if supports_wallet {
             let wallet = crate::wallet::open(args.wallet_dir.as_deref())?;
             let saved = wallet.saved_endpoint()?;
@@ -163,7 +162,7 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
         }
         result["wallet_endpoint_saved"] = json!(supports_wallet);
         result["instructions"] = json!(if supports_wallet {
-            "Connected to your local node. Your Linux wallet will use this endpoint. You can also copy it to another wallet on this computer."
+            "Connected to your local node. Your bundled wallet will use this endpoint. You can also copy it to another wallet on this computer."
         } else {
             "Copy this endpoint into your wallet's custom-server setting on this computer."
         });
