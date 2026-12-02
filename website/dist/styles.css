@@ -149,7 +149,7 @@ strong { font-weight: 650; }
 .stack-port { fill: var(--gold); stroke: var(--ink); stroke-width: 2; }
 .stack-device { fill: var(--paper); stroke: var(--ink); stroke-width: 2; }
 .stack-screen { fill: var(--gold-2); }
-.stack-device-dot, .stack-laptop-base { fill: var(--ink); }
+.stack-laptop-base { fill: var(--ink); }
 .stack-wallet-mark { font: 600 18px var(--f-mono); fill: var(--ink); }
 .stack-wallet-label { font: 500 25px var(--f-sans); fill: var(--green); }
 

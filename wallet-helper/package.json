@@ -1,0 +1,7 @@
+{
+  "name": "zovereign-wallet-helper",
+  "private": true,
+  "type": "module",
+  "dependencies": { "@zcashlabs/zcash.js": "0.1.3" },
+  "devDependencies": { "@types/node": "22.15.30", "typescript": "5.9.3" }
+}

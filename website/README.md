@@ -11,7 +11,7 @@ in `dist/`:
 | `dist/favicon.svg` | Site icon. |
 
 There is no build step, package manifest or framework. The page works without
-JavaScript: both install methods show in full and the FAQ uses native
+JavaScript: both the node and wallet instructions show in full and the FAQ uses native
 `<details>`. Fonts come from
 Google Fonts (Fraunces, Instrument Sans, JetBrains Mono), with system serif,
 sans-serif and monospace fallbacks if they fail to load.
@@ -58,7 +58,7 @@ canonical and Open Graph URLs in `index.html`.
 - Never show `docker compose down -v` as an ordinary stop command. It
   deletes the persistent volume.
 - The hero uses a simple inline SVG: one container holding the Zakura archive
-  node and lightwalletd, with wallets connected to lightwalletd. Edit the SVG
+  node and lightwalletd, with a local wallet connected to lightwalletd. Edit the SVG
   directly; its `.stack-*` styles use the page's colour and typography tokens.
   Keep snapshot bootstrap described accurately; the image does not rebuild
   historical state from genesis.

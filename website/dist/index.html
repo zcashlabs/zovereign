@@ -47,8 +47,8 @@
     <div class="hero-copy">
       <p class="kicker"><span class="dot" aria-hidden="true"></span> Self-hosted Zcash infrastructure · one Docker image</p>
       <h1 id="hero-title" class="display">Run your own Zcash stack.</h1>
-      <p class="lede">Zovereign lets you run <strong>lightwalletd</strong> and a <strong>Zcash archive full node</strong> with one command. Connect your wallets to your own infrastructure, transact without a third-party RPC provider, and build privacy-focused apps.</p>
-      <p class="platform-note"><strong>Native AMD64 &amp; ARM64.</strong> Run on Linux, or use Docker Desktop on macOS and Windows.</p>
+      <p class="lede">Zovereign lets you run <strong>lightwalletd</strong> and a <strong>Zcash archive full node</strong> with one command. Connect your local wallet to your own infrastructure, transact without a third-party RPC provider, and build privacy-focused apps.</p>
+      <p class="platform-note"><strong>Native AMD64 &amp; ARM64.</strong> Run the node and wallet on Linux or macOS. On a Mac, Docker Desktop runs the node.</p>
       <div class="hero-actions">
         <a class="btn btn-gold" href="#install">Get started <span aria-hidden="true">→</span></a>
         <a class="btn btn-ghost" href="#inside">How it works</a>
@@ -63,7 +63,7 @@
     <figure class="hero-fig">
       <svg class="stack-illustration" viewBox="0 0 600 575" role="img" aria-labelledby="fig1-t fig1-d">
         <title id="fig1-t">One box. Your Zcash infrastructure.</title>
-        <desc id="fig1-d">One Zovereign container runs a Zakura full archive node and lightwalletd. The node supplies lightwalletd inside the box. Your Zcash wallets connect directly to lightwalletd on your own infrastructure. Both services bootstrap from published snapshots.</desc>
+        <desc id="fig1-d">One Zovereign container runs a Zakura full archive node and lightwalletd. The node supplies lightwalletd inside the box. A wallet on the node host connects to lightwalletd over loopback. Both services bootstrap from published snapshots.</desc>
 
         <rect class="stack-box" x="100" y="48" width="400" height="304" rx="18"/>
         <text class="stack-brand" x="300" y="88" text-anchor="middle">ZOVEREIGN</text>
@@ -79,22 +79,16 @@
         <text class="stack-service" x="300" y="292" text-anchor="middle">lightwalletd</text>
         <path class="stack-link" d="M300 319 V352"/>
 
-        <path class="stack-wallet-link" d="M300 352 V394 M180 428 V394 H420 V444"/>
+        <path class="stack-wallet-link" d="M300 352 V444"/>
         <circle class="stack-port" cx="300" cy="352" r="5"/>
 
         <g aria-hidden="true">
-          <rect class="stack-device" x="148" y="428" width="64" height="100" rx="11"/>
-          <rect class="stack-screen" x="156" y="442" width="48" height="66" rx="3"/>
-          <path class="stack-rule" d="M174 435 H186"/>
-          <circle class="stack-device-dot" cx="180" cy="518" r="3"/>
-          <text class="stack-wallet-mark" x="180" y="482" text-anchor="middle">ZEC</text>
-
-          <rect class="stack-device" x="366" y="444" width="108" height="70" rx="7"/>
-          <rect class="stack-screen" x="374" y="452" width="92" height="50" rx="2"/>
-          <path class="stack-laptop-base" d="M350 514 H490 L482 525 H358 Z"/>
-          <text class="stack-wallet-mark" x="420" y="485" text-anchor="middle">ZEC</text>
+          <rect class="stack-device" x="246" y="444" width="108" height="70" rx="7"/>
+          <rect class="stack-screen" x="254" y="452" width="92" height="50" rx="2"/>
+          <path class="stack-laptop-base" d="M230 514 H370 L362 525 H238 Z"/>
+          <text class="stack-wallet-mark" x="300" y="485" text-anchor="middle">ZEC</text>
         </g>
-        <text class="stack-wallet-label" x="300" y="562" text-anchor="middle">Your Zcash wallets</text>
+        <text class="stack-wallet-label" x="300" y="562" text-anchor="middle">Local Zcash wallet</text>
       </svg>
 
     </figure>
@@ -106,79 +100,37 @@
   <div class="wrap">
     <div class="sec-head on-dark">
       <h2 id="install-title" class="h2">Get started</h2>
-      <p class="sec-intro">No registry login, separate RPC provider, Docker-in-Docker or RPC credentials. Pick one way to run it. Both create the same <code>zovereign</code> container and <code>zovereign-data</code> volume.</p>
+      <p class="sec-intro">Install the CLI on the machine that will run your node. Once the node is ready, connect a wallet to it.</p>
     </div>
 
     <div class="tabs" data-tabs>
-      <div class="tablist" role="tablist" aria-label="Install method" hidden>
-        <button role="tab" id="tab-run" aria-controls="panel-run" aria-selected="true">Published image</button>
-        <button role="tab" id="tab-compose" aria-controls="panel-compose" aria-selected="false">Build with Compose</button>
+      <div class="tablist" role="tablist" aria-label="Setup guides" hidden>
+        <button role="tab" id="tab-node" aria-controls="panel-node" aria-selected="true">Set up a node</button>
+        <button role="tab" id="tab-wallet" aria-controls="panel-wallet" aria-selected="false">Connect a wallet</button>
       </div>
-
-      <div class="panel" id="panel-run" role="tabpanel" aria-labelledby="tab-run">
-        <h3 class="panel-h">Published image <span>· nothing to clone</span></h3>
+      <div class="panel" id="panel-node" role="tabpanel" aria-labelledby="tab-node">
+        <h3 class="panel-h">Run your node</h3>
+        <p>Docker needs 4 CPUs, 15 GiB of usable RAM and 700 GiB free on the data volume. Follow the node guide to install the CLI. Then run these commands one at a time.</p>
         <div class="code">
-          <div class="code-bar"><span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="code-name">shell</span><button class="copy" type="button" data-copy="cmd-run" hidden><span class="copy-label">Copy</span></button></div>
-<pre id="cmd-run"><code>docker run -d \
-  --name zovereign --restart unless-stopped --stop-timeout 120 \
-  --log-driver json-file --log-opt max-size=20m --log-opt max-file=3 \
-  --mount type=volume,src=zovereign-data,dst=/data \
-  -p 8233:8233 -p 127.0.0.1:9067:9067 \
-  ghcr.io/zcashlabs/zovereign:latest</code></pre>
+          <div class="code-bar"><span class="code-name">node</span><button class="copy" type="button" data-copy="cmd-node" hidden><span class="copy-label">Copy</span></button></div>
+<pre id="cmd-node"><code>zovereign check
+zovereign up
+zovereign status --watch</code></pre>
         </div>
-        <ul class="flag-notes">
-          <li>Docker automatically selects the AMD64 or ARM64 image. Use the same command on either.</li>
-          <li><code>--mount …zovereign-data</code> keeps databases and download progress across container replacement.</li>
-          <li><code>127.0.0.1:9067</code> publishes wallet gRPC to your machine only.</li>
-          <li><code>--stop-timeout 120</code> gives both databases time to flush on stop.</li>
-        </ul>
+        <p>When the status shows <code>ready</code>, press Ctrl+C and run <code>zovereign health</code>.</p>
+        <p class="docs-cta"><a class="btn btn-gold" href="https://github.com/zcashlabs/zovereign/blob/main/README.md#run-a-node-and-local-wallet">Open the node setup guide <span aria-hidden="true">→</span></a></p>
       </div>
-
-      <div class="panel" id="panel-compose" role="tabpanel" aria-labelledby="tab-compose">
-        <h3 class="panel-h">From source <span>· build locally with Compose</span></h3>
+      <div class="panel" id="panel-wallet" role="tabpanel" aria-labelledby="tab-wallet">
+        <h3 class="panel-h">Use your wallet</h3>
+        <p>When <code>zovereign health</code> reports <code>ready: true</code>, follow the wallet guide to install the helper on macOS or Linux. Run <code>zovereign connect --device local</code> to save your node’s address. For a new wallet, run <code>zovereign wallet init</code> once and back up the recovery words.</p>
         <div class="code">
-          <div class="code-bar"><span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="code-name">shell</span><button class="copy" type="button" data-copy="cmd-compose" hidden><span class="copy-label">Copy</span></button></div>
-<pre id="cmd-compose"><code>git clone https://github.com/zcashlabs/zovereign.git
-cd zovereign
-docker compose up -d --build</code></pre>
+          <div class="code-bar"><span class="code-name">wallet</span><button class="copy" type="button" data-copy="cmd-wallet" hidden><span class="copy-label">Copy</span></button></div>
+<pre id="cmd-wallet"><code>zovereign wallet sync
+zovereign wallet balance</code></pre>
         </div>
-        <ul class="flag-notes">
-          <li>Builds natively for your machine’s AMD64 or ARM64 CPU.</li>
-          <li>Same defaults: bounded logs, two-minute shutdown grace, loopback gRPC, persistent volume.</li>
-          <li>Optional: copy <code>.env.example</code> to <code>.env</code> to change ports, download concurrency or disk reserve.</li>
-          <li>Pause with <code>docker compose stop</code>; resume with <code>docker compose start</code>.</li>
-        </ul>
+        <p class="docs-cta"><a class="btn btn-gold" href="https://github.com/zcashlabs/zovereign/blob/main/docs/wallet.md">Open the wallet guide <span aria-hidden="true">→</span></a> <a href="https://github.com/zcashlabs/zovereign/blob/main/docs/wallet.md#connect-a-phone-wallet">Connect a phone wallet</a></p>
       </div>
     </div>
-
-    <ol class="after" aria-label="Connect your wallet in three steps" role="list">
-      <li class="after-step">
-        <h3>Check logs</h3>
-        <p class="after-note">Follow the download and startup progress.</p>
-        <div class="code sm">
-          <div class="code-bar"><span class="code-name">logs</span><button class="copy" type="button" data-copy="cmd-logs" hidden><span class="copy-label">Copy</span></button></div>
-<pre id="cmd-logs"><code>docker logs -f --tail=100 zovereign</code></pre>
-        </div>
-        <span class="after-arrow" aria-hidden="true">→</span>
-      </li>
-      <li class="after-step">
-        <h3>Wait for healthy</h3>
-        <p class="after-note">Check until the status changes from <code>starting</code> to <code>healthy</code>.</p>
-        <div class="code sm">
-          <div class="code-bar"><span class="code-name">health</span><button class="copy" type="button" data-copy="cmd-health" hidden><span class="copy-label">Copy</span></button></div>
-<pre id="cmd-health"><code>docker inspect --format '{{.State.Health.Status}}' zovereign</code></pre>
-        </div>
-        <span class="after-arrow" aria-hidden="true">→</span>
-      </li>
-      <li class="after-step">
-        <h3>Connect your wallet</h3>
-        <p class="after-note">Once healthy, set your wallet’s custom server to:</p>
-        <p class="endpoint"><code>127.0.0.1:9067</code></p>
-        <p class="after-note">Use a wallet that supports plaintext connections. For remote access, use a trusted tunnel or <a href="https://github.com/zcashlabs/zovereign/blob/main/docs/single-container.md#serving-remote-clients-with-tls">configure TLS</a>.</p>
-      </li>
-    </ol>
-    <p class="keep"><strong>Keep the volume.</strong> Stop gracefully with <code>docker stop -t 120 zovereign</code>. Removing or replacing the container keeps <code>zovereign-data</code>; deleting the volume means downloading ~300 GB again.</p>
-    <p class="docs-cta"><a class="btn btn-gold" href="https://github.com/zcashlabs/zovereign/blob/main/docs/single-container.md">Read the deployment guide <span aria-hidden="true">→</span></a> <span>Updating, storage, recovery, configuration and TLS.</span></p>
   </div>
 </section>
 
@@ -250,7 +202,7 @@ docker compose up -d --build</code></pre>
       <figure class="blueprint">
         <svg viewBox="0 0 1000 560" role="img" aria-labelledby="bp-t bp-d">
           <title id="bp-t">Blueprint of the Zovereign container</title>
-          <desc id="bp-d">Inside the container boundary, Tini handles PID 1 and a Python supervisor manages the Zakura node and lightwalletd. They are joined by private RPC on 127.0.0.1:8232. Both store data in the zovereign-data volume. Port 8233 connects Zakura to Zcash peers outside. Port 9067 connects lightwalletd to a wallet on the host's loopback, or to a remote wallet through a tunnel or TLS.</desc>
+          <desc id="bp-d">Inside the container boundary, Tini handles PID 1 and a Python supervisor manages the Zakura node and lightwalletd. They are joined by private RPC on 127.0.0.1:8232. Both store data in the zovereign-data volume. Port 8233 connects Zakura to Zcash peers outside. Port 9067 connects lightwalletd to a wallet on the host’s loopback. A separate remote client connection is shown through a tunnel or TLS.</desc>
           <defs>
             <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" class="bp-grid"/></pattern>
             <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="bp-arrow"/></marker>
@@ -315,7 +267,7 @@ docker compose up -d --build</code></pre>
             <path d="M732 210 H754" class="bp-line"/>
             <rect x="754" y="196" width="20" height="28" rx="3" class="bp-port gold"/>
             <text x="786" y="194" class="bp-t sm">127.0.0.1:9067</text>
-            <g class="bp-wallet"><rect x="914" y="166" width="52" height="86" rx="10"/><rect x="922" y="180" width="36" height="52" rx="3" class="scr"/><text x="940" y="274" text-anchor="middle" class="bp-s">your wallet</text></g>
+            <g class="bp-wallet"><rect x="908" y="186" width="64" height="44" rx="4"/><rect x="914" y="192" width="52" height="31" rx="2" class="scr"/><rect x="926" y="230" width="28" height="4"/><text x="940" y="254" text-anchor="middle" class="bp-s">local wallet</text></g>
             <path d="M764 224 V392 H898" class="bp-dash wide" marker-end="url(#arr)"/>
             <text x="782" y="380" class="bp-s">tunnel or TLS</text>
             <g class="bp-wallet far"><rect x="908" y="370" width="64" height="44" rx="6"/><text x="940" y="436" text-anchor="middle" class="bp-s">remote client</text></g>
@@ -362,10 +314,6 @@ docker compose up -d --build</code></pre>
         <p>No. Zakura is bundled, its RPC listens on loopback inside the container, and lightwalletd connects to it there. There is no Docker socket, no registry login and no credentials file to manage.</p>
       </details>
       <details>
-        <summary>Can my phone wallet use it from elsewhere?</summary>
-        <p>Not by default, deliberately. gRPC binds to your host’s loopback. To serve another machine, use an SSH tunnel or a private network, or mount a certificate and key and set <code>TLS_CERT</code> / <code>TLS_KEY</code>. The <a href="https://github.com/zcashlabs/zovereign/blob/main/docs/single-container.md#serving-remote-clients-with-tls">deployment guide</a> shows the exact command.</p>
-      </details>
-      <details>
         <summary>What happens if one of the daemons crashes?</summary>
         <p>They live and die as a pair. If either exits, the supervisor stops its peer gracefully and exits, and Docker’s restart policy brings the whole stack back on the same volume.</p>
       </details>
@@ -379,7 +327,7 @@ docker compose up -d --build</code></pre>
       </details>
       <details>
         <summary>How do I update without losing anything?</summary>
-        <p>Pull the new image, stop with a 120-second grace period, remove the container, and run the same command again with the same <code>zovereign-data</code> volume. The databases stay put. Check release notes first: an incompatible database is refused, not silently replaced. Choose a version tag from the <a href="https://github.com/zcashlabs/zovereign/releases">releases page</a>, or pin a <code>sha-&lt;commit&gt;</code> tag or digest for controlled upgrades.</p>
+        <p>For a CLI-managed node, run <code>zovereign update --runtime-only --check</code> to check compatibility. A compatible update keeps the data volume. Follow the <a href="https://github.com/zcashlabs/zovereign/blob/main/docs/cli.md#update-the-cli-and-runtime">update and rollback instructions</a>.</p>
       </details>
     </div>
   </div>
@@ -418,7 +366,8 @@ docker compose up -d --build</code></pre>
       <ul>
         <li><a href="https://github.com/zcashlabs/zovereign">Source on GitHub</a></li>
         <li><a href="https://github.com/zcashlabs/zovereign/releases/latest">Latest release</a></li>
-        <li><a href="https://github.com/zcashlabs/zovereign/blob/main/docs/single-container.md">Deployment guide</a></li>
+        <li><a href="https://github.com/zcashlabs/zovereign/blob/main/README.md#run-a-node-and-local-wallet">Node setup guide</a></li>
+        <li><a href="https://github.com/zcashlabs/zovereign/blob/main/docs/wallet.md">Wallet guide</a></li>
         <li><a href="https://github.com/zcashlabs/zovereign/blob/main/CONTRIBUTING.md">Contributing &amp; tests</a></li>
         <li><a href="https://github.com/zcashlabs/zovereign/blob/main/docs/single-container.md#trust-and-validation-boundary">Trust boundary</a></li>
       </ul>

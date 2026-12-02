@@ -61,7 +61,7 @@ for the reboot and failure-recovery exercises.
 Docker selects the native Linux image for amd64 (x86_64) or arm64 (aarch64).
 The repository has CI coverage on both engine architectures and records a full
 Mainnet restore on Linux amd64. Full Mainnet acceptance on arm64 and Docker
-Desktop is still pending. [Repository platform coverage](../../README.md#quick-start)
+Desktop is still pending. [Repository platform coverage](../single-container.md#capacity-and-first-startup)
 
 On the CLI host, use Bash (type `bash` if your login shell is different),
 Git, a C linker/build tools, Python 3.9+, jq, curl, Rust 1.89+ with Cargo,
@@ -153,10 +153,8 @@ skipped. The explicit Docker run prints the selected context, executes the
 fixture tests and finishes with `OK`. It creates and cleans up its own labelled
 containers, volumes and images. Keep `real-docker.log` if a case fails.
 
-You can finish here on a small VM. To operate the fixture yourself, follow the
-[manual CLI walkthrough](../manual-cli.md) for health, stats, logs, updates and
-rollback. A Mainnet capacity warning from `zovereign check` on a small VM is
-compatible with a passing fixture suite.
+You can finish here on a small VM. Continue to B to test a real node on a host
+that meets the [mainnet requirements](../../README.md#1-check-your-machine).
 
 ## B. Test a real Mainnet node
 
@@ -246,13 +244,13 @@ saved. Return to `zv status --watch` and wait for readiness before continuing.
 ```bash
 zv --json health | jq -e '.ready == true'
 zv stats
-zv connect
+zv --json connect
 zd exec "$node" grpcurl -plaintext 127.0.0.1:9067 \
   cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock
 ```
 
 **Pass:** health serves a compact block near the tip, the direct request returns
-a block height, and `connect` reports the VM's configured gRPC binding.
+a block height, and `--json connect` reports the VM's configured gRPC binding. To verify the route from an actual wallet, follow [Connect a wallet](../cli.md#connect-a-wallet). To run the TLS and access-control tests on the host, see [Test wallet connections](../../CONTRIBUTING.md#test-wallet-connections).
 
 ### 3. Prove restart and data reuse
 

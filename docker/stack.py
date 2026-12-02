@@ -539,6 +539,8 @@ def run():
         os.setgroups([])
         os.setgid(10001)
         os.setuid(10001)
+    if "ZOVEREIGN_MAX_ACTIVE_RPCS" in os.environ or "ZOVEREIGN_MAX_BLOCK_SCANS" in os.environ:
+        command(["lightwalletd", "check-wallet-limits"], timeout=10)
     VOLUME_LOCK = (root / ".stack.lock").open("a")
     try:
         fcntl.flock(VOLUME_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)

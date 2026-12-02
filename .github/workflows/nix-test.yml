@@ -7,6 +7,7 @@ on:
       - flake.lock
       - nix/**
       - docker/stack.py
+      - docker/lightwalletd/**
       - tests/**
       - .github/workflows/nix-test.yml
   pull_request:
@@ -15,6 +16,7 @@ on:
       - flake.lock
       - nix/**
       - docker/stack.py
+      - docker/lightwalletd/**
       - tests/**
       - .github/workflows/nix-test.yml
   workflow_dispatch:

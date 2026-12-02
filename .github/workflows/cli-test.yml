@@ -1,7 +1,7 @@
 name: Test and package CLI
 on:
   pull_request:
-    paths: ['Cargo.toml', 'Cargo.lock', 'clippy.toml', 'crates/**', 'tests/test_cli*', 'tests/cli_test_support.py', 'tests/fake_docker.py', 'tests/docker_fixture/**', 'docker/stack.py', 'scripts/install-cli.sh', '.github/workflows/cli-test.yml', '.github/workflows/release.yml']
+    paths: ['Cargo.toml', 'Cargo.lock', 'clippy.toml', 'crates/**', 'wallet-helper/**', 'tests/wallet_*.py', 'tests/wallet_*.mjs', 'scripts/test-wallet-payments.sh', 'scripts/build-wallet-helper.sh', 'tests/test_cli*', 'tests/connect-fixture.mjs', 'tests/cli_test_support.py', 'tests/fake_docker.py', 'tests/docker_fixture/**', 'docker/stack.py', 'Dockerfile', 'docker/lightwalletd/**', 'scripts/install-cli.sh', '.github/workflows/cli-test.yml', '.github/workflows/release.yml']
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -41,6 +41,21 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --locked
+      - name: Install the test-only Caddy binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) asset=linux_amd64; digest=5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb ;;
+            Linux-ARM64) asset=linux_arm64; digest=5e377cff994fc9362a6fcf695c53f226cfca3a3ef85bd3a3687cf252d6310165 ;;
+            macOS-X64) asset=mac_amd64; digest=22af256a2cc45606f6bfa8786cd89130529331319665926f4e972234a658fb30 ;;
+            macOS-ARM64) asset=mac_arm64; digest=d075afc620376679a77b453399bf7ada264cab3280b2833e4ed1372abc0c1c13 ;;
+            *) exit 1 ;;
+          esac
+          dir=$(mktemp -d)
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_${asset}.tar.gz" -o "$dir/caddy.tar.gz"
+          (cd "$dir" && echo "$digest  caddy.tar.gz" | shasum -a 256 -c - && tar -xzf caddy.tar.gz caddy)
+          echo "ZOVEREIGN_TEST_CADDY=$dir/caddy" >> "$GITHUB_ENV"
       - run: python3 -m unittest discover -s tests -p 'test_cli_*.py' -v
       - name: Test self-update with a versioned build
         env:
@@ -68,6 +83,68 @@ jobs:
         with:
           name: zovereign-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/zovereign
+  wallet:
+    name: Package and reopen encrypted wallet (${{ matrix.platform }})
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+          - runner: macos-15
+            platform: darwin-arm64
+          - runner: macos-15-intel
+            platform: darwin-amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --bin zovereign
+      - name: Build and exercise the exact optional bundle
+        env:
+          VERSION: ${{ inputs.version || 'dev' }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          sh scripts/build-wallet-helper.sh "$PLATFORM" "$VERSION" "$RUNNER_TEMP/assets"
+          mkdir "$RUNNER_TEMP/wallet"
+          tar -xzf "$RUNNER_TEMP/assets/zovereign-wallet-$VERSION-$PLATFORM.tar.gz" -C "$RUNNER_TEMP/wallet"
+          export ZOVEREIGN_TEST_WALLET_BUNDLE="$RUNNER_TEMP/wallet"
+          python3 tests/wallet_helper_linux.py -v
+          # Exercise the source CLI against these same bytes under its explicit development version.
+          cp -a "$RUNNER_TEMP/wallet" "$RUNNER_TEMP/dev-wallet"
+          printf 'dev\n' > "$RUNNER_TEMP/dev-wallet/VERSION"
+          ZOVEREIGN_DEV_WALLET_BUNDLE="$RUNNER_TEMP/dev-wallet" python3 tests/wallet_cli_linux.py -v
+      - uses: actions/setup-go@v5
+        if: runner.os == 'macOS'
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - name: Exercise funded payments and interrupted submissions on Regtest
+        env:
+          ZOVEREIGN_TEST_WALLET_BUNDLE: ${{ runner.temp }}/wallet
+        run: sh scripts/test-wallet-payments.sh
+      - name: Check wallet upgrade and failed reopen
+        run: |
+          for version in 0.0.1 0.0.2; do
+            ZOVEREIGN_RELEASE_VERSION="$version" cargo build --locked --bin zovereign
+            cp target/debug/zovereign "$RUNNER_TEMP/wallet-cli-$version"
+          done
+          ZOVEREIGN_TEST_WALLET_BUNDLE="$RUNNER_TEMP/wallet" \
+          ZOVEREIGN_TEST_WALLET_PREVIOUS="$RUNNER_TEMP/wallet-cli-0.0.1" \
+          ZOVEREIGN_TEST_WALLET_NEXT="$RUNNER_TEMP/wallet-cli-0.0.2" \
+            python3 tests/wallet_cli_linux.py WalletCLI.test_upgrade_reopens_private_copy -v
+      - uses: actions/upload-artifact@v4
+        if: inputs.version != ''
+        with:
+          name: zovereign-wallet-${{ matrix.platform }}
+          path: ${{ runner.temp }}/assets/*.tar.gz
+
   docker-integration:
     name: Real Docker CLI (${{ matrix.runner }})
     strategy:

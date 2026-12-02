@@ -406,4 +406,58 @@ class Workflows(unittest.TestCase):
             result = json.loads(self.cli('update', '--cli-only', '--yes').stdout)
             self.assertEqual(result['cli_update'], 'unavailable for source builds; rerun the installer')
 
+    def test_check_human_and_json_output(self):
+        state = self.state()
+        state.update(arch='x86_64', cpus=12, memory=33547161600)
+        self.save(state)
+
+        json_report = json.loads(self.cli('check').stdout)
+        self.assertTrue(json_report['ready'])
+        self.assertEqual(json_report['memory_bytes'], 33547161600)
+        self.assertEqual(json_report['cpus'], 12)
+        self.assertEqual(json_report['engine_id'], 'vm-1')
+
+        human = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), 'check'],
+            env=self.env, text=True, capture_output=True,
+        )
+        self.assertEqual(human.returncode, 0, human.stdout + human.stderr)
+        self.assertIn('Preflight check: Ready', human.stdout)
+        self.assertIn('[ok]   Docker     linux (x86_64)', human.stdout)
+        self.assertIn('[ok]   CPUs       12 available (min 4)', human.stdout)
+        self.assertIn('[ok]   Memory     31.24 GiB available (min 15 GiB)', human.stdout)
+        self.assertIn('[info] CPU flags', human.stdout)
+        self.assertIn('[info] Storage', human.stdout)
+        self.assertIn("Next: run 'zovereign up'", human.stdout)
+        self.assertNotIn('engine id', human.stdout)
+        self.assertNotIn('issues: []', human.stdout)
+
+        self.fresh_setup()
+        state = self.state()
+        state.update(arch='x86_64', cpus=2, memory=8 * 1024**3, driver='vfs')
+        self.save(state)
+
+        failing = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), 'check'],
+            env=self.env, text=True, capture_output=True,
+        )
+        self.assertEqual(failing.returncode, 1, failing.stdout + failing.stderr)
+        self.assertIn('Preflight check: Not ready', failing.stdout)
+        self.assertIn('[fail] CPUs       2 available (min 4)', failing.stdout)
+        self.assertIn('[fail] Memory     8.00 GiB available (min 15 GiB)', failing.stdout)
+        self.assertIn('[warn] Warning    The vfs storage driver', failing.stdout)
+        self.assertIn("Fix the failed checks above, then rerun 'zovereign check'.", failing.stdout)
+
+        state = self.state()
+        state.update(arch='aarch64', cpus=4, memory=16 * 1024**3)
+        state.pop('driver', None)
+        self.save(state)
+        setup_run = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), 'setup', '--image', 'candidate', '--yes'],
+            env=self.env, text=True, capture_output=True,
+        )
+        self.assertEqual(setup_run.returncode, 0, setup_run.stdout + setup_run.stderr)
+        self.assertIn('Preflight check: Ready', setup_run.stdout)
+        self.assertNotIn("Next: run 'zovereign up'", setup_run.stdout)
+
 if __name__=='__main__':unittest.main()

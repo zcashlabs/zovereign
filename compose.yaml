@@ -9,6 +9,8 @@ services:
     restart: unless-stopped
     stop_grace_period: 2m
     environment:
+      ZOVEREIGN_MAX_ACTIVE_RPCS: ${ZOVEREIGN_MAX_ACTIVE_RPCS:-32}
+      ZOVEREIGN_MAX_BLOCK_SCANS: ${ZOVEREIGN_MAX_BLOCK_SCANS:-4}
       DOWNLOAD_WORKERS: ${DOWNLOAD_WORKERS:-3}
       DISK_RESERVE_GIB: ${DISK_RESERVE_GIB:-20}
     ports:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise bootstrap failure paths and the complete supervisor with small fixtures."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -9,7 +9,9 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import signal
+import socket
 import shutil
 import subprocess
 import sys
@@ -446,6 +448,90 @@ else:
 
 @unittest.skipUnless(shutil.which("zakurad"), "requires the real Zakura binary in the runtime image")
 class RealBinaryTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("lightwalletd"), "requires packaged runtime")
+    def test_invalid_wallet_limits_stop_before_bootstrap(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            result = subprocess.run(
+                [sys.executable, str(MODULE), "run"], text=True, capture_output=True, timeout=10,
+                env={**os.environ, "DATA_DIR": temporary,
+                     "ZOVEREIGN_MAX_ACTIVE_RPCS": "4", "ZOVEREIGN_MAX_BLOCK_SCANS": "4"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("ZOVEREIGN_MAX_BLOCK_SCANS must be below", result.stderr + result.stdout)
+            self.assertEqual(list((root / "bootstrap").iterdir()), [])
+
+    @unittest.skipUnless(shutil.which("lightwalletd") and shutil.which("grpcurl"), "requires packaged runtime")
+    def test_wallet_limits_on_both_transports(self):
+        for transport, server_flag in [("-plaintext", "--no-tls-very-insecure"),
+                                       ("-insecure", "--gen-cert-very-insecure")]:
+            with self.subTest(transport=transport), tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
+                # Both real services are reachable only on loopback inside the disposable test runtime.
+                with socket.socket() as first, socket.socket() as second:
+                    first.bind(("127.0.0.1", 0))
+                    second.bind(("127.0.0.1", 0))
+                    endpoint = f"127.0.0.1:{first.getsockname()[1]}"
+                    metrics = f"127.0.0.1:{second.getsockname()[1]}"
+                server = subprocess.Popen([
+                    "lightwalletd", "--darkside-very-insecure", server_flag, "--log-level=5",
+                    f"--data-dir={tmp}", f"--log-file={tmp}/lightd.log", f"--grpc-bind-addr={endpoint}",
+                    f"--http-bind-addr={metrics}"], start_new_session=True, stdout=subprocess.DEVNULL,
+                    env={**os.environ, "ZOVEREIGN_MAX_ACTIVE_RPCS": "3", "ZOVEREIGN_MAX_BLOCK_SCANS": "1"})
+                cleanup.callback(stack.stop, server, grace=5)
+                service = "cash.z.wallet.sdk.rpc."
+                base = ["grpcurl", transport, "-max-time", "5"]
+                proto = str(Path(tmp) / "wallet.pb")
+                for _ in range(100):
+                    self.assertIsNone(server.poll(), "lightwalletd failed to start")
+                    desc = subprocess.run([*base, "-protoset-out", proto, endpoint, "describe",
+                                           service + "CompactTxStreamer"], capture_output=True)
+                    if desc.returncode == 0:
+                        break
+                    time.sleep(.05)
+                self.assertEqual(desc.returncode, 0, desc.stderr)
+                for method, data in [("Reset", {"saplingActivation": 1, "branchID": "76b809bb", "chainName": "main"}),
+                                     ("StageBlocksCreate", {"height": 1, "count": 6, "nonce": 1}),
+                                     ("ApplyStaged", {"height": 6})]:
+                    result = subprocess.run([*base, "-d", json.dumps(data), endpoint,
+                                             service + "DarksideStreamer/" + method], capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                client = [*base, "-protoset", proto]
+                def rpc(method, data=None, verbose=False):
+                    return subprocess.run([*client, *(["-v"] if verbose else []), "-d", json.dumps(data or {}),
+                                           endpoint, service + "CompactTxStreamer/" + method],
+                                          text=True, capture_output=True, timeout=8)
+
+                def hold_request():
+                    child = subprocess.Popen(["grpcurl", transport, "-protoset", proto, "-d", "@", endpoint,
+                                              service + "CompactTxStreamer/GetTaddressBalanceStream"],
+                                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                             start_new_session=True)
+                    cleanup.callback(child.stdin.close)
+                    cleanup.callback(stack.stop, child, grace=2)
+                    child.stdin.write(json.dumps({"address": "t" + "1" * 34}).encode() + b"\n")
+                    child.stdin.flush()
+                    return child
+
+                held = [hold_request() for _ in range(3)]
+                # Allow every stream to enter its handler before probing for overload.
+                for _ in range(100):
+                    if Path(tmp, "lightd.log").read_text().count("gRPC GetTaddressBalanceStream(") >= 3:
+                        break
+                    self.assertTrue(all(child.poll() is None for child in held))
+                    time.sleep(.05)
+                result = rpc("GetLightdInfo")
+                self.assertIn("ResourceExhausted", result.stderr)
+                # Close one stream. The other two stay active while a wallet catches up.
+                held[0].stdin.close()
+                held[0].wait(timeout=5)
+                result = rpc("GetLightdInfo", verbose=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("x-zovereign-max-active-rpcs: 3", result.stdout.lower())
+                self.assertIn("x-zovereign-max-block-scans: 1", result.stdout.lower())
+                result = rpc("GetBlockRange", {"start": {"height": 1}, "end": {"height": 6}})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([int(n) for n in re.findall(r'"height":\s*"(\d+)"', result.stdout)],
+                                 list(range(1, 7)))
+
     def test_wrapper_environment_does_not_break_zakura_configuration(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

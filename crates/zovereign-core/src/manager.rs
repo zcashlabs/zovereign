@@ -10,6 +10,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The published image selected by setup unless the caller chooses another.
 pub const DEFAULT_IMAGE: &str = "ghcr.io/zcashlabs/zovereign:latest";
+/// Minimum CPU count required by Docker for a Zovereign node.
+pub const MIN_CPUS: u64 = 4;
+/// Minimum usable RAM in GiB required by Docker (a nominal 16 GiB VM reports less after kernel reservations).
+pub const MIN_MEMORY_GIB: u64 = 15;
+/// Minimum usable RAM in bytes required by Docker.
+pub const MIN_MEMORY_BYTES: u64 = MIN_MEMORY_GIB * 1024_u64.pow(3);
+/// Minimum free storage in GiB required on the data volume during setup.
+pub const MIN_FREE_STORAGE_GIB: u64 = 700;
+/// Minimum free storage in bytes required on the data volume during setup.
+pub const MIN_FREE_STORAGE_BYTES: u64 = MIN_FREE_STORAGE_GIB * 1024_u64.pow(3);
+/// Supported Docker CPU architectures for the combined runtime image.
+pub const SUPPORTED_ARCHITECTURES: &[&str] = &["x86_64", "amd64", "aarch64", "arm64"];
 // Keep this approved runtime contract aligned with the root Dockerfile.
 const SUPPORTED_ZAKURA_VERSION: &str = "1.9.0";
 const SUPPORTED_DATABASE_MAJOR: &str = "32";
@@ -108,15 +120,17 @@ impl Manager {
             issues.push("Docker must run Linux containers".to_string());
         }
         let arch = info["Architecture"].as_str().unwrap_or("unknown");
-        if !["x86_64", "amd64", "aarch64", "arm64"].contains(&arch) {
+        if !SUPPORTED_ARCHITECTURES.contains(&arch) {
             issues.push(format!("Unsupported Docker CPU architecture: {arch}"));
         }
-        if info["NCPU"].as_u64().unwrap_or(0) < 4 {
-            issues.push("Allocate at least 4 CPUs to Docker".into());
+        if info["NCPU"].as_u64().unwrap_or(0) < MIN_CPUS {
+            issues.push(format!("Allocate at least {MIN_CPUS} CPUs to Docker"));
         }
         // A nominal 16 GiB VM reports less usable RAM after kernel reservations.
-        if info["MemTotal"].as_u64().unwrap_or(0) < 15 * 1024_u64.pow(3) {
-            issues.push("Allocate 16 GiB RAM to Docker (at least 15 GiB usable)".into());
+        if info["MemTotal"].as_u64().unwrap_or(0) < MIN_MEMORY_BYTES {
+            issues.push(format!(
+                "Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)"
+            ));
         }
         if info["Driver"] == "vfs" {
             warnings
@@ -197,8 +211,8 @@ impl Manager {
             bail!("The Docker VM's x86 CPU needs BMI2 and ADX; choose a supported CPU or portable runtime build");
         }
         // A conservative initial gate, not an exact estimate of future chain growth.
-        if capacity["free_bytes"].as_u64().unwrap_or(0) < 700 * 1024_u64.pow(3) {
-            bail!("Setup needs at least 700 GiB free on the data volume; use a 1 TB SSD. Existing volume data was preserved.");
+        if capacity["free_bytes"].as_u64().unwrap_or(0) < MIN_FREE_STORAGE_BYTES {
+            bail!("Setup needs at least {MIN_FREE_STORAGE_GIB} GiB free on the data volume; use a 1 TB SSD. Existing volume data was preserved.");
         }
         let c = Config {
             schema_version: 1,
@@ -415,6 +429,106 @@ impl Manager {
             json!({"bindings":i["HostConfig"]["PortBindings"]["9067/tcp"],"tls":e.contains_key("TLS_CERT"),"docker_context":c.context,"instructions":"Bindings are on the Docker host. For localhost access use a wallet supporting custom servers. For another device use a trusted tunnel or TLS; never expose plaintext gRPC publicly."}),
         )
     }
+    /// Discover the live loopback socket for a wallet on the Docker host.
+    ///
+    /// # Errors
+    /// Rejects remote contexts, routed networks, publicly published wallet/RPC ports,
+    /// native TLS backends, and installations without a live loopback mapping.
+    pub fn local_wallet_backend(&self) -> Result<std::net::SocketAddr> {
+        let c = self.config()?;
+        let contexts = self.docker.json(&s(&["context", "inspect", &c.context]))?;
+        if !contexts[0]["Endpoints"]["docker"]["Host"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("unix:///"))
+        {
+            bail!("Run guided connect on the Docker host using its local Unix socket context");
+        }
+        let i = self.installation(&c)?;
+        if i["State"]["Running"] != true {
+            bail!("Start your node before connecting a wallet");
+        }
+        if environment(&i)
+            .get("TLS_CERT")
+            .is_some_and(|cert| !cert.is_empty())
+        {
+            bail!("This installation already manages TLS. Use connect --test https://HOST:PORT with its certificate hostname");
+        }
+        let networks = i["NetworkSettings"]["Networks"]
+            .as_object()
+            .context("Cannot verify the node's Docker networks")?;
+        if networks.is_empty() {
+            bail!("Cannot verify an empty network configuration");
+        }
+        for attachment in networks.values() {
+            let id = attachment["NetworkID"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("Missing Docker network identity")?;
+            let network = self
+                .docker
+                .inspect("network", id)?
+                .context("Docker network disappeared")?;
+            let options = &network["Options"];
+            if network["Driver"] != "bridge"
+                || ["ipv4", "ipv6"].iter().any(|family| {
+                    options[format!("com.docker.network.bridge.gateway_mode_{family}")]
+                        .as_str()
+                        .is_some_and(|m| m != "nat")
+                })
+                || options["com.docker.network.bridge.trusted_host_interfaces"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            {
+                bail!("Guided connections require an ordinary NAT bridge without direct-routing overrides");
+            }
+        }
+        let ports = &i["NetworkSettings"]["Ports"];
+        let mut live = Vec::new();
+        for name in ["9067/tcp", "8232/tcp"] {
+            for bindings in [&i["HostConfig"]["PortBindings"][name], &ports[name]] {
+                if bindings.is_null() {
+                    continue;
+                }
+                for bind in bindings
+                    .as_array()
+                    .context("Invalid Docker port bindings")?
+                {
+                    let ip: std::net::IpAddr = bind["HostIp"]
+                        .as_str()
+                        .context("Missing bind address")?
+                        .parse()
+                        .context("Wallet and RPC ports must have explicit loopback addresses")?;
+                    if !ip.is_loopback() {
+                        bail!("Wallet and RPC ports must be bound exclusively to loopback");
+                    }
+                }
+            }
+        }
+        for bind in ports["9067/tcp"]
+            .as_array()
+            .context("No live wallet port binding")?
+        {
+            let ip = bind["HostIp"]
+                .as_str()
+                .context("Missing wallet address")?
+                .parse()
+                .context("Invalid wallet address")?;
+            let port: u16 = bind["HostPort"]
+                .as_str()
+                .context("Missing wallet port")?
+                .parse()
+                .context("Invalid wallet port")?;
+            if port != 0 {
+                live.push(std::net::SocketAddr::new(ip, port));
+            }
+        }
+        live.sort_by_key(|addr| !addr.is_ipv4());
+        live.into_iter()
+            .next()
+            .context("No usable published wallet port")
+            .map_err(Into::into)
+    }
+
     /// Collect actionable observations without modifying services or databases.
     ///
     /// # Errors

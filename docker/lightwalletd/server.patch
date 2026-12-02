@@ -1,0 +1,25 @@
+--- a/cmd/root.go
++++ b/cmd/root.go
+@@ -138,2 +138,6 @@
+ 	// gRPC initialization
++	limits, limitErr := walletLimits()
++	if limitErr != nil {
++		return limitErr
++	}
+ 	var server *grpc.Server
+@@ -147,2 +151,3 @@
+ 				grpc_middleware.ChainStreamServer(
++					limits.stream,
+ 					grpc_prometheus.StreamServerInterceptor),
+@@ -150,2 +155,3 @@
+ 			grpc.UnaryInterceptor(grpc_middleware.ChainUnaryServer(
++				limits.unary,
+ 				logging.LogInterceptor,
+@@ -175,2 +181,3 @@
+ 			grpc.StreamInterceptor(grpc_middleware.ChainStreamServer(
++				limits.stream,
+ 				grpc_prometheus.StreamServerInterceptor),
+@@ -178,2 +185,3 @@
+ 			grpc.UnaryInterceptor(grpc_middleware.ChainUnaryServer(
++				limits.unary,
+ 				logging.LogInterceptor,

@@ -224,6 +224,42 @@ class NativeTests(unittest.TestCase):
             self.assertFalse((data / "zakura" / "state/v32").exists())
             self.assertEqual(server["requests"], [])
 
+    def test_packaged_start_validates_each_wallet_limit_before_bootstrap(self):
+        rpc_limit = "ZOVEREIGN_MAX_ACTIVE_RPCS"
+        scan_limit = "ZOVEREIGN_MAX_BLOCK_SCANS"
+        cases = [
+            ({}, None),
+            ({rpc_limit: "16"}, None),
+            ({scan_limit: "2"}, None),
+            ({rpc_limit: "0"}, rpc_limit),
+            ({scan_limit: ""}, scan_limit),
+            ({rpc_limit: "8", scan_limit: "8"}, scan_limit),
+        ]
+        for settings, rejected in cases:
+            with self.subTest(settings=settings), tempfile.TemporaryDirectory() as temporary, \
+                    test_stack.publisher() as server:
+                data = Path(temporary)
+                env = {**os.environ, "DATA_DIR": str(data),
+                       "DOWNLOAD_CHUNK_MIB": "256" if rejected else "0",
+                       "ZAKURA_SNAPSHOT_MANIFEST": server["url"] + "/node.json",
+                       "LIGHTWALLETD_SNAPSHOT_MANIFEST": server["url"] + "/light.json"}
+                for name in (rpc_limit, scan_limit):
+                    env.pop(name, None)
+                env.update(settings)
+                result = subprocess.run([os.environ["ZOVEREIGN_BIN"], "run"], env=env,
+                                        capture_output=True, timeout=15, text=True)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, output)
+                self.assertEqual(server["requests"], [])
+                if rejected:
+                    self.assertIn(rejected, output)
+                    self.assertIn("lightwalletd exited with status", output)
+                    self.assertFalse((data / ".stack.lock").exists())
+                else:
+                    # Reaching the later config check proves the wallet preflight accepted these settings.
+                    self.assertIn("DOWNLOAD_CHUNK_MIB", output)
+                    self.assertTrue((data / ".stack.lock").exists())
+
     def test_real_lightwalletd_logs_as_current_user(self):
         with tempfile.TemporaryDirectory() as temporary:
             code = '''
