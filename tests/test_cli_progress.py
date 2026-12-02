@@ -24,7 +24,8 @@ class ProgressTests(unittest.TestCase):
         child = Mock(pid=9999)
         child.poll.return_value = None
         child.wait.return_value = 0
-        with patch.object(stack.os, 'killpg', side_effect=PermissionError('exited')):
+        with patch.object(stack.sys, 'platform', 'linux'), \
+                patch.object(stack.os, 'killpg', side_effect=PermissionError('exited')):
             stack.stop(child)
         child.wait.assert_any_call(timeout=0.1)
     def test_cleanup_preserves_the_original_signal_error_for_a_live_child(self):
