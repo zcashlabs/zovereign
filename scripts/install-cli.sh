@@ -97,7 +97,6 @@ main() {
     base="$repo/releases/download/$version"
     asset="zovereign-$version-$platform"
     if [ -n "$wallet_dir" ]; then
-        [ "$os" = Linux ] || fail 'The optional wallet requires Linux'
         asset="zovereign-wallet-$version-$platform.tar.gz"
     fi
     printf 'Fetching Zovereign %s for %s.\n' "$version" "$platform"

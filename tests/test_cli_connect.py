@@ -145,7 +145,7 @@ else echo '{}'; fi
         self.assertIn("status --watch", result["next"])
         self.assertFalse(self.proxy.exists())
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "bundled wallet profiles require Linux")
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires a supported wallet host")
     def test_save_new_and_existing_wallet_endpoint(self):
         port = self.server()
         self.backend(port)

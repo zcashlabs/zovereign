@@ -1,4 +1,4 @@
-"""Drive the real Linux CLI's controlling TTY with a disposable published phrase."""
+"""Drive the native CLI's controlling TTY with a disposable published phrase."""
 
 import errno
 import json

@@ -1,9 +1,9 @@
-//! Local, single-account wallet management for a private Linux user directory.
+//! Local, single-account wallet management for a private user directory.
 mod bridge;
 mod payment;
 pub use payment::{Payment, Recovery};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
 use bip39::{Language, Mnemonic};
 use bridge::{call, helper, Request, VERSION};
@@ -173,19 +173,35 @@ impl Unlocked {
 }
 
 impl Wallet {
+    /// Check that the bundled SDK can take a crash-safe database lock on this host.
+    ///
+    /// # Errors
+    /// Returns an error on unsupported hosts or if the required system utility is missing.
+    pub fn check_host() -> Result<()> {
+        ensure!(
+            cfg!(any(target_arch = "x86_64", target_arch = "aarch64")),
+            "Wallet bundles require AMD64 or ARM64"
+        );
+        match std::env::consts::OS {
+            "linux" => ensure!(
+                Path::new("/usr/bin/flock").is_file(),
+                "Install util-linux for /usr/bin/flock"
+            ),
+            "macos" => ensure!(
+                Path::new("/usr/bin/perl").is_file(),
+                "The Mac wallet requires the system /usr/bin/perl for database locking"
+            ),
+            _ => bail!("Persistent wallets require Linux or macOS"),
+        }
+        Ok(())
+    }
+
     /// Open a private profile root, taking its exclusive lock.
     ///
     /// # Errors
     /// Rejects unsupported hosts, public directories and competing owners.
     pub fn open(root: &Path) -> Result<Self> {
-        ensure!(
-            cfg!(target_os = "linux"),
-            "Persistent wallets require Linux. Run this command on your Linux node host"
-        );
-        ensure!(
-            Path::new("/usr/bin/flock").is_file(),
-            "Install util-linux for /usr/bin/flock"
-        );
+        Self::check_host()?;
         DirBuilder::new().recursive(true).mode(0o700).create(root)?;
         let meta = fs::symlink_metadata(root)?;
         ensure!(

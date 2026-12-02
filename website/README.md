@@ -11,7 +11,7 @@ in `dist/`:
 | `dist/favicon.svg` | Site icon. |
 
 There is no build step, package manifest or framework. The page works without
-JavaScript: both install methods show in full and the FAQ uses native
+JavaScript: both the node and wallet instructions show in full and the FAQ uses native
 `<details>`. Fonts come from
 Google Fonts (Fraunces, Instrument Sans, JetBrains Mono), with system serif,
 sans-serif and monospace fallbacks if they fail to load.

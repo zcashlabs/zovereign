@@ -79,7 +79,7 @@ jobs:
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
           cosign-release: v3.1.4
-      - name: Package and sign the tested CLI binaries and optional Linux wallet bundles
+      - name: Package and sign the tested CLI binaries and optional wallet bundles
         run: |
           set -Eeuo pipefail
           mkdir dist
@@ -88,7 +88,7 @@ jobs:
             darwin-amd64:x86_64-apple-darwin darwin-arm64:aarch64-apple-darwin; do
             install -m 755 "cli-artifacts/zovereign-${entry#*:}/zovereign" "dist/zovereign-$VERSION-${entry%:*}"
           done
-          for platform in linux-amd64 linux-arm64; do
+          for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
             asset="zovereign-wallet-$VERSION-$platform.tar.gz"
             install -m 644 "cli-artifacts/zovereign-wallet-$platform/$asset" "dist/$asset"
           done
