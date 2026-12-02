@@ -66,7 +66,7 @@ zovereign up
 zovereign status --watch
 ```
 
-Run these one at a time. Continue when `check` reports **`ready: true`** for
+Run these one at a time. Continue when `check` reports **Ready** for
 Docker, CPU count and memory. `up` checks the CPU instructions
 and free disk space, then starts downloading the node data. When the watch
 shows **ready**, press Ctrl+C to leave it. The node keeps running. Restarts
