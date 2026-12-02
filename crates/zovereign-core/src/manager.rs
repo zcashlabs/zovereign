@@ -10,6 +10,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The published image selected by setup unless the caller chooses another.
 pub const DEFAULT_IMAGE: &str = "ghcr.io/zcashlabs/zovereign:latest";
+/// Minimum CPU count required by Docker for a Zovereign node.
+pub const MIN_CPUS: u64 = 4;
+/// Minimum usable RAM in GiB required by Docker (a nominal 16 GiB VM reports less after kernel reservations).
+pub const MIN_MEMORY_GIB: u64 = 15;
+/// Minimum usable RAM in bytes required by Docker.
+pub const MIN_MEMORY_BYTES: u64 = MIN_MEMORY_GIB * 1024_u64.pow(3);
+/// Minimum free storage in GiB required on the data volume during setup.
+pub const MIN_FREE_STORAGE_GIB: u64 = 700;
+/// Minimum free storage in bytes required on the data volume during setup.
+pub const MIN_FREE_STORAGE_BYTES: u64 = MIN_FREE_STORAGE_GIB * 1024_u64.pow(3);
+/// Supported Docker CPU architectures for the combined runtime image.
+pub const SUPPORTED_ARCHITECTURES: &[&str] = &["x86_64", "amd64", "aarch64", "arm64"];
 // Keep this approved runtime contract aligned with the root Dockerfile.
 const SUPPORTED_ZAKURA_VERSION: &str = "1.9.0";
 const SUPPORTED_DATABASE_MAJOR: &str = "32";
@@ -108,15 +120,17 @@ impl Manager {
             issues.push("Docker must run Linux containers".to_string());
         }
         let arch = info["Architecture"].as_str().unwrap_or("unknown");
-        if !["x86_64", "amd64", "aarch64", "arm64"].contains(&arch) {
+        if !SUPPORTED_ARCHITECTURES.contains(&arch) {
             issues.push(format!("Unsupported Docker CPU architecture: {arch}"));
         }
-        if info["NCPU"].as_u64().unwrap_or(0) < 4 {
-            issues.push("Allocate at least 4 CPUs to Docker".into());
+        if info["NCPU"].as_u64().unwrap_or(0) < MIN_CPUS {
+            issues.push(format!("Allocate at least {MIN_CPUS} CPUs to Docker"));
         }
         // A nominal 16 GiB VM reports less usable RAM after kernel reservations.
-        if info["MemTotal"].as_u64().unwrap_or(0) < 15 * 1024_u64.pow(3) {
-            issues.push("Allocate 16 GiB RAM to Docker (at least 15 GiB usable)".into());
+        if info["MemTotal"].as_u64().unwrap_or(0) < MIN_MEMORY_BYTES {
+            issues.push(format!(
+                "Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)"
+            ));
         }
         if info["Driver"] == "vfs" {
             warnings
@@ -197,8 +211,8 @@ impl Manager {
             bail!("The Docker VM's x86 CPU needs BMI2 and ADX; choose a supported CPU or portable runtime build");
         }
         // A conservative initial gate, not an exact estimate of future chain growth.
-        if capacity["free_bytes"].as_u64().unwrap_or(0) < 700 * 1024_u64.pow(3) {
-            bail!("Setup needs at least 700 GiB free on the data volume; use a 1 TB SSD. Existing volume data was preserved.");
+        if capacity["free_bytes"].as_u64().unwrap_or(0) < MIN_FREE_STORAGE_BYTES {
+            bail!("Setup needs at least {MIN_FREE_STORAGE_GIB} GiB free on the data volume; use a 1 TB SSD. Existing volume data was preserved.");
         }
         let c = Config {
             schema_version: 1,
