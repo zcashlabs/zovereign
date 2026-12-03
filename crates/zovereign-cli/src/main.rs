@@ -21,7 +21,10 @@ use zovereign_core::{
 
 mod connect;
 mod self_update;
+mod style;
 mod wallet;
+
+use style::{ColorChoice, Style};
 
 // Shared by Clap's explicit setup and the command-free first-run path.
 const DEFAULT_CONTAINER: &str = "zovereign";
@@ -44,6 +47,9 @@ struct Cli {
     /// Emit JSON on stdout; progress and streamed logs use stderr.
     #[arg(long, global = true)]
     json: bool,
+    /// Control terminal color output (auto, always, never); ignored with --json.
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
     /// Skip interactive confirmation for nondestructive operations.
     #[arg(short = 'y', long, global = true)]
     yes: bool,
@@ -184,125 +190,165 @@ enum PreflightFooter {
     OmitNextStep,
 }
 
-fn format_preflight(v: &Value, footer: PreflightFooter) -> String {
+fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String {
     let mut out = String::new();
     let ready = v["ready"] == true;
-    let _ = writeln!(
-        out,
-        "Preflight check: {}",
-        if ready { "Ready" } else { "Not ready" }
-    );
+    let verdict = if ready {
+        style.ok_bold("Ready")
+    } else {
+        style.fail_bold("Not ready")
+    };
+    let _ = writeln!(out, "{} {verdict}", style.bold("Preflight check:"));
     let _ = writeln!(out);
+
+    let ok_tag = style.ok_bold("[ok]");
+    let fail_tag = style.fail_bold("[fail]");
+    let warn_tag = style.warn_bold("[warn]");
+    let info_tag = style.info("[info]");
 
     let os = v["os"].as_str().unwrap_or("unknown");
     let arch = v["architecture"].as_str().unwrap_or("unknown");
     let os_ok = os == "linux";
     let arch_ok = SUPPORTED_ARCHITECTURES.contains(&arch);
+    let docker_label = style.bold("Docker");
     match (os_ok, arch_ok) {
         (true, true) => {
-            let _ = writeln!(out, "  [ok]   Docker     {os} ({arch})");
+            let _ = writeln!(out, "  {ok_tag}   {docker_label}     {os} ({arch})");
         }
         (false, false) => {
             let _ = writeln!(
                 out,
-                "  [fail] Docker     {os} ({arch}) — Docker must run Linux containers; unsupported CPU architecture"
+                "  {fail_tag} {docker_label}     {os} ({arch}) — {}",
+                style.fail("Docker must run Linux containers; unsupported CPU architecture")
             );
         }
         (false, true) => {
             let _ = writeln!(
                 out,
-                "  [fail] Docker     {os} ({arch}) — Docker must run Linux containers"
+                "  {fail_tag} {docker_label}     {os} ({arch}) — {}",
+                style.fail("Docker must run Linux containers")
             );
         }
         (true, false) => {
             let _ = writeln!(
                 out,
-                "  [fail] Docker     {os} ({arch}) — Unsupported Docker CPU architecture: {arch}"
+                "  {fail_tag} {docker_label}     {os} ({arch}) — {}",
+                style.fail(format!("Unsupported Docker CPU architecture: {arch}"))
             );
         }
     }
 
+    let cpus_label = style.bold("CPUs");
+    let min_cpus = style.dim(format!("(min {MIN_CPUS})"));
     match v["cpus"].as_u64() {
         Some(cpus) if cpus >= MIN_CPUS => {
-            let _ = writeln!(out, "  [ok]   CPUs       {cpus} available (min {MIN_CPUS})");
+            let _ = writeln!(
+                out,
+                "  {ok_tag}   {cpus_label}       {cpus} available {min_cpus}"
+            );
         }
         Some(cpus) => {
             let _ = writeln!(
                 out,
-                "  [fail] CPUs       {cpus} available (min {MIN_CPUS}) — Allocate at least {MIN_CPUS} CPUs to Docker"
+                "  {fail_tag} {cpus_label}       {cpus} available {min_cpus} — {}",
+                style.fail(format!("Allocate at least {MIN_CPUS} CPUs to Docker"))
             );
         }
         None => {
             let _ = writeln!(
                 out,
-                "  [fail] CPUs       unknown (min {MIN_CPUS}) — Allocate at least {MIN_CPUS} CPUs to Docker"
+                "  {fail_tag} {cpus_label}       unknown {min_cpus} — {}",
+                style.fail(format!("Allocate at least {MIN_CPUS} CPUs to Docker"))
             );
         }
     }
 
+    let mem_label = style.bold("Memory");
+    let min_mem = style.dim(format!("(min {MIN_MEMORY_GIB} GiB)"));
     match v["memory_bytes"].as_u64() {
         Some(bytes) if bytes >= MIN_MEMORY_BYTES => {
             let _ = writeln!(
                 out,
-                "  [ok]   Memory     {} GiB available (min {MIN_MEMORY_GIB} GiB)",
+                "  {ok_tag}   {mem_label}     {} GiB available {min_mem}",
                 gibibytes(bytes)
             );
         }
         Some(bytes) => {
             let _ = writeln!(
                 out,
-                "  [fail] Memory     {} GiB available (min {MIN_MEMORY_GIB} GiB) — Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)",
-                gibibytes(bytes)
+                "  {fail_tag} {mem_label}     {} GiB available {min_mem} — {}",
+                gibibytes(bytes),
+                style.fail(format!(
+                    "Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)"
+                ))
             );
         }
         None => {
             let _ = writeln!(
                 out,
-                "  [fail] Memory     unknown (min {MIN_MEMORY_GIB} GiB) — Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)"
+                "  {fail_tag} {mem_label}     unknown {min_mem} — {}",
+                style.fail(format!(
+                    "Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)"
+                ))
             );
         }
     }
 
     if let Some(issues) = v["issues"].as_array() {
+        let issue_label = style.bold("Issue");
         for issue in issues.iter().filter_map(Value::as_str) {
             let covered = issue == "Docker must run Linux containers"
                 || issue.starts_with("Unsupported Docker CPU architecture:")
                 || issue.starts_with("Allocate at least ")
                 || issue.starts_with("Allocate 16 GiB RAM to Docker");
             if !covered {
-                let _ = writeln!(out, "  [fail] Issue      {issue}");
+                let _ = writeln!(out, "  {fail_tag} {issue_label}      {}", style.fail(issue));
             }
         }
     }
 
     if let Some(warnings) = v["warnings"].as_array() {
+        let warning_label = style.bold("Warning");
         for warning in warnings.iter().filter_map(Value::as_str) {
-            let _ = writeln!(out, "  [warn] Warning    {warning}");
+            let _ = writeln!(
+                out,
+                "  {warn_tag} {warning_label}    {}",
+                style.warn(warning)
+            );
         }
     }
 
     if matches!(arch, "x86_64" | "amd64") {
         let _ = writeln!(
             out,
-            "  [info] CPU flags  BMI2 and ADX verified inside Docker during setup"
+            "  {info_tag} {}  {}",
+            style.bold("CPU flags"),
+            style.dim("BMI2 and ADX verified inside Docker during setup")
         );
     }
     let _ = writeln!(
         out,
-        "  [info] Storage    Checked on the data volume during setup ({MIN_FREE_STORAGE_GIB} GiB free required; 1 TB SSD recommended)"
+        "  {info_tag} {}    {}",
+        style.bold("Storage"),
+        style.dim(format!(
+            "Checked on the data volume during setup ({MIN_FREE_STORAGE_GIB} GiB free required; 1 TB SSD recommended)"
+        ))
     );
 
     if !ready {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "Fix the failed checks above, then rerun 'zovereign check'."
+            "Fix the failed checks above, then rerun {}.",
+            style.accent("'zovereign check'")
         );
     } else if footer == PreflightFooter::ShowNextStep {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "Next: run 'zovereign up' to install and start the node."
+            "{} run {} to install and start the node.",
+            style.bold("Next:"),
+            style.accent("'zovereign up'")
         );
     }
     out
@@ -313,9 +359,149 @@ fn print_preflight(v: &Value, cli: &Cli, footer: PreflightFooter) -> Result<()> 
     if cli.json {
         writeln!(output, "{v}")?;
     } else {
-        output.write_all(format_preflight(v, footer).as_bytes())?;
+        let style = Style::for_stdout(cli.color);
+        output.write_all(format_preflight(v, footer, style).as_bytes())?;
     }
     Ok(())
+}
+
+fn style_phase(phase: &str, style: Style) -> String {
+    match phase {
+        "ready" => style.ok_bold(phase),
+        "error" | "failed" | "unhealthy" => style.fail_bold(phase),
+        "downloading" | "verifying" | "extracting" | "restoring" | "starting" | "syncing" => {
+            style.warn_bold(phase)
+        }
+        _ => style.info(phase),
+    }
+}
+
+fn style_container_state(state: &str, style: Style) -> String {
+    match state {
+        "running" => style.ok(state),
+        "exited" | "dead" => style.fail(state),
+        "paused" | "restarting" | "created" => style.warn(state),
+        _ => style.dim(state),
+    }
+}
+
+fn style_health(health: &str, style: Style) -> String {
+    match health {
+        "healthy" => style.ok_bold(health),
+        "unhealthy" => style.fail_bold(health),
+        "starting" => style.warn_bold(health),
+        _ => style.dim(health),
+    }
+}
+
+fn style_object_value(key: &str, value: &Value, style: Style) -> String {
+    match value {
+        Value::Bool(flag) => match key {
+            "ready" | "healthy" | "installed" | "data_preserved" | "compatible"
+            | "tls_verified" | "running" => {
+                if *flag {
+                    style.ok_bold("true")
+                } else {
+                    style.fail_bold("false")
+                }
+            }
+            "device_verified" => {
+                if *flag {
+                    style.ok_bold("true")
+                } else {
+                    style.warn("false")
+                }
+            }
+            "available" | "update_available" => {
+                if *flag {
+                    style.accent("true")
+                } else {
+                    style.dim("false")
+                }
+            }
+            _ => flag.to_string(),
+        },
+        Value::String(text) => match key {
+            "health" => style_health(text, style),
+            "phase" => style_phase(text, style),
+            "state" | "status" => match text.as_str() {
+                "ready" | "healthy" | "running" | "ok" | "mined" => style.ok_bold(text),
+                "unhealthy" | "error" | "failed" | "dead" | "abandoned" => style.fail_bold(text),
+                "starting" | "pending" | "syncing" | "downloading" | "verifying" | "extracting"
+                | "restoring" | "restarting" | "exited" | "stopped" | "paused" => style.warn(text),
+                _ => text.clone(),
+            },
+            _ => text.clone(),
+        },
+        _ => value.to_string(),
+    }
+}
+
+fn format_value(v: &Value, style: Style) -> String {
+    let mut out = String::new();
+    if v.get("runtime").is_some() {
+        let runtime = &v["runtime"];
+        let phase = runtime["phase"].as_str().unwrap_or("unknown");
+        let state = v["state"].as_str().unwrap_or("unknown");
+        let _ = writeln!(
+            out,
+            "{} {} ({})",
+            style.bold("Zovereign:"),
+            style_phase(phase, style),
+            style_container_state(state, style),
+        );
+        if let Some(message) = runtime["message"].as_str() {
+            let _ = writeln!(out, "{message}");
+        }
+        if let (Some(done), Some(total)) = (
+            runtime["completed_bytes"].as_u64(),
+            runtime["total_bytes"].as_u64(),
+        ) {
+            let tenths = (u128::from(done) * 1_000 + u128::from(total.max(1)) / 2)
+                / u128::from(total.max(1));
+            let service = runtime["service"].as_str().unwrap_or("download");
+            let pct = format!("{}.{}%", tenths / 10, tenths % 10);
+            let _ = writeln!(
+                out,
+                "{}: {} — {} / {} GiB",
+                style.bold(service),
+                style.accent(pct),
+                gibibytes(done),
+                gibibytes(total)
+            );
+        }
+        if let Some(height) = runtime["node"]["blocks"].as_u64() {
+            let _ = writeln!(
+                out,
+                "{}: {height}; {}: {}",
+                style.bold("Node height"),
+                style.bold("estimated tip"),
+                runtime["node"]["estimatedheight"]
+            );
+        }
+        let health = v["health"].as_str().unwrap_or("unknown");
+        let container = v["container"].as_str().unwrap_or("unknown");
+        let _ = writeln!(
+            out,
+            "{}: {}; {}: {container}",
+            style.bold("Health"),
+            style_health(health, style),
+            style.bold("container"),
+        );
+        return out;
+    }
+    if let Some(object) = v.as_object() {
+        for (key, value) in object {
+            if !value.is_null() {
+                let label = style.bold(key.replace('_', " "));
+                let rendered = style_object_value(key, value, style);
+                let _ = writeln!(out, "{label}: {rendered}");
+            }
+        }
+    } else {
+        let _ = writeln!(out, "{v}");
+    }
+    out
 }
 
 fn print_value(v: &Value, cli: &Cli) -> Result<()> {
@@ -324,70 +510,22 @@ fn print_value(v: &Value, cli: &Cli) -> Result<()> {
         writeln!(output, "{v}")?;
         return Ok(());
     }
-    if v.get("runtime").is_some() {
-        let runtime = &v["runtime"];
-        writeln!(
-            output,
-            "Zovereign: {} ({})",
-            runtime["phase"].as_str().unwrap_or("unknown"),
-            v["state"].as_str().unwrap_or("unknown")
-        )?;
-        if let Some(message) = runtime["message"].as_str() {
-            writeln!(output, "{message}")?;
-        }
-        if let (Some(done), Some(total)) = (
-            runtime["completed_bytes"].as_u64(),
-            runtime["total_bytes"].as_u64(),
-        ) {
-            let tenths = (u128::from(done) * 1_000 + u128::from(total.max(1)) / 2)
-                / u128::from(total.max(1));
-            writeln!(
-                output,
-                "{}: {}.{}% — {} / {} GiB",
-                runtime["service"].as_str().unwrap_or("download"),
-                tenths / 10,
-                tenths % 10,
-                gibibytes(done),
-                gibibytes(total)
-            )?;
-        }
-        if let Some(height) = runtime["node"]["blocks"].as_u64() {
-            writeln!(
-                output,
-                "Node height: {height}; estimated tip: {}",
-                runtime["node"]["estimatedheight"]
-            )?;
-        }
-        writeln!(
-            output,
-            "Health: {}; container: {}",
-            v["health"].as_str().unwrap_or("unknown"),
-            v["container"].as_str().unwrap_or("unknown")
-        )?;
-        return Ok(());
-    }
-    if let Some(object) = v.as_object() {
-        for (key, value) in object {
-            if !value.is_null() {
-                if let Some(text) = value.as_str() {
-                    writeln!(output, "{}: {text}", key.replace('_', " "))?;
-                } else {
-                    writeln!(output, "{}: {value}", key.replace('_', " "))?;
-                }
-            }
-        }
-    } else {
-        writeln!(output, "{v}")?;
-    }
+    let style = Style::for_stdout(cli.color);
+    output.write_all(format_value(v, style).as_bytes())?;
     Ok(())
 }
 
-fn release_notice(m: &Manager) -> Result<()> {
+fn release_notice(m: &Manager, cli: &Cli) -> Result<()> {
     let path = m.store().root().join("release.json");
     if let Ok(b) = std::fs::read(path) {
         let v: Value = serde_json::from_slice(&b)?;
         if v["available"] == true {
-            eprintln!("Zovereign release {} is available. Review it with 'zovereign update --check --image {}'.",v["tag"],v["image"]);
+            let style = Style::for_stderr(cli.color);
+            eprintln!(
+                "{} Review it with {}.",
+                style.warn_bold(format!("Zovereign release {} is available.", v["tag"])),
+                style.accent(format!("'zovereign update --check --image {}'", v["image"])),
+            );
         }
     }
     Ok(())
@@ -603,7 +741,7 @@ fn runtime_hand_off(cli: &Cli, m: &Manager, exe: &std::path::Path, tag: &str) ->
 }
 fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
     if !cli.json {
-        release_notice(m).ok();
+        release_notice(m, cli).ok();
     }
     let v = match command {
         Commands::Wallet(command) => wallet::run(command)?,
@@ -838,7 +976,8 @@ fn main() {
             if cli.json {
                 println!("{}", json!({"error":format!("{e:#}")}));
             } else {
-                eprintln!("Error: {e:#}");
+                let style = Style::for_stderr(cli.color);
+                eprintln!("{} {e:#}", style.fail_bold("Error:"));
             }
             std::process::exit(1);
         }
@@ -847,7 +986,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_preflight, PreflightFooter};
+    use super::{format_preflight, format_value, PreflightFooter, Style};
     use serde_json::json;
 
     #[test]
@@ -864,7 +1003,7 @@ mod tests {
             "storage": "Checked on the data volume during setup; plan for a 1 TB SSD."
         });
 
-        let rendered = format_preflight(&report, PreflightFooter::ShowNextStep);
+        let rendered = format_preflight(&report, PreflightFooter::ShowNextStep, Style::Plain);
         assert_eq!(
             rendered,
             "\
@@ -895,7 +1034,7 @@ Next: run 'zovereign up' to install and start the node.
             "storage": "Checked on the data volume during setup; plan for a 1 TB SSD."
         });
 
-        let rendered = format_preflight(&report, PreflightFooter::OmitNextStep);
+        let rendered = format_preflight(&report, PreflightFooter::OmitNextStep, Style::Plain);
         assert_eq!(
             rendered,
             "\
@@ -931,7 +1070,7 @@ Preflight check: Ready
             "storage": "Checked on the data volume during setup; plan for a 1 TB SSD."
         });
 
-        let rendered = format_preflight(&report, PreflightFooter::ShowNextStep);
+        let rendered = format_preflight(&report, PreflightFooter::ShowNextStep, Style::Plain);
         assert!(rendered.starts_with("Preflight check: Not ready\n\n"));
         assert!(rendered.contains("  [fail] Docker     windows (riscv64) — Docker must run Linux containers; unsupported CPU architecture\n"));
         assert!(rendered.contains(
@@ -947,5 +1086,74 @@ Preflight check: Ready
         );
         assert!(!rendered.contains("engine id"));
         assert!(!rendered.contains("issues: []"));
+    }
+
+    #[test]
+    fn colored_preflight_highlights_verdict_badges_and_commands() {
+        let ready_report = json!({
+            "ready": true,
+            "os": "linux",
+            "architecture": "x86_64",
+            "cpus": 12,
+            "memory_bytes": 33_547_161_600_u64,
+            "issues": [],
+            "warnings": [],
+        });
+
+        let colored_ready =
+            format_preflight(&ready_report, PreflightFooter::ShowNextStep, Style::Ansi);
+        assert!(colored_ready.contains("\x1b[1mPreflight check:\x1b[0m \x1b[1;32mReady\x1b[0m"));
+        assert!(colored_ready.contains("  \x1b[1;32m[ok]\x1b[0m   \x1b[1mDocker\x1b[0m"));
+        assert!(colored_ready.contains("  \x1b[36m[info]\x1b[0m \x1b[1mStorage\x1b[0m"));
+        assert!(colored_ready.contains("\x1b[1;36m'zovereign up'\x1b[0m"));
+
+        let failing_report = json!({
+            "ready": false,
+            "os": "linux",
+            "architecture": "x86_64",
+            "cpus": 2,
+            "memory_bytes": 8_u64 * 1024_u64.pow(3),
+            "issues": ["Allocate at least 4 CPUs to Docker"],
+            "warnings": ["The vfs storage driver can use substantial extra disk space"],
+        });
+
+        let colored_fail =
+            format_preflight(&failing_report, PreflightFooter::ShowNextStep, Style::Ansi);
+        assert!(colored_fail.contains("\x1b[1;31mNot ready\x1b[0m"));
+        assert!(colored_fail.contains("  \x1b[1;31m[fail]\x1b[0m \x1b[1mCPUs\x1b[0m"));
+        assert!(colored_fail.contains("  \x1b[1;33m[warn]\x1b[0m \x1b[1mWarning\x1b[0m"));
+        assert!(colored_fail.contains("\x1b[1;36m'zovereign check'\x1b[0m"));
+    }
+
+    #[test]
+    fn colored_status_and_key_value_outputs_highlight_states() {
+        let status = json!({
+            "state": "running",
+            "health": "healthy",
+            "container": "zovereign",
+            "runtime": {
+                "phase": "ready",
+                "node": {"blocks": 3_634_648, "estimatedheight": 3_634_650}
+            }
+        });
+        let plain_status = format_value(&status, Style::Plain);
+        assert_eq!(
+            plain_status,
+            "\
+Zovereign: ready (running)
+Node height: 3634648; estimated tip: 3634650
+Health: healthy; container: zovereign
+"
+        );
+        let colored_status = format_value(&status, Style::Ansi);
+        assert!(colored_status
+            .contains("\x1b[1mZovereign:\x1b[0m \x1b[1;32mready\x1b[0m (\x1b[32mrunning\x1b[0m)"));
+        assert!(colored_status.contains("\x1b[1mHealth\x1b[0m: \x1b[1;32mhealthy\x1b[0m"));
+
+        let health = json!({"ready": true, "available": false, "status": "ok"});
+        let colored_health = format_value(&health, Style::Ansi);
+        assert!(colored_health.contains("\x1b[1mready\x1b[0m: \x1b[1;32mtrue\x1b[0m"));
+        assert!(colored_health.contains("\x1b[1mavailable\x1b[0m: \x1b[2mfalse\x1b[0m"));
+        assert!(colored_health.contains("\x1b[1mstatus\x1b[0m: \x1b[1;32mok\x1b[0m"));
     }
 }

@@ -460,4 +460,70 @@ class Workflows(unittest.TestCase):
         self.assertIn('Preflight check: Ready', setup_run.stdout)
         self.assertNotIn("Next: run 'zovereign up'", setup_run.stdout)
 
+    def test_color_controls_and_json_stay_clean(self):
+        base_env = {k: v for k, v in self.env.items() if k not in ('NO_COLOR', 'CLICOLOR', 'CLICOLOR_FORCE')}
+        state = self.state()
+        state.update(arch='x86_64', cpus=12, memory=33547161600)
+        self.save(state)
+
+        piped = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), 'check'],
+            env=base_env, text=True, capture_output=True,
+        )
+        self.assertEqual(piped.returncode, 0, piped.stdout + piped.stderr)
+        self.assertNotIn('\x1b[', piped.stdout)
+
+        forced = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), '--color', 'always', 'check'],
+            env=base_env, text=True, capture_output=True,
+        )
+        self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
+        self.assertIn('\x1b[1;32mReady\x1b[0m', forced.stdout)
+        self.assertIn('\x1b[1;32m[ok]\x1b[0m', forced.stdout)
+        self.assertIn('\x1b[36m[info]\x1b[0m', forced.stdout)
+
+        env_forced = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), 'check'],
+            env={**base_env, 'CLICOLOR_FORCE': '1'}, text=True, capture_output=True,
+        )
+        self.assertEqual(env_forced.returncode, 0, env_forced.stdout + env_forced.stderr)
+        self.assertIn('\x1b[1;32mReady\x1b[0m', env_forced.stdout)
+
+        no_color = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), 'check'],
+            env={**base_env, 'CLICOLOR_FORCE': '1', 'NO_COLOR': '1'}, text=True, capture_output=True,
+        )
+        self.assertEqual(no_color.returncode, 0, no_color.stdout + no_color.stderr)
+        self.assertNotIn('\x1b[', no_color.stdout)
+
+        never = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), '--color', 'never', 'check'],
+            env={**base_env, 'CLICOLOR_FORCE': '1'}, text=True, capture_output=True,
+        )
+        self.assertEqual(never.returncode, 0, never.stdout + never.stderr)
+        self.assertNotIn('\x1b[', never.stdout)
+
+        json_with_color = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), '--json', '--color', 'always', 'check'],
+            env={**base_env, 'CLICOLOR_FORCE': '1'}, text=True, capture_output=True,
+        )
+        self.assertEqual(json_with_color.returncode, 0, json_with_color.stdout + json_with_color.stderr)
+        self.assertNotIn('\x1b[', json_with_color.stdout)
+        self.assertTrue(json.loads(json_with_color.stdout)['ready'])
+
+        colored_status = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), '--color', 'always', 'status'],
+            env=base_env, text=True, capture_output=True,
+        )
+        self.assertEqual(colored_status.returncode, 0, colored_status.stdout + colored_status.stderr)
+        self.assertIn('\x1b[1;32mready\x1b[0m', colored_status.stdout)
+        self.assertIn('\x1b[1;32mhealthy\x1b[0m', colored_status.stdout)
+
+        colored_error = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'missing-config'), '--color', 'always', 'status'],
+            env=base_env, text=True, capture_output=True,
+        )
+        self.assertNotEqual(colored_error.returncode, 0)
+        self.assertIn('\x1b[1;31mError:\x1b[0m', colored_error.stderr)
+
 if __name__=='__main__':unittest.main()
