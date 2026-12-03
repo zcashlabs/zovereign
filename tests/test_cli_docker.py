@@ -338,7 +338,7 @@ class DockerIntegration(unittest.TestCase):
         self.docker("update", "--restart", "no", self.name)
         self.docker("rename", self.name, f"{self.name}-retained")
         config["previous"] = {"container_id": self.original["Id"], "image_id": self.original["Image"],
-                              "compatibility": {"zakura": "1.9.0", "database_major": "32", "lightwalletd": "v0.6.0"},
+                              "compatibility": {"zakura": "1.9.0", "database_major": "32", "ztreamer": "v0.2.0"},
                               "restart_policy": "unless-stopped"}
         target = json.loads(self.docker("image", "inspect", self.images["v2"]).stdout)[0]["Id"]
         config["pending"] = {"stage": "old_retained", "old_id": self.original["Id"],

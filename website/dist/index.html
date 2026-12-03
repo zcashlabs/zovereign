@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Zovereign — Your own Zcash stack, in one container</title>
-<meta name="description" content="Run your own Zcash archive node and lightwalletd in one Docker container. Native AMD64 and ARM64 images for Linux, or Docker Desktop on macOS and Windows. Start from snapshots with one command.">
+<meta name="description" content="Run your own Zcash archive node and ztreamer in one Docker container. Native AMD64 and ARM64 images for Linux, or Docker Desktop on macOS and Windows. Start from snapshots with one command.">
 <meta name="theme-color" content="#f2ecdf">
 <meta property="og:title" content="Zovereign — Your own Zcash stack, in one container">
-<meta property="og:description" content="Your own Zcash archive node and lightwalletd. One Docker image, native AMD64 and ARM64 builds. Linux, plus macOS and Windows through Docker Desktop.">
+<meta property="og:description" content="Your own Zcash archive node and ztreamer. One Docker image, native AMD64 and ARM64 builds. Linux, plus macOS and Windows through Docker Desktop.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://zcashlabs.github.io/zovereign/">
 <link rel="canonical" href="https://zcashlabs.github.io/zovereign/">
@@ -47,7 +47,7 @@
     <div class="hero-copy">
       <p class="kicker"><span class="dot" aria-hidden="true"></span> Self-hosted Zcash infrastructure · one Docker image</p>
       <h1 id="hero-title" class="display">Run your own Zcash stack.</h1>
-      <p class="lede">Zovereign lets you run <strong>lightwalletd</strong> and a <strong>Zcash archive full node</strong> with one command. Connect your local wallet to your own infrastructure, transact without a third-party RPC provider, and build privacy-focused apps.</p>
+      <p class="lede">Zovereign lets you run <strong>ztreamer</strong> and a <strong>Zcash archive full node</strong> with one command. Connect your local wallet to your own infrastructure, transact without a third-party RPC provider, and build privacy-focused apps.</p>
       <p class="platform-note"><strong>Native AMD64 &amp; ARM64.</strong> Run the node and wallet on Linux or macOS. On a Mac, Docker Desktop runs the node.</p>
       <div class="hero-actions">
         <a class="btn btn-gold" href="#install">Get started <span aria-hidden="true">→</span></a>
@@ -56,14 +56,14 @@
       <dl class="spec-plate" aria-label="Bundled versions and architectures">
         <div><dt>Node</dt><dd>Zakura 1.9.0</dd></div>
         <div><dt>Mode</dt><dd>Archive · DB 32</dd></div>
-        <div><dt>Wallet server</dt><dd>lightwalletd v0.6.0</dd></div>
+        <div><dt>Wallet server</dt><dd>ztreamer v0.2.0</dd></div>
         <div><dt>Architectures</dt><dd>amd64 / arm64</dd></div>
       </dl>
     </div>
     <figure class="hero-fig">
       <svg class="stack-illustration" viewBox="0 0 600 575" role="img" aria-labelledby="fig1-t fig1-d">
         <title id="fig1-t">One box. Your Zcash infrastructure.</title>
-        <desc id="fig1-d">One Zovereign container runs a Zakura full archive node and lightwalletd. The node supplies lightwalletd inside the box. A wallet on the node host connects to lightwalletd over loopback. Both services bootstrap from published snapshots.</desc>
+        <desc id="fig1-d">One Zovereign container runs a Zakura full archive node and ztreamer. The node supplies ztreamer inside the box. A wallet on the node host connects to ztreamer over loopback. Both services bootstrap from published snapshots.</desc>
 
         <rect class="stack-box" x="100" y="48" width="400" height="304" rx="18"/>
         <text class="stack-brand" x="300" y="88" text-anchor="middle">ZOVEREIGN</text>
@@ -75,8 +75,8 @@
 
         <path class="stack-link" d="M300 214 V245 M294 238 L300 245 L306 238"/>
 
-        <rect class="stack-lightwalletd" x="130" y="247" width="340" height="72" rx="10"/>
-        <text class="stack-service" x="300" y="292" text-anchor="middle">lightwalletd</text>
+        <rect class="stack-ztreamer" x="130" y="247" width="340" height="72" rx="10"/>
+        <text class="stack-service" x="300" y="292" text-anchor="middle">ztreamer</text>
         <path class="stack-link" d="M300 319 V352"/>
 
         <path class="stack-wallet-link" d="M300 352 V444"/>
@@ -139,27 +139,27 @@ zovereign wallet balance</code></pre>
   <div class="wrap">
     <div class="sec-head">
       <h2 id="ev-title" class="h2">Performance</h2>
-      <p class="sec-intro">Mainnet startup with Zakura 1.8.7 on <time datetime="2026-11-14">14 November 2026</time>, using a Linux amd64 VPS with 12 CPU threads, 32 GiB RAM and a 1 TB SSD.</p>
+      <p class="sec-intro">Mainnet startup with Zakura 1.9.0 and ztreamer v0.2.0 on <time datetime="2026-12-03">3 December 2026</time>, using a Linux amd64 server with 12 CPU threads, 31 GiB RAM and an NVMe SSD (<code>DOWNLOAD_WORKERS=8</code>).</p>
     </div>
     <div class="performance-card">
       <dl class="performance-grid">
-        <div><dt>First startup</dt><dd>≈99 min</dd></div>
-        <div><dt>Zakura snapshot download</dt><dd>≈275 GB</dd></div>
-        <div><dt>lightwalletd snapshot download</dt><dd>≈24.6 GB</dd></div>
+        <div><dt>First startup</dt><dd>≈71 min</dd></div>
+        <div><dt>Zakura snapshot download</dt><dd>≈276 GB</dd></div>
+        <div><dt>Signed ztreamer snapshot</dt><dd>≈18.2 GB</dd></div>
       </dl>
       <div class="timeline">
         <p class="tl-title">Startup breakdown</p>
-        <div class="tl-bar" role="img" aria-label="About 86 minutes downloading, verifying and restoring snapshots. The remaining time included setup, development interruptions and fixes. Zakura caught up in about 40 seconds after restore.">
-          <span class="tl-seg dl" style="--w:86.9%"></span>
-          <span class="tl-seg rest" style="--w:12.4%"></span>
-          <span class="tl-seg tip" style="--w:0.7%"></span>
+        <div class="tl-bar" role="img" aria-label="About 58 minutes downloading, verifying and restoring Zakura. About 12.7 minutes streaming, Ed25519-verifying and attesting the signed ztreamer snapshot into LMDB. Catching up 69,982 live blocks took 3.5 seconds.">
+          <span class="tl-seg dl" style="--w:81.8%"></span>
+          <span class="tl-seg rest" style="--w:17.8%"></span>
+          <span class="tl-seg tip" style="--w:0.4%"></span>
         </div>
         <ul class="tl-key">
-          <li><i class="k dl" aria-hidden="true"></i>Download, verify &amp; restore: ≈86 min</li>
-          <li><i class="k rest" aria-hidden="true"></i>Other setup and interruptions</li>
-          <li><i class="k tip" aria-hidden="true"></i>Zakura catch-up: ≈40 sec</li>
+          <li><i class="k dl" aria-hidden="true"></i>Zakura download, verify &amp; restore: ≈58 min</li>
+          <li><i class="k rest" aria-hidden="true"></i>ztreamer signed snapshot import &amp; attest: ≈12.7 min</li>
+          <li><i class="k tip" aria-hidden="true"></i>Live catch-up (69,982 blocks): 3.5 sec</li>
         </ul>
-        <p class="fine">One development run, including interruptions and fixes. Times vary with bandwidth, disk speed and snapshot age. No from-scratch comparison was measured.</p>
+        <p class="fine">One full mainnet acceptance run on Linux amd64 (cold restart to serving: 13.1 sec; on-disk LMDB index: 19.2 GB). Times vary with bandwidth, disk speed and snapshot age. No from-scratch comparison was measured.</p>
       </div>
     </div>
   </div>
@@ -170,7 +170,7 @@ zovereign wallet balance</code></pre>
   <div class="wrap reqs-grid">
     <div>
       <h2 id="req-title" class="h2">Machine recommendation</h2>
-      <p class="sec-intro">Use a computer or server with <strong>4 CPU cores, 16 GiB of RAM and a 1 TB SSD</strong>. The first setup downloads about <strong>300 GB</strong> and needs extra disk space to unpack the snapshots.</p>
+      <p class="sec-intro">Use a computer or server with <strong>4 CPU cores, 16 GiB of RAM and a 1 TB SSD</strong>. The first setup downloads roughly <strong>300 GB</strong> and needs extra disk space to unpack the Zakura snapshot and build the compact-block index.</p>
       <p class="sec-intro">Allow around <strong>2–3 hours</strong> for the first setup with a fast internet connection and SSD. Slower connections or disks take longer. Future starts use the saved data.</p>
     </div>
     <div class="plate" role="group" aria-label="Recommended hardware">
@@ -186,7 +186,7 @@ zovereign wallet balance</code></pre>
         <li class="ok"><b>macOS</b> — Docker Desktop on Intel and Apple Silicon Macs. Apple Silicon uses the native ARM64 image.</li>
         <li class="ok"><b>Windows</b> — Docker Desktop with WSL 2 and Linux containers.</li>
       </ul>
-      <p class="compat-note">Give Docker the resources listed above. Both architectures are tested in CI; full mainnet setup has been verified on Linux AMD64. ARM64 and Docker Desktop full setup is still unverified.</p>
+      <p class="compat-note">Give Docker the resources listed above. Both architectures are tested in CI; full mainnet acceptance has been verified on Linux AMD64 (3 December 2026). ARM64 and Docker Desktop full setup is still pending.</p>
     </div>
   </div>
 </section>
@@ -202,7 +202,7 @@ zovereign wallet balance</code></pre>
       <figure class="blueprint">
         <svg viewBox="0 0 1000 560" role="img" aria-labelledby="bp-t bp-d">
           <title id="bp-t">Blueprint of the Zovereign container</title>
-          <desc id="bp-d">Inside the container boundary, Tini handles PID 1 and a Python supervisor manages the Zakura node and lightwalletd. They are joined by private RPC on 127.0.0.1:8232. Both store data in the zovereign-data volume. Port 8233 connects Zakura to Zcash peers outside. Port 9067 connects lightwalletd to a wallet on the host’s loopback. A separate remote client connection is shown through a tunnel or TLS.</desc>
+          <desc id="bp-d">Inside the container boundary, Tini handles PID 1 and a Python supervisor manages the Zakura node and ztreamer. They are joined by private RPC on 127.0.0.1:8232. Both store data in the zovereign-data volume. Port 8233 connects Zakura to Zcash peers outside. Port 9067 connects ztreamer to a wallet on the host’s loopback. A separate remote client connection is shown through a tunnel or TLS.</desc>
           <defs>
             <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" class="bp-grid"/></pattern>
             <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="bp-arrow"/></marker>
@@ -235,10 +235,10 @@ zovereign wallet balance</code></pre>
             <circle cx="498" cy="245" r="14" class="bp-num"/><text x="498" y="250" class="bp-numt">3</text>
           </g>
 
-          <g class="bp-part" data-part="lwd">
+          <g class="bp-part" data-part="ztreamer">
             <rect x="524" y="150" width="208" height="190" rx="8" class="bp-box"/>
-            <text x="546" y="182" class="bp-t">lightwalletd v0.6.0</text>
-            <text x="546" y="204" class="bp-s">compact-block cache</text>
+            <text x="546" y="182" class="bp-t">ztreamer v0.2.0</text>
+            <text x="546" y="204" class="bp-s">compact-block index</text>
             <g class="bp-cards"><rect x="546" y="226" width="44" height="28" rx="3"/><rect x="598" y="226" width="44" height="28" rx="3"/><rect x="650" y="226" width="44" height="28" rx="3"/><rect x="546" y="262" width="44" height="28" rx="3"/><rect x="598" y="262" width="44" height="28" rx="3"/><rect x="650" y="262" width="44" height="28" rx="3" class="hot"/></g>
             <text x="546" y="320" class="bp-s">health: real GetBlock</text>
             <circle cx="732" cy="150" r="14" class="bp-num"/><text x="732" y="155" class="bp-numt">4</text>
@@ -248,7 +248,7 @@ zovereign wallet balance</code></pre>
             <path d="M330 340 V392 M628 340 V392" class="bp-line"/>
             <rect x="228" y="392" width="504" height="104" rx="8" class="bp-box vol"/>
             <text x="252" y="424" class="bp-t">/data ← zovereign-data</text>
-            <text x="252" y="452" class="bp-s">zakura/ · lightwalletd/ · bootstrap/</text>
+            <text x="252" y="452" class="bp-s">zakura/ · ztreamer-index/ · bootstrap/</text>
             <text x="252" y="476" class="bp-s">locked to one stack · survives container replacement</text>
             <circle cx="228" cy="392" r="14" class="bp-num"/><text x="228" y="397" class="bp-numt">5</text>
           </g>
@@ -281,10 +281,10 @@ zovereign wallet balance</code></pre>
         <li data-part="sup"><span class="lg-n">1</span><div><h3>Supervisor</h3><p>Tini handles PID 1 while a Python supervisor downloads, verifies, restores, drops privileges, and runs both daemons as a pair: if either exits, its peer is stopped and Docker restarts the whole stack.</p></div></li>
         <li data-part="zakura"><span class="lg-n">2</span><div><h3>Zakura archive node</h3><p>Full mainnet history in archive mode, restored from a snapshot instead of rebuilt from the network, then kept current from peers.</p></div></li>
         <li data-part="rpc"><span class="lg-n">3</span><div><h3>Private RPC</h3><p>Node RPC listens on <code>127.0.0.1:8232</code> inside the container. It is never published to the host. No credentials to generate, rotate or leak.</p></div></li>
-        <li data-part="lwd"><span class="lg-n">4</span><div><h3>lightwalletd</h3><p>Starts with a populated compact-block cache and catches up from your node. The health probe makes it serve a real block before Docker calls the stack healthy.</p></div></li>
+        <li data-part="ztreamer"><span class="lg-n">4</span><div><h3>ztreamer</h3><p>Imports an Ed25519-signed compact-block snapshot attested against your local node, then indexes live blocks in LMDB. The health probe makes it serve a real block before Docker calls the stack healthy.</p></div></li>
         <li data-part="vol"><span class="lg-n">5</span><div><h3>One named volume</h3><p><code>zovereign-data</code> holds both databases and any unfinished downloads. It outlives the container, so updates mean replace the box, keep the data.</p></div></li>
         <li data-part="p2p"><span class="lg-n">6</span><div><h3>Peer port 8233</h3><p>The one port meant for the internet: the node’s connection to other Zcash peers.</p></div></li>
-        <li data-part="grpc"><span class="lg-n">7</span><div><h3>Wallet port 9067</h3><p>lightwalletd gRPC, bound to your host’s loopback by default. Serving another machine is a deliberate choice: an SSH tunnel, a private network, or your own TLS certificate.</p></div></li>
+        <li data-part="grpc"><span class="lg-n">7</span><div><h3>Wallet port 9067</h3><p>ztreamer gRPC, bound to your host’s loopback by default. Serving another machine is a deliberate choice: an SSH tunnel, a private network, or your own TLS certificate.</p></div></li>
       </ol>
     </div>
   </div>
@@ -299,19 +299,19 @@ zovereign wallet balance</code></pre>
     <div class="faq-list">
       <details>
         <summary>How long does the first start take?</summary>
-        <p>Hours, not minutes. It has to download roughly 300 GB, hash all of it, extract it, then let Zakura catch up past the snapshot. On a fast SSD host with good bandwidth we estimate 2–3 hours end to end; our own development run took about 99 minutes including interruptions. Slower disks or links take longer, and we don’t promise a fixed time.</p>
+        <p>Hours, not minutes. It has to download roughly 294 GB total, hash and extract the Zakura snapshot, let Zakura catch up, and import ztreamer’s signed compact-block snapshot. On a fast SSD host with good bandwidth we estimate 1.5–3 hours end to end; our 3 December 2026 Linux amd64 acceptance run took about 71 minutes with <code>DOWNLOAD_WORKERS=8</code>. Slower disks or links take longer, and we don’t promise a fixed time.</p>
       </details>
       <details>
         <summary>And every start after that?</summary>
-        <p>Much shorter. A completed bootstrap is reused without contacting the snapshot publishers, so a restart is just the two daemons starting on existing databases and catching up on whatever happened while they were stopped.</p>
+        <p>Much shorter. A completed Zakura bootstrap and sealed ztreamer index are reused without contacting the snapshot publishers, so a restart is just the two daemons starting on existing databases and catching up on whatever happened while they were stopped.</p>
       </details>
       <details>
         <summary>What if my download gets interrupted?</summary>
-        <p>Start the container again. Completed ranges persist in a <code>.part</code> file and the chosen snapshot is pinned, so it resumes the same archive rather than starting over, even if a newer snapshot has been published in the meantime.</p>
+        <p>Start the container again. Completed Zakura ranges persist in a <code>.part</code> file and the chosen snapshot is pinned, and ztreamer resumes interrupted snapshot imports too, so it continues rather than starting over.</p>
       </details>
       <details>
         <summary>Do I need a separate full node, RPC provider or credentials?</summary>
-        <p>No. Zakura is bundled, its RPC listens on loopback inside the container, and lightwalletd connects to it there. There is no Docker socket, no registry login and no credentials file to manage.</p>
+        <p>No. Zakura is bundled, its RPC listens on loopback inside the container, and ztreamer connects to it there. There is no Docker socket, no registry login and no credentials file to manage.</p>
       </details>
       <details>
         <summary>What happens if one of the daemons crashes?</summary>
@@ -319,7 +319,7 @@ zovereign wallet balance</code></pre>
       </details>
       <details>
         <summary>Which computers can run Zovereign?</summary>
-        <p>The image supports AMD64 (Intel/AMD) and ARM64 CPUs. Run it directly with Docker on Linux, or use Docker Desktop on macOS and Windows. Apple Silicon gets a native ARM64 image without AMD64 emulation. On Windows, use WSL 2 and Linux containers. Both architectures are tested in CI; a full mainnet setup has only been verified on Linux AMD64.</p>
+        <p>The image supports AMD64 (Intel/AMD) and ARM64 CPUs. Run it directly with Docker on Linux, or use Docker Desktop on macOS and Windows. Apple Silicon gets a native ARM64 image without AMD64 emulation. On Windows, use WSL 2 and Linux containers. Both architectures are tested in CI; full mainnet acceptance has been verified on Linux AMD64, while ARM64 and Docker Desktop are pending.</p>
       </details>
       <details>
         <summary>Do I need to choose an architecture?</summary>
@@ -359,7 +359,7 @@ zovereign wallet balance</code></pre>
   <div class="wrap footer-grid">
     <div class="foot-brand">
       <p class="brand-word">Zovereign</p>
-      <p>Self-hosted Zcash infrastructure in one Docker image: Zakura 1.9.0 archive node and lightwalletd v0.6.0, restored from published mainnet snapshots.</p>
+      <p>Self-hosted Zcash infrastructure in one Docker image: Zakura 1.9.0 archive node and ztreamer v0.2.0, restored from published mainnet snapshots.</p>
     </div>
     <nav aria-label="Project">
       <h2 class="foot-h">Project</h2>
@@ -379,7 +379,7 @@ zovereign wallet balance</code></pre>
     </div>
   </div>
   <div class="wrap foot-base">
-    <p>Zakura and lightwalletd are upstream projects, bundled at pinned versions. Snapshot history is trusted to its publishers.</p>
+    <p>Zakura and ztreamer are upstream projects, bundled at pinned versions. Snapshot history is trusted to its publishers.</p>
     <a href="#top" class="to-top">Back to top ↑</a>
   </div>
 </footer>

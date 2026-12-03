@@ -15,12 +15,13 @@ from pathlib import Path
 sys.path.insert(0, '/opt/zovereign')
 import stack
 root = Path(os.environ.get('DATA_DIR', '/data'))
+index_dir = root / 'ztreamer-index'
 print(json.dumps({
     'node': stack.blockchain_info(),
-    'lightwalletd': stack.grpc('GetLightdInfo'),
+    'ztreamer': stack.grpc('GetLightdInfo'),
     'served_compact_block': stack.health(),
-    'snapshots': {kind: json.loads((root / kind / '.bootstrap.json').read_text())
-                  for kind in ('zakura', 'lightwalletd')},
+    'snapshots': {'zakura': json.loads((root / 'zakura' / '.bootstrap.json').read_text())},
+    'ztreamer_index_files': sorted(path.name for path in index_dir.iterdir()) if index_dir.is_dir() else [],
     'leftover_archives': [str(path) for path in (root / 'bootstrap').iterdir()
                          if '.tar.zst' in path.name or path.name.endswith('.restore')]
 }))
@@ -57,6 +58,8 @@ def probe(container):
         raise RuntimeError(f"Bootstrap artifacts were not removed: {result['leftover_archives']}")
     if result["node"]["blocks"] < result["snapshots"]["zakura"]["height"]:
         raise RuntimeError("Node tip is below its imported snapshot height")
+    if "data.mdb" not in result["ztreamer_index_files"]:
+        raise RuntimeError(f"ztreamer LMDB index is missing data.mdb: {result['ztreamer_index_files']}")
     return result
 
 
@@ -75,8 +78,8 @@ def main():
     report = {"checked_at": datetime.now(timezone.utc).isoformat(), "image": before["Image"],
               "container": args.container, "before_restart": probe(args.container)}
     initial_logs = docker("logs", args.container)
-    report["cache_load_messages"] = [line for line in initial_logs.splitlines()
-                                    if "cache" in line.lower() and "reading" in line.lower()]
+    report["ztreamer_import_messages"] = [line for line in initial_logs.splitlines()
+                                          if "import" in line.lower() and "ztreamer" in line.lower()]
     if args.restart:
         since = datetime.now(timezone.utc).isoformat()
         print("Application checks passed; restarting the container to verify persistent state", flush=True)
@@ -86,8 +89,8 @@ def main():
         if report["after_restart"]["snapshots"] != report["before_restart"]["snapshots"]:
             raise RuntimeError("Snapshot provenance changed across restart")
         logs = docker("logs", "--since", since, args.container)
-        if "Downloading " in logs or any(f"Reusing existing {kind} database" not in logs for kind in ("zakura", "lightwalletd")):
-            raise RuntimeError("Restart did not reuse both bootstrapped databases")
+        if "Downloading " in logs or "Reusing existing zakura database" not in logs:
+            raise RuntimeError("Restart did not reuse the bootstrapped Zakura database")
         report["restart_without_download"] = True
     report["passed"] = True
     rendered = json.dumps(report, indent=2)

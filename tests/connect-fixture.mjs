@@ -1,4 +1,4 @@
-// Minimal loopback HTTP/2 gRPC server for the two lightwalletd reads used by connect.
+// Minimal loopback HTTP/2 gRPC server for the two compact-block reads used by connect.
 import { createServer, createSecureServer } from 'node:http2';
 import { readFileSync } from 'node:fs';
 
@@ -20,7 +20,7 @@ server.on('stream', (stream, headers) => {
     const prefix = Buffer.alloc(5);
     prefix.writeUInt32BE(body.length,1);
     const limits = {};
-    if (path.endsWith('/GetLightdInfo') && mode !== 'legacy') {
+    if (path.endsWith('/GetLightdInfo') && (mode === 'with-limits' || mode === 'invalid-limits')) {
       limits['x-zovereign-max-active-rpcs'] = '32';
       limits['x-zovereign-max-block-scans'] = mode === 'invalid-limits' ? '32' : '4';
     }

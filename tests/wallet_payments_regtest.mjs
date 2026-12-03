@@ -114,9 +114,22 @@ async function verifyReceivingWallet(ths, endpoint, payerAddress, hooks) {
   console.log('Passed two-wallet send and receive, exact balances and fees, mined history, return payment and funded backup restore');
 }
 
+function encodeVarint(value) {
+  const bytes = [];
+  let n = BigInt(value);
+  while (n >= 0x80n) { bytes.push(Number((n & 0x7fn) | 0x80n)); n >>= 7n; }
+  bytes.push(Number(n));
+  return Buffer.from(bytes);
+}
+
+function encodeString(tag, text) {
+  const value = Buffer.from(text, 'utf8');
+  return Buffer.concat([Buffer.from([tag]), encodeVarint(value.length), value]);
+}
+
 // A loopback gRPC relay can drop one SendTransaction before dispatch or after node acceptance.
 // Hash the wire request to prove an explicit retry preserves the finalized transaction bytes.
-async function relay(target) {
+async function relay(target, ths) {
   assert.equal(new URL(target).hostname, '127.0.0.1');
   const destination = new grpc.Client(new URL(target).host, grpc.credentials.createInsecure());
   const service = {}, handlers = {}, server = new grpc.Server();
@@ -144,8 +157,23 @@ async function relay(target) {
       const unavailable = { code: grpc.status.UNAVAILABLE, details: 'Regtest test interruption' };
       if (drop === 'before') return reply(unavailable);
       destination.makeUnaryRequest(path, wire, wire, call.request,
-        (err, body) => { if (err && process.env.ZOVEREIGN_TEST_TRACE) console.error(method, err.code, err.details);
-          if (drop === 'after') reply(unavailable); else reply(err, body); });
+        (err, body) => {
+          if (err && process.env.ZOVEREIGN_TEST_TRACE) console.error(method, err.code, err.details);
+          if (err && method === 'GetTreeState' && err.code === grpc.status.INVALID_ARGUMENT && call.request.length === 0) {
+            // ztreamer serves an empty Sapling tree state at SaplingActivation - 1 (height 0 on Regtest);
+            // emulate that when THS's bundled lightwalletd rejects empty pre-Sapling trees.
+            ths.rpc('getblock', ['0']).then(genesis => {
+              const replyBody = Buffer.concat([
+                encodeString(0x0a, 'regtest'),
+                encodeString(0x1a, genesis.hash),
+                Buffer.from([0x20]), encodeVarint(genesis.time),
+              ]);
+              reply(null, replyBody);
+            }, () => reply(err, body));
+            return;
+          }
+          if (drop === 'after') reply(unavailable); else reply(err, body);
+        });
     };
   }
   server.addService(service, handlers);
@@ -190,7 +218,7 @@ try {
       });
       return;
     }
-    const proxy = await relay(config.lightwalletd);
+    const proxy = await relay(config.lightwalletd, ths);
     try {
       await ths.produceBlock(3);
       const birthday = await ths.rpc('getblockcount');

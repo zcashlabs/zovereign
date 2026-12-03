@@ -46,19 +46,20 @@ canonical and Open Graph URLs in `index.html`.
 
 - Keep claims consistent with `README.md` and `docs/single-container.md`.
   Measured results (byte counts, block count, test count, timings) are dated
-  evidence from 14 November 2026. Present them as dated evidence, not live
-  metrics or guarantees.
+  evidence from 3 December 2026 (Zakura 1.9.0 + ztreamer v0.2.0 on Linux AMD64).
+  Present them as dated evidence, not live metrics or guarantees.
 - Describe the published image as Linux AMD64/ARM64. macOS and Windows use
   Docker Desktop's Linux containers; Apple Silicon uses the native ARM64 image.
   Keep architecture selection automatic in commands. Both architectures have
-  CI coverage, while full mainnet acceptance is only verified on Linux AMD64.
-  Link release information to the repository's Releases page.
+  CI coverage, while full mainnet acceptance is verified on Linux AMD64 and
+  pending on ARM64 and Docker Desktop. Link release information to the
+  repository's Releases page.
 - Don't describe the stack as trustless. Snapshot checksums protect
   integrity, not publisher authenticity.
 - Never show `docker compose down -v` as an ordinary stop command. It
   deletes the persistent volume.
 - The hero uses a simple inline SVG: one container holding the Zakura archive
-  node and lightwalletd, with a local wallet connected to lightwalletd. Edit the SVG
+  node and ztreamer, with a local wallet connected to ztreamer. Edit the SVG
   directly; its `.stack-*` styles use the page's colour and typography tokens.
   Keep snapshot bootstrap described accurately; the image does not rebuild
   historical state from genesis.

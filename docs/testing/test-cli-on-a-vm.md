@@ -6,7 +6,7 @@ also want to prove your wallet endpoint serves real Zcash Mainnet blocks.
 | Path | What you need | What a pass means |
 | --- | --- | --- |
 | **A. CLI with small test containers** | A macOS or Linux CLI host and a Linux Docker engine on amd64 or arm64. The suite downloads a small fixture base image. | The CLI can adopt a container, start and stop it, preserve data, replace its image, and roll back on your Docker engine. No chain download or 700 GiB disk is required. |
-| **B. Full Mainnet acceptance** | At least 4 CPUs and 15 GiB usable RAM visible to Docker (plan for 16 GiB), and **700 GiB free on the Docker data volume** before setup (plan for a 1 TB SSD). x86_64 guests must expose BMI2 and ADX. Allow several hours and hundreds of GB of network traffic for snapshot downloads. | The node syncs near the Mainnet tip, lightwalletd serves a real compact block, and both databases survive a container restart without another snapshot download. |
+| **B. Full Mainnet acceptance** | At least 4 CPUs and 15 GiB usable RAM visible to Docker (plan for 16 GiB), and **700 GiB free on the Docker data volume** before setup (plan for a 1 TB SSD). x86_64 guests must expose BMI2 and ADX. Allow several hours and hundreds of GB of network traffic for snapshot downloads. | The node syncs near the Mainnet tip, ztreamer serves a real compact block, and both databases survive a container restart without another snapshot download. |
 
 ## Test the CLI installer on a server that already runs a node
 
@@ -60,8 +60,9 @@ for the reboot and failure-recovery exercises.
 
 Docker selects the native Linux image for amd64 (x86_64) or arm64 (aarch64).
 The repository has CI coverage on both engine architectures and records a full
-Mainnet restore on Linux amd64. Full Mainnet acceptance on arm64 and Docker
-Desktop is still pending. [Repository platform coverage](../single-container.md#capacity-and-first-startup)
+Mainnet restore on Linux amd64 for Zakura 1.9.0 + ztreamer v0.2.0
+(2026-12-03). Full Mainnet acceptance on arm64 and Docker Desktop is still
+pending. [Repository platform coverage](../single-container.md#capacity-and-first-startup)
 
 On the CLI host, use Bash (type `bash` if your login shell is different),
 Git, a C linker/build tools, Python 3.9+, jq, curl, Rust 1.89+ with Cargo,
@@ -182,7 +183,7 @@ unset DOCKER_DEFAULT_PLATFORM
 set -o pipefail
 zd() { docker --context "$ctx" "$@"; }
 zv() { "$vm_dir/source/target/debug/zovereign" --context "$ctx" --config-dir "$vm_dir/profile" "$@"; }
-markers() { zd exec "$node" sha256sum /data/zakura/.bootstrap.json /data/lightwalletd/.bootstrap.json; }
+markers() { zd exec "$node" sha256sum /data/zakura/.bootstrap.json; }
 ```
 
 The build sends the runtime source to the selected engine. The test command
@@ -304,8 +305,8 @@ zd inspect --format '{{.Id}} {{.Image}}' "$node" | diff "$reports/original-conta
 zd exec -i "$node" sha256sum -c - < "$reports/original-markers.sha256"
 ```
 
-An empty diff proves the original container and image returned. Both marker
-files should print `OK`. Reapply the same candidate, wait for healthy, and
+An empty diff proves the original container and image returned. The marker
+file should print `OK`. Reapply the same candidate, wait for healthy, and
 repeat B.3 to get a **new** passing acceptance report for the candidate. Then
 run `zv update --accept` and check that the rollback record has been cleared.
 
@@ -372,10 +373,10 @@ another installation, use the one-time observation check for this profile.
    `zv --json status | jq -e '.state == "exited" and .desired_running == false'`.
    Then run `zv start` and wait for healthy.
 
-### 7. Verify recovery from a lightwalletd exit
+### 7. Verify recovery from a ztreamerd exit
 
 On the healthy test node with `unless-stopped` enabled, send SIGTERM to the
-single lightwalletd process. This exercises the runtime supervisor and Docker
+single `ztreamerd` process. This exercises the runtime supervisor and Docker
 restart policy. It briefly interrupts the test wallet endpoint.
 
 ```bash
@@ -389,12 +390,12 @@ from pathlib import Path
 pids = []
 for path in Path("/proc").glob("[0-9]*/comm"):
     try:
-        if path.read_text().strip() == "lightwalletd":
+        if path.read_text().strip() == "ztreamerd":
             pids.append(int(path.parent.name))
     except FileNotFoundError:
         pass
 if len(pids) != 1:
-    raise SystemExit(f"Expected exactly one lightwalletd process, found {pids}")
+    raise SystemExit(f"Expected exactly one ztreamerd process, found {pids}")
 os.kill(pids[0], signal.SIGTERM)
 PY
 ```
@@ -407,7 +408,7 @@ was exactly one automatic restart and that both databases were reused.
 test "$(zd inspect --format '{{.RestartCount}}' "$node")" -eq "$((before + 1))"
 zd logs --since "$since" "$node" > "$reports/service-recovery.log" 2>&1
 grep -F 'Reusing existing zakura database' "$reports/service-recovery.log"
-grep -F 'Reusing existing lightwalletd database' "$reports/service-recovery.log"
+grep -F 'Using ztreamer index directory' "$reports/service-recovery.log"
 ```
 
 ### 8. Observe the same node for eight hours
@@ -446,7 +447,7 @@ restore the helpers in B.1. The first check below succeeds after eight hours.
 ```
 
 A pass means the same container served a compact block, its restart count
-held steady, Docker reported no OOM kill, both bootstrap markers matched,
+held steady, Docker reported no OOM kill, the Zakura bootstrap marker matched,
 and the chain advanced during the interval.
 
 ## Finish and save the results

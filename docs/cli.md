@@ -18,15 +18,15 @@ the instructions for a [bundled wallet on the node host](wallet.md#connect-and-c
 
 ### Wallet request limits
 
-The protected runtime allows **32 active gRPC requests** across the node. At most **4** may be block-range scans, including compact-block, nullifier and transparent-address history ranges. The limits apply across all wallet connections. An accepted sync keeps its slot until the handler finishes. When a limit is reached, lightwalletd returns gRPC `RESOURCE_EXHAUSTED` to the excess call. Retry after a delay. Other requests can still use the remaining capacity while the scan slots are busy.
+The protected runtime configures `ztreamerd` with **32 concurrent gRPC streams per connection** (`--grpc-max-concurrent-streams`, via `ZOVEREIGN_MAX_ACTIVE_RPCS`) and at most **4 concurrent `GetBlockRange` streams** (`--max-concurrent-blockrange`, via `ZOVEREIGN_MAX_BLOCK_SCANS`). When the block-range scan limit is reached, `ztreamerd` rejects the excess stream with gRPC `UNAVAILABLE`. Retry after a delay. Other requests can still use the remaining capacity while the scan slots are busy.
 
-To see the limits, run this on the node host. Substitute the loopback URL printed by `zovereign connect --device local` if you use a custom port.
+Before exposing a private phone endpoint, `zovereign connect --device private` checks that the managed container runs a supported runtime image and has valid concurrency settings (`1 <= ZOVEREIGN_MAX_BLOCK_SCANS < ZOVEREIGN_MAX_ACTIVE_RPCS <= 4096`). To test reachability and compact-block service on the node host, run:
 
 ```sh
 zovereign --json connect --test http://127.0.0.1:9067
 ```
 
-Look for `wallet_limits.max_active_rpcs` and `wallet_limits.max_block_scans`. If a legacy server reports `wallet_limits: null`, update the runtime image to enable concurrency protection.
+Look for `ready: true`, `chain: "main"`, and a recent `compact_block_height`. Standard `ztreamerd` does not emit custom limit headers, so `wallet_limits` is `null` in remote `--test` probes (legacy patched servers that advertise custom headers still populate `wallet_limits`).
 
 ## Install a release
 
@@ -93,8 +93,8 @@ locally built or preloaded image, explicitly select local mode:
 
 Local mode never pulls and fails if the image is missing from the selected
 engine. Both modes enforce the same version and capacity checks. Setup and
-adoption currently support Zakura `1.9.0`, database major `32` and lightwalletd
-`v0.6.0`; other or incomplete version tuples are rejected. Update this policy
+adoption currently support Zakura `1.9.0`, database major `32` and ztreamer
+`v0.2.0`; other or incomplete version tuples are rejected. Update this policy
 alongside the bundled image after reviewing compatibility. The runtime validates
 Mainnet/archive mode and snapshot compatibility before serving compact blocks.
 Adoption preserves the existing container and never refreshes its image. For a
@@ -141,7 +141,7 @@ context/engine identity, volume, desired running state and update journal.
 Mutations acquire an exclusive file lock. The CLI never removes a database
 volume. Restart repair requires confirmation and respects an intentional stop.
 `doctor` surfaces low space, OOM, pending updates, unhealthy service checks and
-recent lightwalletd corruption reports; it does not prove database integrity.
+recent ztreamer index corruption reports; it does not prove database integrity.
 Database rebuilds, data migration and destructive repair remain manual.
 
 ## VM and operating system support
@@ -263,7 +263,7 @@ runtime. To return to an earlier CLI, run that release's pinned install command.
 ## Update contract and recovery
 
 Updates pull a candidate image, then compare the bundled Zakura version, database
-major and lightwalletd version. This first implementation only replaces images
+major and ztreamer version. This first implementation only replaces images
 with the exact same tuple. A new bundled version needs an explicit reviewed
 migration path; changing environment version strings is not a migration.
 Use `update --local-image --image IMAGE` (also with `--check`) for an image

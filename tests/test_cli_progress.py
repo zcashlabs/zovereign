@@ -47,7 +47,7 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual((self.root / 'status.json').read_bytes(), before)
         self.assertFalse((self.root / 'status.json.tmp').exists())
     def test_probe_before_node_start_reports_progress(self):
-        stack.progress('restoring', 'lightwalletd')
+        stack.progress('restoring', 'ztreamer')
         with patch.object(stack, 'blockchain_info', side_effect=OSError('not ready')):
             self.assertEqual(stack.status(self.root)['phase'], 'restoring')
     def test_progress_does_not_break_recovery_when_disk_is_full(self):

@@ -126,7 +126,7 @@ fn validate_endpoint(endpoint: &str) -> Result<()> {
             && url.path() == "/"
             && url.query().is_none()
             && url.fragment().is_none(),
-        "Use a TLS lightwalletd endpoint or HTTP on a numeric loopback address"
+        "Use a TLS wallet server endpoint or HTTP on a numeric loopback address"
     );
     Ok(())
 }

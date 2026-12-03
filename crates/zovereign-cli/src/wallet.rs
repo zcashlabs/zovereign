@@ -23,7 +23,7 @@ pub(super) struct Wallet {
 
 #[derive(Args)]
 struct Endpoint {
-    /// lightwalletd URL. Plaintext is allowed only on numeric loopback.
+    /// Wallet server (ztreamer or lightwalletd) URL. Plaintext is allowed only on numeric loopback.
     #[arg(long)]
     endpoint: Option<String>,
 }

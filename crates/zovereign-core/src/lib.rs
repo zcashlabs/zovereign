@@ -9,4 +9,4 @@ pub mod manager;
 pub mod startup;
 pub use config::{Config, StateStore};
 pub use docker::Docker;
-pub use manager::Manager;
+pub use manager::{Manager, WalletLimits};

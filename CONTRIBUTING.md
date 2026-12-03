@@ -1,6 +1,6 @@
 # Contributing to Zovereign
 
-Zovereign runs a snapshot-restored mainnet Zakura node and lightwalletd in one
+Zovereign runs a snapshot-restored mainnet Zakura node and ztreamer in one
 container. The [node runtime reference](docs/single-container.md) describes startup,
 on-disk state, failure recovery, and the trust boundary. Read [AGENTS.md](AGENTS.md)
 before changing the runtime.
@@ -58,11 +58,11 @@ docker run --rm --entrypoint python3 \
   zovereign:test /tests/test_stack.py
 ```
 
-These 16 tests use tiny local HTTP snapshots and temporary databases. They
+These 26 tests use tiny local HTTP snapshots and temporary databases. They
 exercise retries, resumption, checksum and compatibility rejection, unsafe
 archives, disk exhaustion, process supervision, and application health. They
-also run the bundled Zakura and lightwalletd binaries briefly to catch
-configuration and logging regressions. They do not download mainnet data and
+also run the bundled Zakura and ztreamerd binaries briefly to catch
+configuration, flag, and shutdown regressions. They do not download mainnet data and
 do not mount your deployment's volume. Run them inside the image as shown:
 the runtime's Python version, zstd, curl, and binaries are part of the contract.
 
@@ -130,24 +130,26 @@ engine, run `bash scripts/test-weekly-image.sh`. To select a remote engine,
 pass its named Docker context as the argument. The script reports the tested
 platform and the local `zovereign:weekly-test-*` image tag.
 
-Zakura and grpcurl use pinned multi-platform upstream images. The upstream
-lightwalletd v0.6.0 image is amd64-only, so both architectures compile the same
-commit (`e7436d2adb9ab5828eb8a27de534e16218841fc2`) with Go 1.27.3. The Dockerfile
-pins the Go image digest and verifies the source tarball's SHA-256. Go modules
-are checked against upstream `go.sum` and built with `-mod=readonly`; CGO is
-disabled, as in upstream's Dockerfile. Preserve the release version and commit
-metadata when updating this build. The Zovereign additions in `docker/lightwalletd/`
-attach one concurrency controller to both gRPC transports. The Go build stage
-tests simultaneous clients, stream cancellation, and scan completion. The
-runtime suite exercises the packaged lightwalletd on a disposable Darkside chain.
-When changing the upstream pin, recheck scanning methods, interceptor wiring,
-and the limits reported by `GetLightdInfo`.
+Zakura and grpcurl use pinned multi-platform upstream images. Upstream
+ztreamer v0.2.0 publishes source archives only (no prebuilt multi-arch container
+image), so both architectures compile the same commit
+(`8c3d1e5cbe06d0de3e81e5203a2cbb1812d04e20`) with Rust (`rust:1.99-bookworm`
+pinned by digest) using `--profile maxperf`. The Dockerfile verifies the source
+tarball's SHA-256 and builds `ztreamerd` with `--locked` against upstream
+`Cargo.lock`. Preserve the release version, commit, and tarball SHA-256 metadata
+when updating this build. Concurrency limits map directly to upstream
+`ztreamerd` flags (`--grpc-max-concurrent-streams` and
+`--max-concurrent-blockrange`), so no custom patches are needed. The runtime
+suite exercises the packaged `ztreamerd` binary to check flags, validation, and
+graceful shutdown. When changing the upstream pin, recheck CLI flags, snapshot
+replication defaults, and `GetLightdInfo` / `GetBlock` responses.
 
 The Linux images also run through Docker Desktop on macOS and Windows/WSL 2.
 They are not native macOS or Windows images. Other CPU architectures are not
 supported by the pinned Zakura image. CI does not download mainnet snapshots:
-ARM64 and Docker Desktop still need full-mainnet acceptance before claiming
-those environments have completed a real restore.
+ARM64 and Docker Desktop still need full-mainnet acceptance
+before claiming those environments have completed a real restore (Linux amd64
+passed on 3 December 2026).
 
 ### Versioned GitHub releases
 

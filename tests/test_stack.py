@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise bootstrap failure paths and the complete supervisor with small fixtures."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -9,7 +9,6 @@ import io
 import json
 import os
 from pathlib import Path
-import re
 import signal
 import socket
 import shutil
@@ -102,16 +101,11 @@ def fixtures(server):
                     "state/v32/mainnet/000001.sst": os.urandom(8192),
                     **{f"state/v32/mainnet/static_files/static_file_transactions_1_499999{ext}": b"fixture"
                        for ext in ("", ".conf", ".off", ".blk", ".sum")}})
-    light = archive({"./db/main/blocks": os.urandom(8192), "./db/main/lengths": b"lengths"})
     node_info = {"network": "mainnet", "snapshot_kind": "archive", "roles": ["latest"], "height": 100,
                  "zakura_version": "1.9.0", "db_major": 32, "size_bytes": len(node),
                  "sha256": hashlib.sha256(node).hexdigest(), "url": server["url"] + "/node.tar.zst"}
-    light_info = {"format_version": 1, "network": "mainnet", "lightwalletd_version": "v0.6.0",
-                  "size": len(light), "sha256": hashlib.sha256(light).hexdigest(),
-                  "snapshot_url": server["url"] + "/light.tar.zst"}
-    server["files"].update({"/node.tar.zst": node, "/light.tar.zst": light,
-                            "/node.json": json.dumps([node_info]).encode(),
-                            "/light.json": json.dumps(light_info).encode()})
+    server["files"].update({"/node.tar.zst": node,
+                            "/node.json": json.dumps([node_info]).encode()})
 
 
 class BootstrapTests(unittest.TestCase):
@@ -263,18 +257,16 @@ class BootstrapTests(unittest.TestCase):
 
             self.assertTrue(all(path == "/node.json" for path, _ in server["requests"]))
 
-    def test_both_snapshots_restore_and_restart_offline(self):
+    def test_zakura_snapshot_restores_and_restarts_offline(self):
         with publisher() as server:
             fixtures(server)
-            for kind, name in (("zakura", "node"), ("lightwalletd", "light")):
-                stack.bootstrap(kind, self.root, server["url"] + f"/{name}.json", 2048, 0)
-                self.assertTrue(stack.valid_database(kind, self.root / kind))
-                self.assertTrue((self.root / kind / ".bootstrap.json").is_file())
-                self.assertFalse((self.root / "bootstrap" / f"{kind}.tar.zst.part").exists())
+            stack.bootstrap("zakura", self.root, server["url"] + "/node.json", 2048, 0)
+            self.assertTrue(stack.valid_database("zakura", self.root / "zakura"))
+            self.assertTrue((self.root / "zakura/.bootstrap.json").is_file())
+            self.assertFalse((self.root / "bootstrap/zakura.tar.zst.part").exists())
             count = len(server["requests"])
             server["fail"] = True
-            for kind, name in (("zakura", "node"), ("lightwalletd", "light")):
-                stack.bootstrap(kind, self.root, server["url"] + f"/{name}.json", 2048, 0)
+            stack.bootstrap("zakura", self.root, server["url"] + "/node.json", 2048, 0)
             self.assertEqual(len(server["requests"]), count)
 
     def test_resumes_pinned_download_and_retries_truncated_ranges(self):
@@ -298,13 +290,13 @@ class BootstrapTests(unittest.TestCase):
     def test_wrong_checksum_never_installs_database(self):
         with publisher() as server:
             fixtures(server)
-            manifest = json.loads(server["files"]["/light.json"])
-            manifest["sha256"] = "0" * 64
-            server["files"]["/light.json"] = json.dumps(manifest).encode()
+            manifest = json.loads(server["files"]["/node.json"])
+            manifest[0]["sha256"] = "0" * 64
+            server["files"]["/node.json"] = json.dumps(manifest).encode()
             with self.assertRaisesRegex(stack.StackError, "checksum mismatch"):
-                stack.bootstrap("lightwalletd", self.root, server["url"] + "/light.json", 65536, 0)
-            self.assertFalse((self.root / "lightwalletd").exists())
-            self.assertFalse((self.root / "bootstrap/lightwalletd.tar.zst.part").exists())
+                stack.bootstrap("zakura", self.root, server["url"] + "/node.json", 65536, 0)
+            self.assertFalse((self.root / "zakura").exists())
+            self.assertFalse((self.root / "bootstrap/zakura.tar.zst.part").exists())
 
     def test_parallel_ranges_commit_in_order_and_clean_prefetch_files(self):
         with publisher() as server:
@@ -352,54 +344,117 @@ class BootstrapTests(unittest.TestCase):
     def test_version_and_network_mismatches_fail_before_archive_download(self):
         with publisher() as server:
             fixtures(server)
-            for field, bad in (("lightwalletd_version", "v0.5.4"), ("network", "testnet")):
-                manifest = json.loads(server["files"]["/light.json"])
-                manifest[field] = bad
+            for field, bad in (("db_major", 31), ("network", "testnet"), ("snapshot_kind", "pruned")):
+                manifest = json.loads(server["files"]["/node.json"])
+                manifest[0][field] = bad
                 server["files"]["/invalid.json"] = json.dumps(manifest).encode()
                 with self.assertRaises(stack.StackError):
-                    stack.choose_snapshot("lightwalletd", server["url"] + "/invalid.json")
-            manifest = json.loads(server["files"]["/node.json"])
-            manifest[0]["db_major"] = 31
-            server["files"]["/invalid.json"] = json.dumps(manifest).encode()
-            with self.assertRaisesRegex(stack.StackError, "database major"):
-                stack.choose_snapshot("zakura", server["url"] + "/invalid.json")
+                    stack.choose_snapshot("zakura", server["url"] + "/invalid.json")
             self.assertTrue(all(value is None for _, value in server["requests"]))
 
     def test_existing_unmanaged_data_is_preserved(self):
-        target = self.root / "lightwalletd"
+        target = self.root / "zakura"
         target.mkdir()
         existing = target / "keep-me"
         existing.write_text("valuable data")
         with self.assertRaisesRegex(stack.StackError, "refusing to overwrite"):
-            stack.bootstrap("lightwalletd", self.root, "http://unused", 4096, 0)
+            stack.bootstrap("zakura", self.root, "http://unused", 4096, 0)
         self.assertEqual(existing.read_text(), "valuable data")
 
     def test_unsafe_tar_members_are_rejected(self):
-        link = tarfile.TarInfo("db/link")
+        link = tarfile.TarInfo("state/link")
         link.type = tarfile.SYMTYPE
         link.linkname = "../../escape"
-        for entries in ({"../escape": b"bad"}, {"/tmp/escape": b"bad"}, {"db/link": link}):
+        for entries in ({"../escape": b"bad"}, {"/tmp/escape": b"bad"}, {"state/link": link}, {"db/other": b"bad"}):
             with self.subTest(entries=entries):
                 source = self.root / "unsafe.tar.zst"
                 source.write_bytes(archive(entries))
                 staging = self.root / "staging"
                 staging.mkdir(exist_ok=True)
                 with self.assertRaises(stack.StackError):
-                    stack.extract("lightwalletd", source, staging, 0)
+                    stack.extract("zakura", source, staging, 0)
                 self.assertFalse((self.root / "escape").exists())
 
     def test_missing_database_cleans_staging_but_keeps_download(self):
         with publisher() as server:
             fixtures(server)
-            body = archive({"db/main/other": b"not a database"})
-            manifest = json.loads(server["files"]["/light.json"])
-            manifest.update(size=len(body), sha256=hashlib.sha256(body).hexdigest())
-            server["files"].update({"/light.tar.zst": body, "/light.json": json.dumps(manifest).encode()})
-            with self.assertRaisesRegex(stack.StackError, "expected lightwalletd"):
-                stack.bootstrap("lightwalletd", self.root, server["url"] + "/light.json", 65536, 0)
-            self.assertFalse((self.root / "lightwalletd").exists())
-            self.assertFalse((self.root / "bootstrap/lightwalletd.restore").exists())
-            self.assertTrue((self.root / "bootstrap/lightwalletd.tar.zst.part").exists())
+            body = archive({"state/v32/mainnet/other": b"not a database"})
+            manifest = json.loads(server["files"]["/node.json"])
+            manifest[0].update(size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+            server["files"].update({"/node.tar.zst": body, "/node.json": json.dumps(manifest).encode()})
+            with self.assertRaisesRegex(stack.StackError, "expected zakura"):
+                stack.bootstrap("zakura", self.root, server["url"] + "/node.json", 65536, 0)
+            self.assertFalse((self.root / "zakura").exists())
+            self.assertFalse((self.root / "bootstrap/zakura.restore").exists())
+            self.assertTrue((self.root / "bootstrap/zakura.tar.zst.part").exists())
+
+    def test_wallet_limits_and_ztreamer_options_validate_inputs(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(stack.wallet_limits(), (32, 4))
+            self.assertEqual(stack.ztreamer_options(), [])
+        with patch.dict(os.environ, {
+            "ZOVEREIGN_MAX_ACTIVE_RPCS": "64",
+            "ZOVEREIGN_MAX_BLOCK_SCANS": "8",
+            "ZTREAMER_REPLICATE_FROM": "https://mirror.example/mainnet",
+            "ZTREAMER_SNAPSHOT_KEY": "a" * 64,
+            "ZTREAMER_INDEX_MAP_SIZE": "68719476736",
+        }, clear=True):
+            self.assertEqual(stack.wallet_limits(), (64, 8))
+            self.assertEqual(stack.ztreamer_options(), [
+                "--replicate-from", "https://mirror.example/mainnet",
+                "--snapshot-key", "a" * 64,
+                "--index-map-size", "68719476736",
+            ])
+        with patch.dict(os.environ, {"ZTREAMER_REPLICATE_FROM": "peer.example:9067"}, clear=True):
+            self.assertEqual(stack.ztreamer_options(), ["--replicate-from", "peer.example:9067"])
+        for bad_env in (
+            {"ZOVEREIGN_MAX_ACTIVE_RPCS": "4", "ZOVEREIGN_MAX_BLOCK_SCANS": "4"},
+            {"ZOVEREIGN_MAX_ACTIVE_RPCS": "0"},
+            {"ZOVEREIGN_MAX_ACTIVE_RPCS": "4097"},
+            {"ZOVEREIGN_MAX_BLOCK_SCANS": "0"},
+        ):
+            with self.subTest(bad_env=bad_env), patch.dict(os.environ, bad_env, clear=True):
+                with self.assertRaises(stack.StackError):
+                    stack.wallet_limits()
+        for bad_opt in (
+            {"ZTREAMER_REPLICATE_FROM": "peer-without-port"},
+            {"ZTREAMER_REPLICATE_FROM": "peer:9067/path"},
+            {"ZTREAMER_SNAPSHOT_KEY": "not-hex"},
+            {"ZTREAMER_INDEX_MAP_SIZE": "0"},
+        ):
+            with self.subTest(bad_opt=bad_opt), patch.dict(os.environ, bad_opt, clear=True):
+                with self.assertRaises(stack.StackError):
+                    stack.ztreamer_options()
+
+    def test_ztreamer_command_builds_plaintext_and_tls_invocations(self):
+        with patch.dict(os.environ, {}, clear=True):
+            args = stack.ztreamer_command(self.root, 32, 4, ["--replicate-from", "https://snapshot.ztreamer.sh/mainnet"])
+            self.assertEqual(args[:15], [
+                "ztreamerd",
+                "--remote-rpc", "http://127.0.0.1:8232",
+                "--index-dir", str(self.root / "ztreamer-index"),
+                "--grpc-listen", "0.0.0.0:9067",
+                "--metrics-listen", "127.0.0.1:9999",
+                "--grpc-max-concurrent-streams", "32",
+                "--max-concurrent-blockrange", "4",
+                "--log-format", "text",
+            ])
+            self.assertNotIn("--tls-cert", args)
+        with patch.dict(os.environ, {"TLS_CERT": "/tls/cert.pem", "TLS_KEY": "/tls/key.pem"}, clear=True):
+            args = stack.ztreamer_command(self.root, 16, 2)
+            self.assertIn("--tls-cert", args)
+            self.assertIn("/tls/cert.pem", args)
+            self.assertIn("--tls-key", args)
+            self.assertIn("/tls/key.pem", args)
+
+    def test_invalid_wallet_limits_stop_before_bootstrap(self):
+        result = subprocess.run(
+            [sys.executable, str(MODULE), "run"], text=True, capture_output=True, timeout=10,
+            env={**os.environ, "DATA_DIR": str(self.root),
+                 "ZOVEREIGN_MAX_ACTIVE_RPCS": "4", "ZOVEREIGN_MAX_BLOCK_SCANS": "4"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ZOVEREIGN_MAX_BLOCK_SCANS must be below", result.stderr + result.stdout)
+        self.assertEqual(list((self.root / "bootstrap").iterdir()), [])
 
     def test_health_checks_rpc_and_real_compact_block_method(self):
         info = {"chain": "main", "pruned": False, "blocks": 100, "estimatedheight": 100}
@@ -448,90 +503,6 @@ else:
 
 @unittest.skipUnless(shutil.which("zakurad"), "requires the real Zakura binary in the runtime image")
 class RealBinaryTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("lightwalletd"), "requires packaged runtime")
-    def test_invalid_wallet_limits_stop_before_bootstrap(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            result = subprocess.run(
-                [sys.executable, str(MODULE), "run"], text=True, capture_output=True, timeout=10,
-                env={**os.environ, "DATA_DIR": temporary,
-                     "ZOVEREIGN_MAX_ACTIVE_RPCS": "4", "ZOVEREIGN_MAX_BLOCK_SCANS": "4"})
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("ZOVEREIGN_MAX_BLOCK_SCANS must be below", result.stderr + result.stdout)
-            self.assertEqual(list((root / "bootstrap").iterdir()), [])
-
-    @unittest.skipUnless(shutil.which("lightwalletd") and shutil.which("grpcurl"), "requires packaged runtime")
-    def test_wallet_limits_on_both_transports(self):
-        for transport, server_flag in [("-plaintext", "--no-tls-very-insecure"),
-                                       ("-insecure", "--gen-cert-very-insecure")]:
-            with self.subTest(transport=transport), tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
-                # Both real services are reachable only on loopback inside the disposable test runtime.
-                with socket.socket() as first, socket.socket() as second:
-                    first.bind(("127.0.0.1", 0))
-                    second.bind(("127.0.0.1", 0))
-                    endpoint = f"127.0.0.1:{first.getsockname()[1]}"
-                    metrics = f"127.0.0.1:{second.getsockname()[1]}"
-                server = subprocess.Popen([
-                    "lightwalletd", "--darkside-very-insecure", server_flag, "--log-level=5",
-                    f"--data-dir={tmp}", f"--log-file={tmp}/lightd.log", f"--grpc-bind-addr={endpoint}",
-                    f"--http-bind-addr={metrics}"], start_new_session=True, stdout=subprocess.DEVNULL,
-                    env={**os.environ, "ZOVEREIGN_MAX_ACTIVE_RPCS": "3", "ZOVEREIGN_MAX_BLOCK_SCANS": "1"})
-                cleanup.callback(stack.stop, server, grace=5)
-                service = "cash.z.wallet.sdk.rpc."
-                base = ["grpcurl", transport, "-max-time", "5"]
-                proto = str(Path(tmp) / "wallet.pb")
-                for _ in range(100):
-                    self.assertIsNone(server.poll(), "lightwalletd failed to start")
-                    desc = subprocess.run([*base, "-protoset-out", proto, endpoint, "describe",
-                                           service + "CompactTxStreamer"], capture_output=True)
-                    if desc.returncode == 0:
-                        break
-                    time.sleep(.05)
-                self.assertEqual(desc.returncode, 0, desc.stderr)
-                for method, data in [("Reset", {"saplingActivation": 1, "branchID": "76b809bb", "chainName": "main"}),
-                                     ("StageBlocksCreate", {"height": 1, "count": 6, "nonce": 1}),
-                                     ("ApplyStaged", {"height": 6})]:
-                    result = subprocess.run([*base, "-d", json.dumps(data), endpoint,
-                                             service + "DarksideStreamer/" + method], capture_output=True)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                client = [*base, "-protoset", proto]
-                def rpc(method, data=None, verbose=False):
-                    return subprocess.run([*client, *(["-v"] if verbose else []), "-d", json.dumps(data or {}),
-                                           endpoint, service + "CompactTxStreamer/" + method],
-                                          text=True, capture_output=True, timeout=8)
-
-                def hold_request():
-                    child = subprocess.Popen(["grpcurl", transport, "-protoset", proto, "-d", "@", endpoint,
-                                              service + "CompactTxStreamer/GetTaddressBalanceStream"],
-                                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                             start_new_session=True)
-                    cleanup.callback(child.stdin.close)
-                    cleanup.callback(stack.stop, child, grace=2)
-                    child.stdin.write(json.dumps({"address": "t" + "1" * 34}).encode() + b"\n")
-                    child.stdin.flush()
-                    return child
-
-                held = [hold_request() for _ in range(3)]
-                # Allow every stream to enter its handler before probing for overload.
-                for _ in range(100):
-                    if Path(tmp, "lightd.log").read_text().count("gRPC GetTaddressBalanceStream(") >= 3:
-                        break
-                    self.assertTrue(all(child.poll() is None for child in held))
-                    time.sleep(.05)
-                result = rpc("GetLightdInfo")
-                self.assertIn("ResourceExhausted", result.stderr)
-                # Close one stream. The other two stay active while a wallet catches up.
-                held[0].stdin.close()
-                held[0].wait(timeout=5)
-                result = rpc("GetLightdInfo", verbose=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("x-zovereign-max-active-rpcs: 3", result.stdout.lower())
-                self.assertIn("x-zovereign-max-block-scans: 1", result.stdout.lower())
-                result = rpc("GetBlockRange", {"start": {"height": 1}, "end": {"height": 6}})
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual([int(n) for n in re.findall(r'"height":\s*"(\d+)"', result.stdout)],
-                                 list(range(1, 7)))
-
     def test_wrapper_environment_does_not_break_zakura_configuration(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -559,34 +530,44 @@ class RealBinaryTests(unittest.TestCase):
                         process.wait()
             self.assertNotIn("Configuration error", output_path.read_text())
 
-    @unittest.skipUnless(shutil.which("lightwalletd") and os.getuid() == 0, "requires runtime image and root to select UID 10001")
-    def test_real_lightwalletd_can_log_after_privilege_drop(self):
+    @unittest.skipUnless(shutil.which("ztreamerd"), "requires packaged runtime")
+    def test_real_ztreamerd_flags_and_graceful_shutdown(self):
+        version = subprocess.run(["ztreamerd", "--version"], text=True, capture_output=True, timeout=10)
+        self.assertEqual(version.returncode, 0, version.stderr)
+        self.assertIn("ztreamerd", version.stdout)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             root.chmod(0o755)
-            data = root / "data"
-            data.mkdir()
-            os.chown(data, 10001, 10001)
-            code = '''
-import sys, time
-sys.path.insert(0, sys.argv[1])
-import stack
-process = stack.start_lightwalletd([
-    'lightwalletd', '--darkside-very-insecure', '--no-tls-very-insecure',
-    '--grpc-bind-addr=127.0.0.1:0', '--http-bind-addr=127.0.0.1:0',
-    '--data-dir=' + sys.argv[2], '--log-file=/dev/stdout', '--log-level=4'])
-try:
-    time.sleep(3)
-    assert process.poll() is None, 'real lightwalletd exited during startup'
-finally:
-    stack.stop(process, grace=5)
-    for thread in stack.LOG_THREADS: thread.join(timeout=2)
-'''
-            result = subprocess.run([sys.executable, "-c", code, str(MODULE.parent), str(data)],
-                                    user=10001, group=10001, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, timeout=20)
-            self.assertEqual(result.returncode, 0, result.stdout.decode())
-            self.assertIn(b"Starting lightwalletd process", result.stdout)
+            index_dir = root / "ztreamer-index"
+            index_dir.mkdir()
+            if os.getuid() == 0:
+                os.chown(index_dir, 10001, 10001)
+            with socket.socket() as unused_rpc, socket.socket() as grpc_sock, socket.socket() as metrics_sock:
+                unused_rpc.bind(("127.0.0.1", 0))
+                grpc_sock.bind(("127.0.0.1", 0))
+                metrics_sock.bind(("127.0.0.1", 0))
+                rpc_port = unused_rpc.getsockname()[1]
+                grpc_port = grpc_sock.getsockname()[1]
+                metrics_port = metrics_sock.getsockname()[1]
+            kwargs = {"user": 10001, "group": 10001} if os.getuid() == 0 else {}
+            process = subprocess.Popen([
+                "ztreamerd",
+                "--remote-rpc", f"http://127.0.0.1:{rpc_port}",
+                "--index-dir", str(index_dir),
+                "--grpc-listen", f"127.0.0.1:{grpc_port}",
+                "--metrics-listen", f"127.0.0.1:{metrics_port}",
+                "--grpc-max-concurrent-streams", "32",
+                "--max-concurrent-blockrange", "4",
+                "--log-format", "text",
+            ], start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+            try:
+                time.sleep(2)
+                self.assertIsNone(process.poll(), "real ztreamerd exited while waiting for remote RPC")
+            finally:
+                process.terminate()
+                output, _ = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, output.decode(errors="replace"))
+            self.assertIn(b"using remote zakura", output)
 
 
 class SupervisorTests(unittest.TestCase):
@@ -597,14 +578,16 @@ class SupervisorTests(unittest.TestCase):
             base.chmod(0o755)
             binaries = base / "bin"
             binaries.mkdir()
-            for name in ("zakurad", "lightwalletd"):
+            for name in ("zakurad", "ztreamerd"):
                 path = binaries / name
                 path.write_text(FAKE_SERVICE)
                 path.chmod(0o755)
             data = base / "data"
+            legacy = data / "lightwalletd"
+            legacy.mkdir(parents=True)
+            (legacy / "keep").write_text("legacy-data")
             env = {**os.environ, "PATH": str(binaries) + ":" + os.environ["PATH"], "DATA_DIR": str(data),
                    "ZAKURA_SNAPSHOT_MANIFEST": server["url"] + "/node.json",
-                   "LIGHTWALLETD_SNAPSHOT_MANIFEST": server["url"] + "/light.json",
                    "DISK_RESERVE_GIB": "0", "RPC_READY_TIMEOUT": "20"}
             log_file = base / "output.log"
 
@@ -623,11 +606,19 @@ class SupervisorTests(unittest.TestCase):
             with log_file.open("w") as output:
                 process = subprocess.Popen([sys.executable, str(MODULE), "run"], env=env, stdout=output, stderr=output)
                 try:
-                    wait_for(lambda: any(item["name"] == "lightwalletd" and item["kind"] == "start" for item in events()))
+                    wait_for(lambda: any(item["name"] == "ztreamerd" and item["kind"] == "start" for item in events()))
                     started = [item for item in events() if item["kind"] == "start"]
-                    self.assertEqual([item["name"] for item in started], ["zakurad", "lightwalletd"])
+                    self.assertEqual([item["name"] for item in started], ["zakurad", "ztreamerd"])
                     self.assertEqual(started[0]["rpc"], "127.0.0.1:8232")
                     self.assertNotEqual(started[0]["uid"], 0)
+                    self.assertIn("--remote-rpc", started[1]["args"])
+                    self.assertIn("http://127.0.0.1:8232", started[1]["args"])
+                    self.assertIn("--grpc-max-concurrent-streams", started[1]["args"])
+                    self.assertIn("32", started[1]["args"])
+                    self.assertIn("--max-concurrent-blockrange", started[1]["args"])
+                    self.assertIn("4", started[1]["args"])
+                    self.assertTrue((data / "ztreamer-index").is_dir())
+                    self.assertEqual((legacy / "keep").read_text(), "legacy-data")
                     second = subprocess.run([sys.executable, str(MODULE), "run"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
                     self.assertEqual(second.returncode, 1)
                     self.assertIn(b"Another stack is already using this data volume", second.stdout)
@@ -637,9 +628,10 @@ class SupervisorTests(unittest.TestCase):
                     requests = len(server["requests"])
                     server["fail"] = True
                     process = subprocess.Popen([sys.executable, str(MODULE), "run"], env=env, stdout=output, stderr=output)
-                    wait_for(lambda: sum(item["name"] == "lightwalletd" and item["kind"] == "start" for item in events()) == 2)
+                    wait_for(lambda: sum(item["name"] == "ztreamerd" and item["kind"] == "start" for item in events()) == 2)
                     self.assertEqual(len(server["requests"]), requests)
-                    child = [item for item in events() if item["name"] == "lightwalletd" and item["kind"] == "start"][-1]
+                    self.assertEqual((legacy / "keep").read_text(), "legacy-data")
+                    child = [item for item in events() if item["name"] == "ztreamerd" and item["kind"] == "start"][-1]
                     os.kill(child["pid"], signal.SIGTERM)
                     self.assertEqual(process.wait(timeout=15), 1)
                     self.assertEqual(sum(item["name"] == "zakurad" and item["kind"] == "stop" for item in events()), 2)

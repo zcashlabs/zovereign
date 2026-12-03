@@ -146,7 +146,7 @@ jobs:
           ```
 
           Open a fresh terminal or SSH session and run `zovereign` for guided setup."""
-          notes = f"""Run your own Zcash archive node and lightwalletd in one Docker container, restored from published mainnet snapshots.
+          notes = f"""Run your own Zcash archive node and ztreamer in one Docker container, restored from published mainnet snapshots.
 
           **Platforms:** Linux AMD64 and ARM64. Docker selects your architecture automatically. macOS and Windows use Docker Desktop's Linux containers.
 
@@ -157,9 +157,9 @@ jobs:
           Follow the [startup and deployment guide]({server}/{repo}/blob/{version}/docs/single-container.md) to run the image with a persistent data volume.
 
           - Zakura 1.9.0, mainnet archive database major 32.
-          - lightwalletd v0.6.0, connected to the bundled node's private RPC.
+          - ztreamer v0.2.0, connected to the bundled node's private RPC with Ed25519-signed mainnet snapshot import.
           - Bootstrap, lifecycle and bundled-binary tests run natively on both architectures.
-          - Previous full mainnet acceptance on Linux AMD64 used Zakura 1.8.7. Full mainnet acceptance for 1.9.0 is pending.
+          - Full mainnet acceptance passed on Linux AMD64 (Zakura 1.9.0 + ztreamer v0.2.0, 2026-12-03). Full mainnet acceptance on ARM64 and Docker Desktop is pending.
 
           {cli}
 
