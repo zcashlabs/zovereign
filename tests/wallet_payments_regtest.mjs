@@ -127,6 +127,38 @@ function encodeString(tag, text) {
   return Buffer.concat([Buffer.from([tag]), encodeVarint(value.length), value]);
 }
 
+function decodeBlockId(buf) {
+  let i = 0, height = 0n, hash = Buffer.alloc(0);
+  while (i < buf.length) {
+    const tag = buf[i++];
+    const wireType = tag & 7, field = tag >> 3;
+    if (wireType === 0) {
+      let shift = 0n, val = 0n;
+      while (i < buf.length) {
+        const b = buf[i++];
+        val |= BigInt(b & 0x7f) << shift;
+        if ((b & 0x80) === 0) break;
+        shift += 7n;
+      }
+      if (field === 1) height = val;
+    } else if (wireType === 2) {
+      let shift = 0, len = 0;
+      while (i < buf.length) {
+        const b = buf[i++];
+        len |= (b & 0x7f) << shift;
+        if ((b & 0x80) === 0) break;
+        shift += 7;
+      }
+      const slice = buf.subarray(i, i + len);
+      i += len;
+      if (field === 2) hash = slice;
+    } else {
+      break;
+    }
+  }
+  return { height, hash };
+}
+
 // A loopback gRPC relay can drop one SendTransaction before dispatch or after node acceptance.
 // Hash the wire request to prove an explicit retry preserves the finalized transaction bytes.
 async function relay(target, ths) {
@@ -159,18 +191,31 @@ async function relay(target, ths) {
       destination.makeUnaryRequest(path, wire, wire, call.request,
         (err, body) => {
           if (err && process.env.ZOVEREIGN_TEST_TRACE) console.error(method, err.code, err.details);
-          if (err && method === 'GetTreeState' && err.code === grpc.status.INVALID_ARGUMENT && call.request.length === 0) {
-            // ztreamer serves an empty Sapling tree state at SaplingActivation - 1 (height 0 on Regtest);
-            // emulate that when THS's bundled lightwalletd rejects empty pre-Sapling trees.
-            ths.rpc('getblock', ['0']).then(genesis => {
-              const replyBody = Buffer.concat([
-                encodeString(0x0a, 'regtest'),
-                encodeString(0x1a, genesis.hash),
-                Buffer.from([0x20]), encodeVarint(genesis.time),
-              ]);
-              reply(null, replyBody);
-            }, () => reply(err, body));
-            return;
+          if (err && method === 'GetTreeState') {
+            const { height, hash } = decodeBlockId(call.request);
+            if (height === 0n && (err.code === grpc.status.INVALID_ARGUMENT || /treestate/i.test(err.details || ''))) {
+              // ztreamer serves an empty Sapling tree state at SaplingActivation - 1 (height 0 on Regtest);
+              // emulate that when THS's bundled lightwalletd rejects empty pre-Sapling trees (by height 0 or genesis hash).
+              ths.rpc('z_gettreestate', ['0']).then(state => {
+                const expectedHash = state.hash || '';
+                if (hash.length > 0) {
+                  const fwd = hash.toString('hex');
+                  const rev = Buffer.from(hash).reverse().toString('hex');
+                  if (fwd !== expectedHash && rev !== expectedHash) return reply(err, body);
+                }
+                const parts = [
+                  encodeString(0x0a, state.network || 'regtest'),
+                  encodeString(0x1a, expectedHash),
+                  Buffer.from([0x20]), encodeVarint(state.time || 0),
+                ];
+                const sapling = state.sapling?.commitments?.finalState || '';
+                const orchard = state.orchard?.commitments?.finalState || '';
+                if (sapling) parts.push(encodeString(0x2a, sapling));
+                if (orchard) parts.push(encodeString(0x32, orchard));
+                reply(null, Buffer.concat(parts));
+              }, () => reply(err, body));
+              return;
+            }
           }
           if (drop === 'after') reply(unavailable); else reply(err, body);
         });
