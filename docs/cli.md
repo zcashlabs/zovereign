@@ -10,11 +10,9 @@ The commands below cover operating an installed node.
 
 ## Connect a wallet
 
-From the node host, check `zovereign health` and look for `ready: true`. Choose
-the instructions for a [bundled wallet on the node host](wallet.md#connect-and-create-your-wallet),
-[a Mac or Linux wallet on another computer](wallet.md#connect-to-a-node-on-another-computer),
-[an app on the same computer](wallet.md#wallet-on-the-node-host) or
-[a phone](wallet.md#connect-a-phone-wallet).
+Run `zovereign connect --device local` on the node host. It checks the endpoint and, when the standalone wallet is installed, asks before changing a previously saved address. Use `--wallet-dir PATH` to select a specific profile.
+
+[Standalone wallet setup](https://github.com/zcashlabs/zcash-wallet-cli) · [Connect another wallet app or phone](wallet.md)
 
 ### Wallet request limits
 

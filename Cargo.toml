@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/zovereign-core", "crates/zovereign-cli", "crates/zovereign-wallet"]
+members = ["crates/zovereign-core", "crates/zovereign-cli"]
 resolver = "2"
 
 [workspace.package]

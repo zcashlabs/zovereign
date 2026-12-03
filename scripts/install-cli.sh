@@ -52,14 +52,6 @@ configure_path() {
 }
 
 main() {
-    wallet_dir=
-    if [ "${1:-}" = --wallet ]; then
-        [ "$#" = 3 ] || fail 'Expected --wallet VERSION EMPTY_DIRECTORY'
-        wallet_dir=$3
-        case "$wallet_dir" in /*) ;; *) fail 'Use an absolute staging directory' ;; esac
-        [ -d "$wallet_dir" ] && [ -z "$(ls -A "$wallet_dir")" ] || fail 'Wallet staging directory must be empty'
-        set -- "$2"
-    fi
     [ "$#" -le 1 ] || fail 'Usage: install-cli.sh [vMAJOR.MINOR.PATCH]'
     os=$(uname -s)
     arch=$(uname -m)
@@ -96,9 +88,6 @@ main() {
 
     base="$repo/releases/download/$version"
     asset="zovereign-$version-$platform"
-    if [ -n "$wallet_dir" ]; then
-        asset="zovereign-wallet-$version-$platform.tar.gz"
-    fi
     printf 'Fetching Zovereign %s for %s.\n' "$version" "$platform"
     download "$base/SHA256SUMS" "$tmp/SHA256SUMS" || fail "Could not download the CLI manifest for $version. Check that the release includes CLI binaries."
     download "$base/SHA256SUMS.sigstore.json" "$tmp/bundle"
@@ -122,17 +111,6 @@ main() {
     download "$base/$asset" "$tmp/$asset"
     check_digest "$tmp/$asset" "$expected"
 
-    if [ -n "$wallet_dir" ]; then
-        LC_ALL=C tar -tzf "$tmp/$asset" > "$tmp/paths" || fail 'Cannot list wallet bundle'
-        LC_ALL=C tar -tvzf "$tmp/$asset" > "$tmp/types" || fail 'Cannot inspect wallet bundle'
-        awk '/^[^d-]/ {exit 1}' "$tmp/types" || fail 'Wallet bundle contains links or special files'
-        awk '/(^\/|\\|(^|\/)[.][.]?(\/|$))/ {exit 1}
-             !/^(bin|dist|node_modules)(\/|$)|^(VERSION|LICENSE|package(-lock)?[.]json)$/ {exit 1}
-             seen[$0]++ {exit 1}' "$tmp/paths" || fail 'Invalid wallet bundle path'
-        tar --no-same-owner --no-same-permissions -xzf "$tmp/$asset" -C "$wallet_dir"
-        [ "$(cat "$wallet_dir/VERSION")" = "$version" ] && [ -x "$wallet_dir/bin/node" ] && [ -f "$wallet_dir/dist/helper.js" ] || fail 'Incomplete wallet bundle'
-        return
-    fi
     mkdir -p "$bin_dir"
     [ ! -d "$bin_dir/zovereign" ] || fail "$bin_dir/zovereign is a directory"
     stage=$(mktemp "$bin_dir/.zovereign.XXXXXXXX")
