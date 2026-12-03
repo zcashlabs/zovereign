@@ -1,7 +1,7 @@
 name: Test and package CLI
 on:
   pull_request:
-    paths: ['Cargo.toml', 'Cargo.lock', 'clippy.toml', 'crates/**', 'wallet-helper/**', 'tests/wallet_*.py', 'tests/wallet_*.mjs', 'scripts/test-wallet-payments.sh', 'scripts/build-wallet-helper.sh', 'tests/test_cli*', 'tests/connect-fixture.mjs', 'tests/cli_test_support.py', 'tests/fake_docker.py', 'tests/docker_fixture/**', 'docker/stack.py', 'Dockerfile', 'docker/lightwalletd/**', 'scripts/install-cli.sh', '.github/workflows/cli-test.yml', '.github/workflows/release.yml']
+    paths: ['Cargo.toml', 'Cargo.lock', 'clippy.toml', 'crates/**', 'wallet-helper/**', 'tests/wallet_*.py', 'tests/wallet_*.mjs', 'scripts/test-wallet-payments.sh', 'scripts/build-wallet-helper.sh', 'tests/test_cli*', 'tests/connect-fixture.mjs', 'tests/cli_test_support.py', 'tests/fake_docker.py', 'tests/docker_fixture/**', 'docker/stack.py', 'Dockerfile', 'scripts/install-cli.sh', '.github/workflows/cli-test.yml', '.github/workflows/release.yml']
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -120,11 +120,6 @@ jobs:
           cp -a "$RUNNER_TEMP/wallet" "$RUNNER_TEMP/dev-wallet"
           printf 'dev\n' > "$RUNNER_TEMP/dev-wallet/VERSION"
           ZOVEREIGN_DEV_WALLET_BUNDLE="$RUNNER_TEMP/dev-wallet" python3 tests/wallet_cli_linux.py -v
-      - uses: actions/setup-go@v5
-        if: runner.os == 'macOS'
-        with:
-          go-version: '1.27.3'
-          cache: false
       - name: Exercise funded payments and interrupted submissions on Regtest
         env:
           ZOVEREIGN_TEST_WALLET_BUNDLE: ${{ runner.temp }}/wallet

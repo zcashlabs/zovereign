@@ -86,7 +86,7 @@ Use `zovereign wallet address` to get your shielded receiving address and
 Use this route for a Mac wallet with a Linux server, or for a Linux wallet on a separate computer. The wallet stores your keys and scans blocks locally. Only the node host needs Docker and space for the full chain.
 
 1. On the server, run `zovereign health` and confirm `ready: true`.
-2. On the wallet computer, open a separate terminal for the tunnel. Replace `user@your-node` with your SSH login. If the server publishes lightwalletd on a custom port, replace the final `9067`.
+2. On the wallet computer, open a separate terminal for the tunnel. Replace `user@your-node` with your SSH login. If the server publishes the wallet server (ztreamer) on a custom port, replace the final `9067`.
 
    ```sh
    ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:19068:127.0.0.1:9067 user@your-node
@@ -128,7 +128,7 @@ Check that your login file contains the exports from the node and wallet install
 
 ## Connect a phone wallet
 
-Use a wallet that supports a custom lightwalletd server over TLS. Vizor offers this setting on [iPhone](https://apps.apple.com/us/app/vizor-private-zcash-wallet/id6776591245) and [Android](https://play.google.com/store/apps/details?id=com.keplr.vizor).
+Use a wallet that supports a custom lightwalletd-compatible server over TLS. Vizor offers this setting on [iPhone](https://apps.apple.com/us/app/vizor-private-zcash-wallet/id6776591245) and [Android](https://play.google.com/store/apps/details?id=com.keplr.vizor).
 
 1. **Connect both devices.** Install Tailscale on the node host and the phone, sign both into the same tailnet, and leave Tailscale connected on the phone. On the node host, install Caddy. In the Tailscale admin console, enable MagicDNS and HTTPS certificates. Issuing a certificate makes the node’s DNS name public in certificate transparency logs. [Tailscale downloads](https://tailscale.com/download) · [Caddy installation](https://caddyserver.com/docs/install) · [Tailscale HTTPS setup](https://tailscale.com/docs/how-to/set-up-https-certificates)
 2. **On the node host**, run `zovereign connect --device private`, select your phone, and confirm. Check that `allowed_device` names your phone and the host test reports `ready: true` and `tls_verified: true`. Copy the printed `https://…ts.net:8443` endpoint.

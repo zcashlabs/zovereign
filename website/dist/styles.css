@@ -140,7 +140,7 @@ strong { font-weight: 650; }
 .stack-brand { font: 600 22px var(--f-mono); letter-spacing: .16em; fill: var(--ink); }
 .stack-rule { fill: none; stroke: var(--ink); stroke-width: 1.5; stroke-linecap: round; }
 .stack-node { fill: var(--green); stroke: var(--ink); stroke-width: 2; }
-.stack-lightwalletd { fill: var(--gold); stroke: var(--ink); stroke-width: 2; }
+.stack-ztreamer { fill: var(--gold); stroke: var(--ink); stroke-width: 2; }
 .stack-service { font: 600 29px var(--f-sans); fill: var(--ink); }
 .stack-service-light { fill: var(--paper); }
 .stack-detail { font: 400 21px var(--f-sans); fill: var(--paper); }

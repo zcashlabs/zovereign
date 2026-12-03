@@ -45,33 +45,14 @@ for component in ths ths-runtime; do
     [ "${actual%% *}" = "$expected" ] || { echo "Checksum mismatch for $component" >&2; exit 1; }
     tar -xzf "$stage/$archive" -C "$stage"
 done
-# Exercise the same lightwalletd that ships in Zovereign, including its scan-start behavior.
 if [ "$(uname -s)" = Darwin ]; then
-    # Run the wallet and node natively on macOS runners, which have no Docker engine.
-    revision=e7436d2adb9ab5828eb8a27de534e16218841fc2
-    curl -fsSL --proto '=https' --proto-redir '=https' \
-        "https://codeload.github.com/zcash/lightwalletd/tar.gz/$revision" -o "$stage/source.tar.gz"
-    actual=$(shasum -a 256 "$stage/source.tar.gz")
-    [ "${actual%% *}" = 96e6e788a4edd618e1b17cc2de8c5ce614a1fea498e7889e86b87d354eb89f7d ] || {
-        echo 'Checksum mismatch for lightwalletd source' >&2; exit 1
-    }
-    mkdir "$stage/lightwalletd"
-    tar -xzf "$stage/source.tar.gz" --strip-components=1 -C "$stage/lightwalletd"
-    (
-        cd "$stage/lightwalletd"
-        git apply "$root/docker/lightwalletd/server.patch" "$root/docker/lightwalletd/scan-start.patch"
-        cp "$root"/docker/lightwalletd/*.go cmd/
-        CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -o "$stage/ths-runtime/bin/lightwalletd" .
-    )
+    # Run the wallet and disposable Regtest tools natively on macOS runners, which have no Docker engine.
     ZOVEREIGN_WALLET_TEST_MODE="$mode" \
         ZOVEREIGN_TEST_BINARY="$bin_dir/$(basename "$cli")" ZOVEREIGN_TEST_WALLET_BUNDLE="$bundle" \
         THS_BINARY="$stage/ths" THS_RUNTIME_DIR="$stage/ths-runtime" \
         "$bundle/bin/node" "$root/tests/wallet_payments_regtest.mjs"
     exit 0
 fi
-docker build --platform "$platform" --target wallet-test-binary \
-    --output "type=local,dest=$stage/wallet-runtime" "$root"
-mv "$stage/wallet-runtime/lightwalletd" "$stage/ths-runtime/bin/lightwalletd"
 # This Regtest node waits for seed DNS before starting its RPC service. Keep all seed traffic local.
 docker run --rm "$@" --network none \
     --add-host dnsseed.testnet.z.cash:127.0.0.2 --add-host testnet.seeder.zfnd.org:127.0.0.2 \

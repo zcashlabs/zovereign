@@ -108,13 +108,6 @@ impl WalletLimits {
     }
 }
 
-pub(super) fn test_private(address: &str) -> Result<Value> {
-    let report = test(address)?;
-    ensure!(!report["wallet_limits"].is_null(),
-        "The running wallet service does not report concurrency protection. Update to a compatible Zovereign runtime with wallet limits before sharing it");
-    Ok(report)
-}
-
 async fn get<I, O>(
     client: &mut Grpc<Channel>,
     rpc: &'static str,

@@ -3,7 +3,7 @@
 <img src="assets/zovereign-logo.png" alt="Zovereign logo" width="396">
 
 Run your own Zcash node and connect a wallet to it. Zovereign runs Zakura, the
-node, and lightwalletd, the service your wallet talks to, together in Docker.
+node, and ztreamer, the service your wallet talks to, together in Docker.
 
 <a id="quick-start"></a>
 <a id="set-up-a-node-and-connect-your-wallet"></a>
@@ -27,7 +27,7 @@ and keep the wallet on your computer. [Connect your wallet to a remote node](doc
 | CPU | At least 4 CPUs available to Docker, AMD64 or ARM64. Intel and AMD CPUs need BMI2 and ADX. |
 | Memory | At least 15 GiB available to Docker. Plan for 16 GiB or more. |
 | Storage | At least 700 GiB **free on the Docker data volume** before first setup. Plan for a 1 TB SSD. |
-| Network | A reliable internet connection. The first download was about 300 GB in November 2026. Allow several hours. |
+| Network | A reliable internet connection. The first download is roughly 300 GB (Zakura archive plus compact-block snapshot). Allow several hours. |
 
 Start Docker and run `docker info` as the account that will own the node. You
 should see a **Server** section. On Docker Desktop, allocate the CPU, memory,

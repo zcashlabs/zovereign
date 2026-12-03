@@ -100,12 +100,18 @@ else echo '{}'; fi
                     self.assertFalse(value["tls_verified"])
         self.cli("--test", "http://100.64.1.2:9067", ok=False)
 
-    def test_private_setup_requires_limits_but_local_testing_supports_old_nodes(self):
-        port = self.server("legacy")
+    def test_private_setup_validates_container_limits_and_probe_handles_optional_headers(self):
+        port = self.server("healthy")
         self.backend(port)
         self.assertIsNone(self.cli("--test", f"http://127.0.0.1:{port}")["wallet_limits"])
+        state = self.flow.state()
+        state["containers"]["original"]["Config"]["Env"].extend([
+            "ZOVEREIGN_MAX_ACTIVE_RPCS=4",
+            "ZOVEREIGN_MAX_BLOCK_SCANS=4",
+        ])
+        self.flow.save(state)
         result = self.cli("--device", "private", "--peer", "id-phone", "--yes", ok=False)
-        self.assertIn("does not report concurrency protection", result["error"])
+        self.assertIn("ZOVEREIGN_MAX_BLOCK_SCANS must be below", result["error"])
         self.assertFalse(self.proxy.exists())
         invalid = self.server("invalid-limits")
         self.assertIn("invalid wallet concurrency", self.cli("--test", f"http://127.0.0.1:{invalid}", ok=False)["error"])
@@ -115,7 +121,12 @@ else echo '{}'; fi
         port = self.server(tls=True)
         report = self.cli("--test", f"https://localhost:{port}")
         self.assertTrue(report["tls_verified"])
-        self.assertEqual(report["wallet_limits"], {"max_active_rpcs": 32, "max_block_scans": 4})
+        self.assertIsNone(report["wallet_limits"])
+        with_limits = self.server("with-limits", tls=True)
+        self.assertEqual(
+            self.cli("--test", f"https://localhost:{with_limits}")["wallet_limits"],
+            {"max_active_rpcs": 32, "max_block_scans": 4},
+        )
         self.cli("--test", f"https://127.0.0.1:{port}", ok=False)
         self.env.pop("SSL_CERT_FILE")
         self.cli("--test", f"https://localhost:{port}", ok=False)
@@ -258,7 +269,9 @@ esac
                         time.sleep(.05)
                 else:
                     self.fail("Caddy did not open its wallet port")
-                self.assertEqual(self.cli("--test", f"https://localhost:{port}")["wallet_limits"]["max_block_scans"], 4)
+                report = self.cli("--test", f"https://localhost:{port}")
+                self.assertTrue(report["tls_verified"])
+                self.assertEqual(report["compact_block_height"], 79)
                 caddyfile.write_text(cfg)
                 subprocess.run([CADDY, "reload", "--config", caddyfile, "--adapter", "caddyfile",
                                 "--address", "unix/" + str((self.proxy / "admin.sock").resolve())],

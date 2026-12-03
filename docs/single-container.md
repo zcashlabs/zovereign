@@ -1,6 +1,6 @@
 # Node runtime reference
 
-`zovereign up` runs the Zakura archive node and lightwalletd in one Docker
+`zovereign up` runs the Zakura archive node and ztreamer in one Docker
 container. For first-time setup, follow the [node guide](../README.md#run-a-node-and-local-wallet)
 and the [wallet guide](wallet.md). This reference explains what happens to your
 data during startup, recovery and upgrades.
@@ -21,29 +21,34 @@ emulation. The images run the Linux services inside Docker's VM on macOS and
 Windows, rather than building native services for those operating systems.
 
 CI runs fixture and bundled-binary tests natively on both Linux architectures.
-The previous 1.8.7 image passed full-mainnet acceptance on Linux amd64.
-Full-mainnet acceptance for 1.9.0 is pending. The pinned Zakura
-image does not support other CPU architectures.
+Zakura 1.9.0 + ztreamer v0.2.0 passed full-mainnet acceptance on Linux amd64 on
+3 December 2026. Full-mainnet acceptance on ARM64 and Docker Desktop is pending.
+The pinned Zakura image does not support other CPU architectures.
 
-On 14 November 2026, the published Zakura archive was about 275 GB compressed,
-and the lightwalletd archive was about 24.6 GB. Initial bootstrap downloads
-both archives and extracts them in sequence. During each extraction, the
-compressed archive and the restored database coexist. The compressed archive
-is deleted after that database is successfully installed. Allow substantial
-free space for extraction, RocksDB maintenance, and chain growth.
+On 14 November 2026, the published Zakura archive was about 275 GB compressed.
+Initial bootstrap downloads and extracts the Zakura archive first; during
+extraction, the compressed archive and restored database coexist, and the
+compressed archive is deleted after installation. Once Zakura is ready,
+`ztreamerd` populates its LMDB compact-block index in `/data/ztreamer-index` by
+importing its signed mainnet snapshot from `https://snapshot.ztreamer.sh/mainnet`
+(or indexing directly from local Zakura if replication is disabled). Allow
+substantial free space for extraction, RocksDB maintenance, LMDB indexing, and
+chain growth.
 
 The entrypoint keeps a 20 GiB free-space reserve by default. It checks available
-space before downloading and before extracting each file. These checks do not
-reserve space against other processes using the same filesystem.
+space before downloading and before extracting the Zakura archive. These checks
+do not reserve space against other processes using the same filesystem.
 
 First startup can take hours depending on bandwidth, SSD throughput, and node
 catch-up. It avoids rebuilding all historical state from network blocks, but
-still downloads the complete snapshots and processes blocks after their tips.
+still downloads the snapshots and processes blocks after their tips.
 
 ## Startup sequence and recovery
 
-1. Initialize `/data`, acquire an exclusive volume lock, and drop to UID/GID
-   `10001`. Bootstrap, Zakura, and lightwalletd run without root privileges.
+1. Initialize `/data` and `/data/ztreamer-index`, acquire an exclusive volume
+   lock, and drop to UID/GID `10001`. Bootstrap, Zakura, and `ztreamerd` run
+   without root privileges. Any pre-existing `/data/lightwalletd` directory from
+   an earlier image is preserved untouched on disk.
 2. Fetch the Zakura manifest and select the mainnet **archive** with the highest
    chain height whose database major matches the image's supported major `32`.
    The publisher's `latest` entry can require a newer format; an older compatible
@@ -59,26 +64,32 @@ still downloads the complete snapshots and processes blocks after their tips.
    traversal, links, and special files. Require the expected mainnet database.
 5. Write provenance to `.bootstrap.json`, rename staging to `/data/zakura`,
    and remove the compressed archive.
-6. Repeat for the lightwalletd snapshot, requiring mainnet, manifest format
-   version `1`, the bundled lightwalletd version, and `db/main/{blocks,lengths}`.
-7. Start Zakura in mainnet archive mode. Wait for a working RPC response whose
+6. Start Zakura in mainnet archive mode. Wait for a working RPC response whose
    height is within five blocks of its estimated network tip.
-8. Start lightwalletd against loopback RPC. Its historical compact-block cache
-   is already populated; it catches up from the restored snapshot.
-9. Keep both processes supervised. If either exits, stop its peer and exit with
+7. Start `ztreamerd` in `--remote-rpc` mode against `http://127.0.0.1:8232`,
+   pointing at `/data/ztreamer-index`. On first startup (when the index is not
+   yet sealed), `ztreamerd` downloads and verifies chunks from
+   `https://snapshot.ztreamer.sh/mainnet` using its built-in Ed25519 key,
+   attests and samples the imported state against your local Zakura RPC, seals
+   the index, and catches up any remaining live blocks. On later starts it
+   reuses the sealed index immediately without contacting the snapshot server.
+8. Keep both processes supervised. If either exits, stop its peer and exit with
    an error so Docker's restart policy can restart the complete stack.
 
-An existing completed bootstrap is reused without contacting either snapshot
-publisher. Changing a manifest URL does not replace an installed database.
-The entrypoint refuses to overwrite a nonempty database directory without its
-bootstrap marker. Use a separate volume for independent deployments or tests.
+An existing completed Zakura bootstrap is reused without contacting the Zakura
+snapshot publisher, and a sealed `/data/ztreamer-index` is reused without
+contacting the ztreamer snapshot server. Changing a manifest URL does not
+replace an installed database. The entrypoint refuses to overwrite a nonempty
+Zakura database directory without its bootstrap marker. Use a separate volume
+for independent deployments or tests.
 
-Interrupted downloads resume. Interrupted extraction is retried from the
+Interrupted Zakura downloads resume. Interrupted extraction is retried from the
 retained verified archive. A checksum mismatch discards the corrupt archive.
-An extraction error removes only the staging directory. Existing installed
-databases are preserved. If a pinned archive has expired on the publisher,
-stop the container and clear only that service's unfinished files under
-`/data/bootstrap/` to select a fresh archive; preserve installed databases.
+An extraction error removes only the staging directory. Interrupted `ztreamerd`
+snapshot imports also resume on restart. Existing installed databases are
+preserved. If a pinned Zakura archive has expired on the publisher, stop the
+container and clear only `/data/bootstrap/zakura.*` to select a fresh archive;
+preserve installed databases.
 
 For a CLI-managed node, use `zovereign stop` for graceful shutdown. Both services receive
 SIGTERM, allowing their databases to flush. An external SIGKILL or power loss
@@ -93,7 +104,7 @@ to check whether the wallet can read a recent compact block.
 Docker health remains `starting` during the initial bootstrap, with a 24-hour
 start period. The probe can report `healthy` earlier as soon as it succeeds.
 It checks that Zakura serves mainnet in archive mode and is close to its
-estimated tip, calls lightwalletd's `GetLightdInfo`, and requests an actual
+estimated tip, calls `ztreamerd`'s `GetLightdInfo`, and requests an actual
 compact block one block behind the node tip with `GetBlock`. An open TCP port
 alone is insufficient. Docker's standalone restart policy responds to process
 exit, not to an `unhealthy` status.
@@ -104,33 +115,45 @@ exit, not to an `unhealthy` status.
 | --- | --- | --- |
 | `DATA_DIR` | `/data` | Root of the persistent volume; mount your volume at the same path if changed. |
 | `ZAKURA_SNAPSHOT_MANIFEST` | `https://zakura.valargroup.dev/mainnet/snapshots.json` | Zakura snapshot catalog. |
-| `LIGHTWALLETD_SNAPSHOT_MANIFEST` | `https://165-232-183-161.sslip.io/latest.json` | Our lightwalletd manifest. |
-| `DOWNLOAD_CHUNK_MIB` | `256` | Size of each retryable HTTP range. |
-| `ZOVEREIGN_MAX_ACTIVE_RPCS` | `32` | Total concurrent lightwalletd calls across connections and wallets. Maximum 4096. |
-| `ZOVEREIGN_MAX_BLOCK_SCANS` | `4` | Concurrent block-range and transparent-address history scans within the total. Must be at least 1 and strictly below the RPC limit. |
+| `ZTREAMER_REPLICATE_FROM` | `https://snapshot.ztreamer.sh/mainnet` | Signed ztreamer snapshot URL for initial LMDB import. Set to empty (`""`) to index solely from local Zakura without downloading a ztreamer snapshot. |
+| `ZTREAMER_SNAPSHOT_KEY` | unset | Optional hex-encoded Ed25519 public key overriding ztreamer's built-in mainnet snapshot key. |
+| `ZTREAMER_INDEX_MAP_SIZE` | unset | Optional positive integer LMDB map size in bytes passed to `ztreamerd --index-map-size`. |
+| `DOWNLOAD_CHUNK_MIB` | `256` | Size of each retryable HTTP range for Zakura bootstrap. |
+| `ZOVEREIGN_MAX_ACTIVE_RPCS` | `32` | Maximum concurrent HTTP/2 gRPC streams per connection (`ztreamerd --grpc-max-concurrent-streams`). Maximum 4096. |
+| `ZOVEREIGN_MAX_BLOCK_SCANS` | `4` | Maximum concurrent `GetBlockRange` streams (`ztreamerd --max-concurrent-blockrange`). Must be at least 1 and strictly below `ZOVEREIGN_MAX_ACTIVE_RPCS`. |
 | `DOWNLOAD_WORKERS` | `3` | Parallel range requests, from 1 to 8. Completed ranges commit in order; uncommitted ranges are discarded on shutdown. |
-| `DISK_RESERVE_GIB` | `20` | Free space retained during bootstrap. |
+| `DISK_RESERVE_GIB` | `20` | Free space retained during Zakura bootstrap. |
 | `RPC_READY_TIMEOUT` | `86400` | Seconds allowed for Zakura RPC startup and catch-up. |
 | `TLS_CERT`, `TLS_KEY` | unset | Paths to a readable PEM certificate and private key inside the container. Set both. |
 
-The Dockerfile pins both upstream images and grpcurl by digest. Mainnet,
-loopback RPC, archive mode, and the database paths are set by the supervisor.
-The image's version and database-major environment values describe its bundled
-binaries; changing those values does not upgrade the binaries or convert data.
+The Dockerfile pins the upstream Zakura and grpcurl images by digest and compiles
+`ztreamerd` from a checksum-verified source archive. Mainnet, loopback RPC,
+archive mode, and the database paths are set by the supervisor. The image's
+version and database-major environment values describe its bundled binaries;
+changing those values does not upgrade the binaries or convert data.
 
 If using a bind mount instead of a named volume, its parent directories must
 be traversable by UID `10001`. The initial root setup adjusts ownership of the
-data root and bootstrap directory only; it does not recursively change
-ownership of unrelated host files.
+data root, bootstrap directory, and `/data/ztreamer-index` only; it does not
+recursively change ownership of unrelated host files.
 
-## Upgrading to the format-32 archive
+<a id="upgrading-to-the-format-32-archive"></a>
+
+## Upgrading to Zakura 1.9.0 and ztreamer v0.2.0
 
 Zakura 1.9.0 supports mainnet through block **3,660,343**. Its format-32
 database stores finalized transaction bodies in `static_files` alongside
 RocksDB. Older Zakura binaries cannot reopen upgraded data. A previous
 container alone cannot restore the old database. [Upstream release notes](https://github.com/zakura-core/zakura/releases/tag/v1.9.0)
 
-**Existing volume.** Zakura 1.9.0 can reuse the 1.8.7 mainnet archive on the
+**Upgrading from lightwalletd on a format-32 volume.** When reusing an existing
+format-32 volume, `/data/zakura` is kept in place with no Zakura re-download,
+`ztreamerd` initializes `/data/ztreamer-index` on first startup, and any
+previous `/data/lightwalletd` directory is left untouched on disk. Once the
+ztreamer stack is healthy and verified, operators can reclaim that space
+manually if desired.
+
+**Existing format-30 volume.** Zakura 1.9.0 can reuse the 1.8.7 mainnet archive on the
 same filesystem. It discovers the older state directory, applies the supported
 format changes from 30 through 31 to 32, and catches up from the persisted
 chain state. It can skip the intermediate binary. Upstream recommends allowing about
@@ -152,9 +175,9 @@ apply to that option.
    Back up the entire old data volume with the node stopped or take a consistent
    filesystem snapshot. Keep independent copies of static files in any backup
    of a format-32 installation.
-2. Use the matching 1.9.0 CLI and runtime image. Run `setup` with a separate
-   `ZOVEREIGN_CONFIG_DIR`, container and volume name. Choose unused wallet and
-   P2P ports if the old installation is still running.
+2. Use the matching 1.9.0 + ztreamer v0.2.0 CLI and runtime image. Run `setup`
+   with a separate `ZOVEREIGN_CONFIG_DIR`, container and volume name. Choose
+   unused wallet and P2P ports if the old installation is still running.
 3. Wait for `status` to report ready, then run `health` and
    `python3 tests/accept_mainnet.py --container NEW_CONTAINER --restart`
    against the new installation. Switch clients after these checks pass.
@@ -173,37 +196,39 @@ probe connects over loopback. Wallets must verify the server certificate against
 ## Trust and validation boundary
 
 The snapshots provide historical node state and compact-block data. You still
-trust their publishers for that imported history. SHA-256 catches corruption;
-it does not authenticate a publisher that can replace both archive and
-manifest. Running your own node subsequently removes the need for a remote
-RPC backend, but does not turn imported snapshot history into a from-genesis
-independent verification.
+trust the Zakura snapshot publisher for imported chain history: SHA-256 catches
+corruption, not a publisher that replaces both archive and manifest. The
+ztreamer snapshot is additionally signed with an Ed25519 key baked into
+`ztreamerd` and attested/sampled against your local Zakura RPC before sealing
+(or you can set `ZTREAMER_REPLICATE_FROM=""` to build `/data/ztreamer-index`
+purely from your local Zakura node). Running your own node subsequently removes
+the need for a remote RPC backend, but does not turn imported Zakura snapshot
+history into a from-genesis independent verification.
 
-On 14 November 2026, the 1.8.7 image was built and tested on a clean Linux amd64 VPS
-with 12 CPU threads, 32 GiB RAM, and a 1 TB SSD. All 16 tests passed inside the
-runtime image. They cover download/resume, checksum and compatibility rejection,
-safe extraction, persistence, process startup order, private RPC configuration,
-privilege dropping, graceful shutdown, and paired failure recovery. Real-binary
-regressions also check Zakura's configuration environment and lightwalletd's
-logging after privilege dropping; lifecycle tests otherwise use small synthetic
-databases and substitute services.
+On 3 December 2026, Zakura 1.9.0 + ztreamer v0.2.0 was built and verified on a
+clean Linux amd64 server (12 CPU threads, 31 GiB RAM, NVMe SSD) with
+`DOWNLOAD_WORKERS=8`. All 26 tests in `tests/test_stack.py` (including real
+`zakurad` and `ztreamerd` binary checks), 6 tests in `tests/test_cli_progress.py`,
+and 11 real-Docker CLI tests in `tests/test_cli_docker.py` passed. The full
+mainnet acceptance run (`tests/accept_mainnet.py --restart`) recorded:
 
-The separate full-mainnet acceptance test passed on that VPS:
+- Downloaded, SHA-256 verified, and extracted the 275,969,288,805-byte Zakura
+  1.9.0 format-32 archive (height 3,636,601) in ~58 minutes and synced to the
+  live tip (`Nu7`).
+- Imported `ztreamerd`'s 18,215,559,806-byte Ed25519-signed mainnet snapshot
+  (409 epochs / 3,568 ranges through height 3,567,999, attested against local
+  Zakura RPC) in 12 minutes 39 seconds, resulting in a 19.22 GB LMDB index in
+  `/data/ztreamer-index`.
+- Caught up the remaining 69,982 blocks (1.30 GB) from local Zakura in 3.49
+  seconds, reaching `SERVING` and Docker `healthy` at height 3,638,081.
+- Passed `tests/accept_mainnet.py --restart` (`passed: true`,
+  `restart_without_download: true`), reusing `/data/zakura` and
+  `/data/ztreamer-index` without contacting snapshot publishers and returning
+  to gRPC serving in 13.14 seconds (Docker `healthy` in 18.27 seconds).
+- Verified non-destructive reuse when a pre-existing `/data/lightwalletd`
+  directory is present on the same volume.
 
-- Downloaded and verified the 275,461,001,203-byte Zakura archive and
-  24,580,470,326-byte lightwalletd archive from their published manifests.
-- Restored both databases and removed the compressed archives and range files.
-- Loaded 3,571,794 blocks from lightwalletd's imported cache.
-- Reached Zakura's live tip and served an actual compact block through gRPC.
-- Restarted the container, reused both databases without downloads, and returned
-  to `healthy` with no unexpected automatic restarts in the fixed image.
-- Served `GetLightdInfo` and a compact block to a client on another Tailscale
-  machine, using the VPS's Tailscale-bound gRPC port.
-
-The tested deployment used `DOWNLOAD_WORKERS=8` for the distant lightwalletd
-publisher. It published gRPC on localhost and the VPS's Tailscale IP, retaining
-loopback-only RPC inside the container. Docker log rotation was bounded to
-three 20 MiB files. Build caches and superseded images were pruned after builds.
+Full-mainnet acceptance on ARM64 and Docker Desktop remains pending.
 
 For the commands and pass criteria, see [mainnet acceptance on a test host](testing/test-cli-on-a-vm.md#b-test-a-real-mainnet-node).
 

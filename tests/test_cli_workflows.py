@@ -10,7 +10,7 @@ from cli_test_support import monitor_environment
 
 ROOT=Path(__file__).parents[1]
 BINARY=Path(os.environ.get('ZOVEREIGN_TEST_BINARY',ROOT/'target/debug/zovereign'))
-ENV=['ZAKURA_VERSION=1.9.0','ZAKURA_DB_MAJOR=32','LIGHTWALLETD_VERSION=v0.6.0','DATA_DIR=/data']
+ENV=['ZAKURA_VERSION=1.9.0','ZAKURA_DB_MAJOR=32','ZTREAMER_VERSION=v0.2.0','DATA_DIR=/data']
 IMAGE={'Id':'sha256:old','Config':{'Env':ENV,'Entrypoint':['/usr/bin/tini','--','python3','/opt/zovereign/stack.py'],'Cmd':['run']}}
 CONTAINER={'Id':'original','Name':'/zovereign','Image':'sha256:old','Config':IMAGE['Config'],'Mounts':[{'Type':'volume','Name':'zovereign-data','Destination':'/data','RW':True}], 'HostConfig':{'NetworkMode':'bridge','RestartPolicy':{'Name':'unless-stopped','MaximumRetryCount':0},'PortBindings':{'9067/tcp':[{'HostIp':'127.0.0.1','HostPort':'9067'}]}},'State':{'Running':True,'Status':'running','Health':{'Status':'healthy'}}}
 class Workflows(unittest.TestCase):
@@ -274,7 +274,7 @@ class Workflows(unittest.TestCase):
 
     def test_setup_rejects_unsupported_versions_before_creating_storage(self):
         for key, value in (('ZAKURA_VERSION', '2.0.0'), ('ZAKURA_DB_MAJOR', '31'),
-                           ('LIGHTWALLETD_VERSION', 'v99.0.0')):
+                           ('ZTREAMER_VERSION', 'v99.0.0')):
             with self.subTest(key=key):
                 self.fresh_setup()
                 state = self.state()
@@ -289,7 +289,7 @@ class Workflows(unittest.TestCase):
     def test_adoption_rejects_unsupported_versions_without_changing_runtime(self):
         import shutil
         for key, value in (('ZAKURA_VERSION', '2.0.0'), ('ZAKURA_DB_MAJOR', '31'),
-                           ('LIGHTWALLETD_VERSION', 'v99.0.0')):
+                           ('ZTREAMER_VERSION', 'v99.0.0')):
             with self.subTest(key=key):
                 shutil.rmtree(self.root / 'config')
                 state = self.state()

@@ -25,9 +25,19 @@ pub const SUPPORTED_ARCHITECTURES: &[&str] = &["x86_64", "amd64", "aarch64", "ar
 // Keep this approved runtime contract aligned with the root Dockerfile.
 const SUPPORTED_ZAKURA_VERSION: &str = "1.9.0";
 const SUPPORTED_DATABASE_MAJOR: &str = "32";
-const SUPPORTED_LIGHTWALLETD_VERSION: &str = "v0.6.0";
+const SUPPORTED_ZTREAMER_VERSION: &str = "v0.2.0";
 const STATUS_SCRIPT: &str = "import json,pathlib,sys; sys.path.insert(0,'/opt/zovereign'); import stack; print(json.dumps(stack.status(pathlib.Path('/data'))) if hasattr(stack,'status') else json.dumps({'phase':'unknown','message':'This image predates structured status; use logs.'}))";
 const CAPACITY_SCRIPT: &str = "import json,shutil,pathlib,platform; d=shutil.disk_usage('/data'); c=pathlib.Path('/proc/cpuinfo').read_text(); print(json.dumps({'free_bytes':d.free,'total_bytes':d.total,'cpu_compatible':platform.machine() not in ('x86_64','amd64') or all(any(x==f for x in c.split()) for f in ('bmi2','adx'))}))";
+
+/// Concurrency limits configured on the managed wallet gRPC server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct WalletLimits {
+    /// Maximum concurrent HTTP/2 streams per client connection (`--grpc-max-concurrent-streams`).
+    pub max_active_rpcs: u16,
+    /// Maximum concurrent `GetBlockRange` streams server-wide (`--max-concurrent-blockrange`).
+    pub max_block_scans: u16,
+}
+
 #[derive(Debug)]
 /// Coordinates one installation while retaining its data and recovery state.
 pub struct Manager {
@@ -529,6 +539,17 @@ impl Manager {
             .map_err(Into::into)
     }
 
+    /// Return the validated wallet concurrency limits configured on the managed container.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the managed runtime cannot be verified or has invalid concurrency limit overrides.
+    pub fn local_wallet_limits(&self) -> Result<WalletLimits> {
+        let c = self.config()?;
+        let i = self.installation(&c)?;
+        parse_wallet_limits(&environment(&i))
+    }
+
     /// Collect actionable observations without modifying services or databases.
     ///
     /// # Errors
@@ -575,10 +596,13 @@ impl Manager {
                         String::from_utf8_lossy(&logs.stderr).trim()
                     );
                 }
-                if String::from_utf8_lossy(&logs.stdout).contains("CORRUPTION")
-                    || String::from_utf8_lossy(&logs.stderr).contains("CORRUPTION")
+                let stdout = String::from_utf8_lossy(&logs.stdout);
+                let stderr = String::from_utf8_lossy(&logs.stderr);
+                if ["CORRUPTION", "MDB_CORRUPTED", "MDB_PAGE_NOTFOUND"]
+                    .iter()
+                    .any(|needle| stdout.contains(needle) || stderr.contains(needle))
                 {
-                    findings.push("lightwalletd reported cache corruption; observe its native cache recovery before rebuilding".into());
+                    findings.push("ztreamer reported an index corruption error; inspect container logs before rebuilding /data/ztreamer-index".into());
                 }
             }
         } else {
@@ -829,7 +853,7 @@ pub(crate) fn environment(i: &Value) -> std::collections::BTreeMap<String, Strin
 pub(crate) fn compatibility(image: &Value) -> Result<Value> {
     let e = environment(image);
     Ok(
-        json!({"zakura":e.get("ZAKURA_VERSION").context("Image is missing ZAKURA_VERSION")?,"database_major":e.get("ZAKURA_DB_MAJOR").context("Image is missing ZAKURA_DB_MAJOR")?,"lightwalletd":e.get("LIGHTWALLETD_VERSION").context("Image is missing LIGHTWALLETD_VERSION")?}),
+        json!({"zakura":e.get("ZAKURA_VERSION").context("Image is missing ZAKURA_VERSION")?,"database_major":e.get("ZAKURA_DB_MAJOR").context("Image is missing ZAKURA_DB_MAJOR")?,"ztreamer":e.get("ZTREAMER_VERSION").context("Image is missing ZTREAMER_VERSION")?}),
     )
 }
 
@@ -838,12 +862,40 @@ fn validate_supported_runtime(image: &Value) -> Result<()> {
     let supported = json!({
         "zakura": SUPPORTED_ZAKURA_VERSION,
         "database_major": SUPPORTED_DATABASE_MAJOR,
-        "lightwalletd": SUPPORTED_LIGHTWALLETD_VERSION,
+        "ztreamer": SUPPORTED_ZTREAMER_VERSION,
     });
     if declared != supported {
         bail!("Unsupported runtime versions: {declared}; this CLI supports {supported}");
     }
     Ok(())
+}
+
+fn parse_wallet_limits(env: &std::collections::BTreeMap<String, String>) -> Result<WalletLimits> {
+    fn configured(
+        env: &std::collections::BTreeMap<String, String>,
+        name: &str,
+        fallback: u16,
+    ) -> Result<u16> {
+        let Some(raw) = env.get(name) else {
+            return Ok(fallback);
+        };
+        let value: u16 = raw
+            .parse()
+            .with_context(|| format!("{name} must be an integer from 1 through 4096"))?;
+        if !(1..=4096).contains(&value) {
+            bail!("{name} must be an integer from 1 through 4096");
+        }
+        Ok(value)
+    }
+    let max_active_rpcs = configured(env, "ZOVEREIGN_MAX_ACTIVE_RPCS", 32)?;
+    let max_block_scans = configured(env, "ZOVEREIGN_MAX_BLOCK_SCANS", 4)?;
+    if max_block_scans >= max_active_rpcs {
+        bail!("ZOVEREIGN_MAX_BLOCK_SCANS must be below ZOVEREIGN_MAX_ACTIVE_RPCS to leave room for other wallet requests");
+    }
+    Ok(WalletLimits {
+        max_active_rpcs,
+        max_block_scans,
+    })
 }
 
 pub(crate) fn validate_installation(i: &Value) -> Result<String> {
@@ -1030,7 +1082,7 @@ pub(crate) fn recreate_args(
     let old_env = environment(old_image);
     for (k, v) in environment(i) {
         if old_env.get(&k) != Some(&v) {
-            if ["ZAKURA_VERSION", "ZAKURA_DB_MAJOR", "LIGHTWALLETD_VERSION"].contains(&k.as_str()) {
+            if ["ZAKURA_VERSION", "ZAKURA_DB_MAJOR", "ZTREAMER_VERSION"].contains(&k.as_str()) {
                 bail!("Runtime version metadata was overridden");
             }
             args.extend(s(&["-e", &format!("{k}={v}")]));
@@ -1082,7 +1134,7 @@ pub(crate) fn recreate_args(
 mod tests {
     use super::*;
     fn image() -> Value {
-        json!({"Config":{"Env":["ZAKURA_VERSION=1.9.0","ZAKURA_DB_MAJOR=32","LIGHTWALLETD_VERSION=v0.6.0","DATA_DIR=/data"],"Entrypoint":["/usr/bin/tini","--","python3","/opt/zovereign/stack.py"],"Cmd":["run"]}})
+        json!({"Config":{"Env":["ZAKURA_VERSION=1.9.0","ZAKURA_DB_MAJOR=32","ZTREAMER_VERSION=v0.2.0","DATA_DIR=/data"],"Entrypoint":["/usr/bin/tini","--","python3","/opt/zovereign/stack.py"],"Cmd":["run"]}})
     }
     fn container() -> Value {
         let mut i = image();
@@ -1149,7 +1201,7 @@ mod tests {
         for (key, value) in [
             ("ZAKURA_VERSION", "2.0.0"),
             ("ZAKURA_DB_MAJOR", "31"),
-            ("LIGHTWALLETD_VERSION", "v99.0.0"),
+            ("ZTREAMER_VERSION", "v99.0.0"),
             ("ZAKURA_VERSION", ""),
         ] {
             let mut unsupported = image();
@@ -1168,12 +1220,45 @@ mod tests {
     }
 
     #[test]
+    fn wallet_limits_validate_defaults_overrides_and_bounds() {
+        let empty = std::collections::BTreeMap::new();
+        assert_eq!(
+            parse_wallet_limits(&empty).unwrap(),
+            WalletLimits {
+                max_active_rpcs: 32,
+                max_block_scans: 4
+            }
+        );
+        let custom = std::collections::BTreeMap::from([
+            ("ZOVEREIGN_MAX_ACTIVE_RPCS".into(), "64".into()),
+            ("ZOVEREIGN_MAX_BLOCK_SCANS".into(), "8".into()),
+        ]);
+        assert_eq!(
+            parse_wallet_limits(&custom).unwrap(),
+            WalletLimits {
+                max_active_rpcs: 64,
+                max_block_scans: 8
+            }
+        );
+        for (total, scans) in [("4", "4"), ("0", "1"), ("32", "0"), ("4097", "4")] {
+            let bad = std::collections::BTreeMap::from([
+                ("ZOVEREIGN_MAX_ACTIVE_RPCS".into(), total.into()),
+                ("ZOVEREIGN_MAX_BLOCK_SCANS".into(), scans.into()),
+            ]);
+            assert!(
+                parse_wallet_limits(&bad).is_err(),
+                "limits ({total}, {scans}) must fail"
+            );
+        }
+    }
+
+    #[test]
     fn approved_versions_match_the_bundled_runtime() {
         let dockerfile = include_str!("../../../Dockerfile");
         for (key, value) in [
             ("ZAKURA_VERSION", SUPPORTED_ZAKURA_VERSION),
             ("ZAKURA_DB_MAJOR", SUPPORTED_DATABASE_MAJOR),
-            ("LIGHTWALLETD_VERSION", SUPPORTED_LIGHTWALLETD_VERSION),
+            ("ZTREAMER_VERSION", SUPPORTED_ZTREAMER_VERSION),
         ] {
             assert!(
                 dockerfile.contains(&format!("{key}={value}")),

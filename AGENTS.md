@@ -3,9 +3,10 @@
 ## Project
 
 Zovereign provides a multi-platform Linux amd64/arm64 Docker image containing Zakura 1.9.0
-(archive database major 32), lightwalletd v0.6.0, and a Python bootstrap and
-supervision process. It restores published mainnet snapshots, then serves
-lightwalletd against the bundled node's private RPC. Read README.md,
+(archive database major 32), ztreamer v0.2.0, and a Python bootstrap and
+supervision process. It restores a published mainnet Zakura snapshot, then serves
+ztreamer against the bundled node's private RPC (importing ztreamer's signed
+mainnet snapshot on first run). Read README.md,
 CONTRIBUTING.md, and docs/single-container.md first.
 
 ## Code map
@@ -29,8 +30,8 @@ CONTRIBUTING.md, and docs/single-container.md first.
 
 - `docker/stack.py`: snapshot selection, range download, checksum verification,
   staged extraction, privilege dropping, supervision, and health probes.
-- `Dockerfile`: pinned Zakura/grpcurl images, checksum-pinned lightwalletd
-  source and Go toolchain, and runtime dependencies.
+- `Dockerfile`: pinned Zakura/grpcurl images, checksum-pinned ztreamer
+  source and Rust toolchain, and runtime dependencies.
 - `.github/workflows/container-test.yml`: native amd64/arm64 build and test
   matrix; publication combines the exact tested images after both jobs pass.
 - `.github/workflows/release.yml`: manual versioned release on main; reuses
@@ -75,27 +76,29 @@ when only fixtures ran. CI builds, tests, and publishes on relevant main pushes.
 - Lock each data volume. Do not let two live nodes open the same database.
 - Pin manifest identity during resumable downloads; validate byte ranges and
   the complete SHA-256 before extraction. Preserve committed download progress.
-- Reject incompatible network, database major, or lightwalletd version. Reject
+- Reject incompatible network or database major. Reject
   unsafe tar paths, links, and special files. Install only validated staging
   directories and refuse to overwrite unrecognized existing data.
 - Bootstrap and both daemons run as UID/GID 10001. Zakura consumes `ZAKURA_*`
   as native config: filter wrapper metadata from its child environment while
   retaining supported `ZAKURA_SECTION__KEY` settings and mandatory overrides.
-- lightwalletd reopens `/dev/stdout`; preserve the pipe created after privilege
-  dropping and forwarded by the supervisor. Test the real binary when changing
+- ztreamerd runs in remote-RPC mode against `127.0.0.1:8232`, stores its LMDB
+  index under `/data/ztreamer-index` (leaving any legacy `/data/lightwalletd`
+  directory untouched), and imports from `https://snapshot.ztreamer.sh/mainnet`
+  on first startup when unsealed. Test the real binary when changing flags,
   logging, process ownership, or environment handling.
 - Shut both daemons down gracefully; if either dies, stop its peer and exit so
   Docker can restart the stack. Keep process groups and PID 1 signal handling.
 - Health must verify mainnet/archive RPC near the estimated tip and a real
-  compact block through lightwalletd, not only open ports.
+  compact block through ztreamerd, not only open ports.
 
 ## Documentation and publication
 
 Keep README's clean-checkout commands, Compose defaults, supported platform,
 resource requirements, and config documentation aligned. Linux amd64 and arm64
-have native CI builds and fixture/real-binary coverage. Full mainnet acceptance
-has only been completed on amd64; do not imply ARM64 or Docker Desktop has
-passed full acceptance. Keep automatic native architecture selection in public
+have native CI builds and fixture/real-binary coverage. Full mainnet acceptance on Zakura 1.9.0 + ztreamer v0.2.0 has passed on Linux
+amd64 (2026-12-03); do not imply ARM64 or Docker Desktop has passed full
+acceptance. Keep automatic native architecture selection in public
 commands and Compose; do not force amd64 by default.
 Pin upstream versions and digests together. Document database compatibility
 when upgrading. Never commit credentials, `.env`, node databases, downloaded

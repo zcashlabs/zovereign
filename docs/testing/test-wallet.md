@@ -8,7 +8,7 @@ Start in the repository root in **Terminal 1** and keep this terminal for all si
 
 | Wallet host | Native helper and database lock | Needed for the Regtest steps |
 | --- | --- | --- |
-| macOS | Apple Silicon or Intel with the system `/usr/bin/perl`. On Apple Silicon, `uname -m` should print `arm64`. | Go (CI uses 1.27.3). The test chain runs natively. |
+| macOS | Apple Silicon or Intel with the system `/usr/bin/perl`. On Apple Silicon, `uname -m` should print `arm64`. | The test chain runs natively via `thus-spoke-zakura` (`ths`). |
 | Linux | AMD64 or ARM64 with glibc and `/usr/bin/flock` from util-linux. | A local Docker engine accessible to the user running the tests. |
 
 ```sh
@@ -39,7 +39,7 @@ export ZOVEREIGN_TEST_WALLET_BUNDLE="$ZOVEREIGN_DEV_WALLET_BUNDLE"
 
 ## 2. Reach your own mainnet node
 
-On the node host, confirm `zovereign health` reports `ready: true`. Choose the route for your setup. The default lightwalletd port on the node host is `9067`. Substitute your published wallet port if it differs.
+On the node host, confirm `zovereign health` reports `ready: true`. Choose the route for your setup. The default wallet server port on the node host is `9067`. Substitute your published wallet port if it differs.
 
 **On the node host**, set the endpoint in Terminal 1.
 
@@ -95,7 +95,7 @@ python3 tests/test_cli_installer.py -v
 
 ## 5. Test funded payments and recovery on Regtest
 
-Run the automated suite to start a private test chain and fund a disposable wallet. Both platforms exercise the same wallet commands and Zovereign’s patched lightwalletd.
+Run the automated suite to start a private test chain and fund a disposable wallet. Both platforms exercise the same wallet commands against a local Regtest chain.
 
 ```sh
 sh scripts/test-wallet-payments.sh

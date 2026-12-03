@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bootstrap and supervise a self-contained mainnet Zakura + lightwalletd stack."""
+"""Bootstrap and supervise a self-contained mainnet Zakura + ztreamer stack."""
 
 import fcntl
 import hashlib
@@ -12,18 +12,15 @@ import signal
 import subprocess
 import sys
 import tarfile
-import threading
 import time
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 
 ZAKURA_MANIFEST = "https://zakura.valargroup.dev/mainnet/snapshots.json"
-LIGHTWALLETD_MANIFEST = "https://165-232-183-161.sslip.io/latest.json"
 RPC_URL = "http://127.0.0.1:8232"
 CHILDREN = set()
 VOLUME_LOCK = None
-LOG_THREADS = []
 STATUS_ROOT = None
 PROGRESS = {}
 
@@ -41,9 +38,57 @@ def log(message):
 
 
 def positive_int(value, name, minimum=1):
-    if not str(value).isdigit() or int(value) < minimum:
+    if not re.fullmatch(r"[0-9]+", str(value)) or int(value) < minimum:
         raise StackError(f"{name} must be an integer >= {minimum}")
     return int(value)
+
+
+def wallet_limits():
+    def configured(name, fallback):
+        value = os.environ.get(name)
+        if value is None:
+            return fallback
+        if not re.fullmatch(r"[0-9]+", value) or not (1 <= int(value) <= 4096):
+            raise StackError(f"{name} must be an integer from 1 through 4096")
+        return int(value)
+
+    total = configured("ZOVEREIGN_MAX_ACTIVE_RPCS", 32)
+    scans = configured("ZOVEREIGN_MAX_BLOCK_SCANS", 4)
+    if scans >= total:
+        raise StackError(
+            "ZOVEREIGN_MAX_BLOCK_SCANS must be below ZOVEREIGN_MAX_ACTIVE_RPCS "
+            "to leave room for other wallet requests"
+        )
+    return total, scans
+
+
+def replica_source(value):
+    if value.startswith(("http://", "https://")):
+        parsed = urlparse(value)
+        if parsed.netloc:
+            return value
+        raise StackError("ZTREAMER_REPLICATE_FROM URL must include a host")
+    if "/" not in value and ":" in value:
+        host, port = value.rsplit(":", 1)
+        if host and re.fullmatch(r"[0-9]+", port) and 1 <= int(port) <= 65535:
+            return value
+    raise StackError("ZTREAMER_REPLICATE_FROM must be an http(s) URL or host:port")
+
+
+def ztreamer_options():
+    args = []
+    source = os.environ.get("ZTREAMER_REPLICATE_FROM", "").strip()
+    if source:
+        args.extend(["--replicate-from", replica_source(source)])
+    key = os.environ.get("ZTREAMER_SNAPSHOT_KEY", "").strip()
+    if key:
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", key):
+            raise StackError("ZTREAMER_SNAPSHOT_KEY must be a 64-character hex Ed25519 public key")
+        args.extend(["--snapshot-key", key])
+    map_size = os.environ.get("ZTREAMER_INDEX_MAP_SIZE", "").strip()
+    if map_size:
+        args.extend(["--index-map-size", str(positive_int(map_size, "ZTREAMER_INDEX_MAP_SIZE"))])
+    return args
 
 
 def spawn(args, **kwargs):
@@ -141,46 +186,40 @@ def fetch_json(url):
 
 
 def validate_snapshot(kind, item):
+    if kind != "zakura":
+        raise StackError(f"Unsupported snapshot kind: {kind}")
     if not isinstance(item, dict) or item.get("network") != "mainnet":
         raise StackError(f"{kind} snapshot must be for mainnet")
     if not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[0-9a-fA-F]{64}", item["sha256"]):
         raise StackError(f"{kind} snapshot must have a SHA-256 checksum")
     http_url(item.get("url"))
     positive_int(item.get("size"), f"{kind} snapshot size")
-    if kind == "zakura":
-        if item.get("snapshot_kind") != "archive" or item.get("db_major") != int(os.environ.get("ZAKURA_DB_MAJOR", "32")):
-            raise StackError("Zakura snapshot must be an archive with the image's supported database major")
-    elif item.get("lightwalletd_version") != os.environ.get("LIGHTWALLETD_VERSION", "v0.6.0"):
-        raise StackError("lightwalletd snapshot version does not match the bundled binary")
+    if item.get("snapshot_kind") != "archive" or item.get("db_major") != int(os.environ.get("ZAKURA_DB_MAJOR", "32")):
+        raise StackError("Zakura snapshot must be an archive with the image's supported database major")
 
 
 def choose_snapshot(kind, manifest_url):
+    if kind != "zakura":
+        raise StackError(f"Unsupported snapshot kind: {kind}")
     manifest = fetch_json(http_url(manifest_url))
-    if kind == "zakura":
-        if not isinstance(manifest, list):
-            raise StackError("Zakura manifest must contain a snapshot list")
-        supported_major = int(os.environ.get("ZAKURA_DB_MAJOR", "32"))
-        candidates = [entry for entry in manifest if isinstance(entry, dict)
-                      and entry.get("network") == "mainnet"
-                      and entry.get("snapshot_kind") == "archive"
-                      and entry.get("db_major") == supported_major]
-        if not candidates:
-            raise StackError(
-                f"No compatible mainnet archive for database major {supported_major} in the Zakura manifest; "
-                "use a compatible snapshot catalog or a reviewed runtime upgrade")
-        # A publisher's latest archive can require a newer database format.
-        # Rank compatible entries by chain height rather than catalog order or roles.
-        item = max(candidates, key=lambda entry: positive_int(
-            entry.get("height"), "Zakura snapshot height", minimum=0)).copy()
-        item["size"] = item.get("size_bytes")
-    else:
-        if not isinstance(manifest, dict) or manifest.get("format_version") != 1:
-            raise StackError("Unsupported lightwalletd manifest format")
-        item = manifest.copy()
-        item["url"] = item.get("snapshot_url")
+    if not isinstance(manifest, list):
+        raise StackError("Zakura manifest must contain a snapshot list")
+    supported_major = int(os.environ.get("ZAKURA_DB_MAJOR", "32"))
+    candidates = [entry for entry in manifest if isinstance(entry, dict)
+                  and entry.get("network") == "mainnet"
+                  and entry.get("snapshot_kind") == "archive"
+                  and entry.get("db_major") == supported_major]
+    if not candidates:
+        raise StackError(
+            f"No compatible mainnet archive for database major {supported_major} in the Zakura manifest; "
+            "use a compatible snapshot catalog or a reviewed runtime upgrade")
+    # A publisher's latest archive can require a newer database format.
+    # Rank compatible entries by chain height rather than catalog order or roles.
+    item = max(candidates, key=lambda entry: positive_int(
+        entry.get("height"), "Zakura snapshot height", minimum=0)).copy()
+    item["size"] = item.get("size_bytes")
     validate_snapshot(kind, item)
-    if kind == "zakura":
-        log(f"Selected Zakura mainnet archive at height {item['height']} for database major {item['db_major']}")
+    log(f"Selected Zakura mainnet archive at height {item['height']} for database major {item['db_major']}")
     item["manifest_url"] = manifest_url
     return item
 
@@ -289,22 +328,23 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
 
 
 def valid_database(kind, path):
-    if kind == "zakura":
-        database = path / "state" / f"v{os.environ.get('ZAKURA_DB_MAJOR', '32')}" / "mainnet"
-        if not (database / "CURRENT").is_file() or not any(database.glob("MANIFEST-*")):
-            return False
-        # A native v32 migration keeps genesis in RocksDB and starts its first jar at 1.
-        # Continue recognizing the previously accepted block-zero layout as well.
-        segments = (database / "static_files").glob("static_file_transactions_[01]_[0-9]*.conf")
-        return any(all(segment.with_suffix(ext).is_file() for ext in ("", ".off", ".blk", ".sum"))
-                   for segment in segments)
-    return all((path / "db/main" / name).is_file() and (path / "db/main" / name).stat().st_size > 0
-               for name in ("blocks", "lengths"))
+    if kind != "zakura":
+        raise StackError(f"Unsupported snapshot kind: {kind}")
+    database = path / "state" / f"v{os.environ.get('ZAKURA_DB_MAJOR', '32')}" / "mainnet"
+    if not (database / "CURRENT").is_file() or not any(database.glob("MANIFEST-*")):
+        return False
+    # A native v32 migration keeps genesis in RocksDB and starts its first jar at 1.
+    # Continue recognizing the previously accepted block-zero layout as well.
+    segments = (database / "static_files").glob("static_file_transactions_[01]_[0-9]*.conf")
+    return any(all(segment.with_suffix(ext).is_file() for ext in ("", ".off", ".blk", ".sum"))
+               for segment in segments)
 
 
 def extract(kind, archive, destination, reserve_bytes):
     """Accept regular database files/directories only, inside a staging tree."""
-    allowed = "state" if kind == "zakura" else "db"
+    if kind != "zakura":
+        raise StackError(f"Unsupported snapshot kind: {kind}")
+    allowed = "state"
     process = spawn(["zstd", "--decompress", "--stdout", str(archive)], stdout=subprocess.PIPE)
     try:
         with tarfile.open(fileobj=process.stdout, mode="r|") as contents:
@@ -411,11 +451,11 @@ def health():
         raise StackError("Zakura is catching up to the network")
     lightd = grpc("GetLightdInfo")
     if lightd.get("chainName") != "main":
-        raise StackError("lightwalletd is not serving mainnet")
+        raise StackError("ztreamer is not serving mainnet")
     height = max(1, int(info["blocks"]) - 1)
     block = grpc("GetBlock", {"height": height})
     if int(block.get("height", -1)) != height:
-        raise StackError("lightwalletd has not caught up to the bundled node")
+        raise StackError("ztreamer has not caught up to the bundled node")
     return height
 
 
@@ -435,26 +475,28 @@ def zakura_environment(root):
     return env
 
 
-def start_lightwalletd(args):
-    # Create stdout as the unprivileged supervisor. lightwalletd reopens
-    # /dev/stdout, so inheriting Docker's root-owned pipe directly would fail.
-    process = spawn(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+def ztreamer_command(root, max_rpcs, max_scans, extra_args=()):
+    tls_cert = os.environ.get("TLS_CERT")
+    tls_key = os.environ.get("TLS_KEY")
+    if bool(tls_cert) != bool(tls_key):
+        raise StackError("Set both TLS_CERT and TLS_KEY, or neither")
+    args = [
+        "ztreamerd",
+        "--remote-rpc", RPC_URL,
+        "--index-dir", str(root / "ztreamer-index"),
+        "--grpc-listen", "0.0.0.0:9067",
+        "--metrics-listen", "127.0.0.1:9999",
+        "--grpc-max-concurrent-streams", str(max_rpcs),
+        "--max-concurrent-blockrange", str(max_scans),
+        "--log-format", "text",
+        *extra_args,
+    ]
+    if tls_cert:
+        args.extend(["--tls-cert", tls_cert, "--tls-key", tls_key])
+    return args
 
-    def forward():
-        try:
-            for line in process.stdout:
-                sys.stdout.buffer.write(line)
-                sys.stdout.buffer.flush()
-        finally:
-            process.stdout.close()
 
-    thread = threading.Thread(target=forward, daemon=True)
-    LOG_THREADS.append(thread)
-    thread.start()
-    return process
-
-
-def supervise(root):
+def supervise(root, max_rpcs, max_scans, extra_args=()):
     env = zakura_environment(root)
     log("Starting Zakura; RPC is private at 127.0.0.1:8232")
     zakura = spawn(["zakurad", "start"], env=env)
@@ -468,42 +510,32 @@ def supervise(root):
             info = blockchain_info()
             if near_tip(info):
                 break
-            status = f"Zakura catch-up: height {info['blocks']}, estimated tip {info.get('estimatedheight')}"
+            sync_status = f"Zakura catch-up: height {info['blocks']}, estimated tip {info.get('estimatedheight')}"
         except (OSError, ValueError, StackError) as error:
-            status = f"Waiting for Zakura RPC: {error}"
+            sync_status = f"Waiting for Zakura RPC: {error}"
         if time.monotonic() - last_report > 30:
-            progress("syncing", "zakura", message=status)
-            log(status)
+            progress("syncing", "zakura", message=sync_status)
+            log(sync_status)
             last_report = time.monotonic()
         if time.monotonic() - waiting_since > timeout:
             raise StackError("Zakura did not reach RPC readiness before RPC_READY_TIMEOUT")
         time.sleep(2)
-    config = root / "bootstrap" / "zcash.conf"
-    config.write_text("rpcbind=127.0.0.1\nrpcport=8232\nrpcuser=lightwalletd\nrpcpassword=none\n")
-    tls_cert = os.environ.get("TLS_CERT")
-    tls_key = os.environ.get("TLS_KEY")
-    if bool(tls_cert) != bool(tls_key):
-        raise StackError("Set both TLS_CERT and TLS_KEY, or neither")
-    tls = [f"--tls-cert={tls_cert}", f"--tls-key={tls_key}"] if tls_cert else ["--no-tls-very-insecure"]
-    progress("starting", "lightwalletd")
-    log("Starting snapshot-restored lightwalletd against the bundled Zakura RPC")
-    lightwalletd = start_lightwalletd([
-        "lightwalletd", "--grpc-bind-addr=0.0.0.0:9067", "--http-bind-addr=127.0.0.1:9068",
-        f"--zcash-conf-path={config}", f"--data-dir={root / 'lightwalletd'}",
-        "--log-file=/dev/stdout", "--log-level=4", *tls,
-    ])
+    args = ztreamer_command(root, max_rpcs, max_scans, extra_args)
+    progress("starting", "ztreamer")
+    log("Starting ztreamerd against the bundled Zakura RPC (importing signed snapshot when needed)")
+    ztreamer = spawn(args)
     log("Both processes started; Docker health becomes healthy when compact blocks can be served near the node tip")
     last_health = 0
-    while zakura.poll() is None and lightwalletd.poll() is None:
+    while zakura.poll() is None and ztreamer.poll() is None:
         if time.monotonic() - last_health >= 30:
             try:
                 served = health()
                 progress("ready", compact_block_height=served)
             except (OSError, ValueError, StackError) as error:
-                progress("syncing", message=str(error))
+                progress("syncing", "ztreamer", message=str(error))
             last_health = time.monotonic()
         time.sleep(1)
-    failed = "Zakura" if zakura.poll() is not None else "lightwalletd"
+    failed = "Zakura" if zakura.poll() is not None else "ztreamerd"
     raise StackError(f"{failed} exited; stopping the other service so Docker can restart the complete stack")
 
 
@@ -513,14 +545,16 @@ def run():
     root.mkdir(parents=True, exist_ok=True)
     cache = root / "bootstrap"
     cache.mkdir(exist_ok=True)
+    index_dir = root / "ztreamer-index"
+    index_dir.mkdir(exist_ok=True)
     if os.getuid() == 0:
-        for path in (root, cache):
+        for path in (root, cache, index_dir):
             os.chown(path, 10001, 10001)
         os.setgroups([])
         os.setgid(10001)
         os.setuid(10001)
-    if "ZOVEREIGN_MAX_ACTIVE_RPCS" in os.environ or "ZOVEREIGN_MAX_BLOCK_SCANS" in os.environ:
-        command(["lightwalletd", "check-wallet-limits"], timeout=10)
+    max_rpcs, max_scans = wallet_limits()
+    extra_args = ztreamer_options()
     VOLUME_LOCK = (root / ".stack.lock").open("a")
     try:
         fcntl.flock(VOLUME_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -536,10 +570,12 @@ def run():
         raise StackError("Set both TLS_CERT and TLS_KEY, or neither")
     if certificate and not all(Path(path).is_file() and os.access(path, os.R_OK) for path in (certificate, key)):
         raise StackError("TLS certificate and key must be readable by UID 10001")
-    for kind, url in (("zakura", os.environ.get("ZAKURA_SNAPSHOT_MANIFEST", ZAKURA_MANIFEST)),
-                      ("lightwalletd", os.environ.get("LIGHTWALLETD_SNAPSHOT_MANIFEST", LIGHTWALLETD_MANIFEST))):
-        bootstrap(kind, root, url, chunk_bytes, reserve_bytes)
-    supervise(root)
+    legacy = root / "lightwalletd"
+    if legacy.exists():
+        log(f"Preserving existing legacy directory {legacy}; remove it manually once ztreamer is healthy")
+    bootstrap("zakura", root, os.environ.get("ZAKURA_SNAPSHOT_MANIFEST", ZAKURA_MANIFEST),
+              chunk_bytes, reserve_bytes)
+    supervise(root, max_rpcs, max_scans, extra_args)
 
 
 def main():
@@ -574,8 +610,6 @@ def main():
                 os.killpg(process.pid, signal.SIGTERM)
         for process in list(CHILDREN):
             stop(process)
-        for thread in LOG_THREADS:
-            thread.join(timeout=2)
 
 
 if __name__ == "__main__":

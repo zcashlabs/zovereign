@@ -168,7 +168,8 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
         });
         return Ok(result);
     }
-    probe::test_private(&format!("http://{backend}"))
+    let limits = m.local_wallet_limits()?;
+    probe::test(&format!("http://{backend}"))
         .context("The local wallet endpoint must serve compact blocks before sharing")?;
     let net = tailnet::discover(cli)?;
     private_only()?;
@@ -219,6 +220,10 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
     }
     private::start(root, &plan)?;
     let mut result = plan.summary();
-    result["host_test"]=probe::test_private(&plan.address()).context("Private proxy configured but the host TLS/gRPC test failed. Check Tailscale DNS, certificate permission and the private Caddy log; rerun connect or use --remove")?;
+    let mut host_test = probe::test(&plan.address()).context("Private proxy configured but the host TLS/gRPC test failed. Check Tailscale DNS, certificate permission and the private Caddy log; rerun connect or use --remove")?;
+    if host_test["wallet_limits"].is_null() {
+        host_test["wallet_limits"] = serde_json::to_value(limits)?;
+    }
+    result["host_test"] = host_test;
     Ok(result)
 }
