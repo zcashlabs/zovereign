@@ -5,6 +5,16 @@
 Run your own Zcash node and connect a wallet to it. Zovereign runs Zakura, the
 node, and ztreamer, the service your wallet talks to, together in Docker.
 
+**New node?** Follow [the setup steps](#run-a-node-and-local-wallet). **Already healthy?** Choose where your wallet runs.
+
+| Where is your wallet? | What to do |
+| --- | --- |
+| Same computer as the node | On the node host, run `zovereign connect --device local`. Use the printed address when setting up the standalone CLI or another wallet app. [Local wallet setup](docs/wallet.md#wallet-on-the-node-host) |
+| Another Mac or Linux computer | Install the wallet on that computer, open an SSH tunnel to the node, then probe and sync from the wallet terminal. [Remote wallet setup](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/wallet.md#connect-to-a-node-on-another-computer) |
+| Phone | Select your phone with `zovereign connect --device private` and verify the connection in the wallet app. [Private phone setup](docs/wallet.md#connect-a-phone-wallet) |
+
+Use disposable wallets and test funds with the standalone terminal wallet. [Install the wallet CLI](https://github.com/zcashlabs/zcash-wallet-cli) · [Test sync, payments and recovery](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/testing/test-wallet.md)
+
 <a id="quick-start"></a>
 <a id="set-up-a-node-and-connect-your-wallet"></a>
 
@@ -21,6 +31,8 @@ the same storage constraint, run the node on a machine with enough space
 and keep the wallet on your computer. [Connect your wallet to a remote node](docs/wallet.md#connect-to-a-node-on-another-computer)
 
 ### 1. Check your machine
+
+These requirements apply to the **node host**. If the node is already healthy, go straight to [connecting your wallet](#4-connect-your-wallet).
 
 | You need | What to check |
 | --- | --- |

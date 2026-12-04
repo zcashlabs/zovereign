@@ -1,49 +1,11 @@
 # Test the Zovereign CLI on your own VM
 
-Start with **A** to check how the CLI manages containers. Choose **B** if you
-also want to prove your wallet endpoint serves real Zcash Mainnet blocks.
+Choose [A for CLI workflows](#a-test-cli-workflows-with-real-docker) or [B for a real mainnet node](#b-test-a-real-mainnet-node). Both start with the [checkout and test environment](#prepare-a-clean-checkout). If your node is already healthy and you want to test the wallet itself, go directly to the [standalone wallet tests](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/testing/test-wallet.md).
 
 | Path | What you need | What a pass means |
 | --- | --- | --- |
 | **A. CLI with small test containers** | A macOS or Linux CLI host and a Linux Docker engine on amd64 or arm64. The suite downloads a small fixture base image. | The CLI can adopt a container, start and stop it, preserve data, replace its image, and roll back on your Docker engine. No chain download or 700 GiB disk is required. |
 | **B. Full Mainnet acceptance** | At least 4 CPUs and 15 GiB usable RAM visible to Docker (plan for 16 GiB), and **700 GiB free on the Docker data volume** before setup (plan for a 1 TB SSD). x86_64 guests must expose BMI2 and ADX. Allow several hours and hundreds of GB of network traffic for snapshot downloads. | The node syncs near the Mainnet tip, ztreamer serves a real compact block, and both databases survive a container restart without another snapshot download. |
-
-## Test the CLI installer on a server that already runs a node
-
-Use the existing CLI checkout on your workstation as the source. The following
-command includes modified and untracked source files. It sends them over SSH to
-a new directory on the test server, along with the pre-commit test script. The
-server needs Bash, Git-compatible build tools (Rust 1.89+, Cargo and a C linker),
-Python 3.9+, jq, and a running Docker engine.
-
-Run this in Bash or Zsh at the root of your working tree. Set `ZV_SERVER` to your
-SSH destination and use the existing CLI profile that contains `installation.json`.
-
-```bash
-(
-  set -eo pipefail
-  git ls-files --cached --others --exclude-standard -z |
-    COPYFILE_DISABLE=1 tar --no-xattrs -czf - --null -T - |
-    ssh "${ZV_SERVER:?Set ZV_SERVER to your SSH destination}" 'set -eu
-      src=$(mktemp -d "$HOME/zovereign-test.XXXXXXXX")
-      cd "$src"
-      tar -xzf -
-      printf "Testing source in %s\n" "$PWD"
-      if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
-      bash scripts/test-cli-precommit.sh "$HOME/.config/zovereign-e2e"'
-)
-```
-
-If the working tree is already on the Docker host, run
-`bash scripts/test-cli-precommit.sh /path/to/existing/cli-profile` from it.
-The script prints `PASS` after these checks succeed:
-
-1. Build the working-tree CLI with the test version `0.0.0` and run the Rust tests.
-2. Read the existing node's status, stats, wallet binding and diagnostics, then verify compact-block service.
-3. Install the real local binary into a temporary home using test download and signer fixtures. Update a copy of it to a newer fixture release with `zovereign update`, including the runtime hand-off and rejected signatures. Exercise real Docker adoption, stop/start, updates and rollback with disposable labelled containers.
-4. Confirm that the existing node still serves a recent compact block.
-
-The release workflow tests the installer with officially signed assets before publishing the CLI.
 
 ## Choose where to run the commands
 
@@ -215,6 +177,8 @@ checks the CPU instructions exposed by the hypervisor.
 
 ### 2. Install, follow sync and query the wallet endpoint
 
+The wallet on this test host will use `http://127.0.0.1:19067`. To test from a separate computer, use `19067` as the destination port of the SSH tunnel and probe its local end. [Standalone wallet tests for macOS and Linux](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/testing/test-wallet.md)
+
 Use `--local-image` to select the image built in step 1. Keep its unique tag
 throughout the run. The examples use host ports 19067 for gRPC
 (loopback only) and 18233 for peers. Choose unused ports on the Docker host.
@@ -271,6 +235,66 @@ DOCKER_CONTEXT="$ctx" python3 "$vm_dir/source/tests/accept_mainnet.py" \
 If no report is produced, inspect `zv doctor`, `zv logs --tail 100`, and the
 script error. A catalog with no archive for the supported database major blocks
 a fresh restore until a compatible snapshot or runtime is available.
+
+## Test the CLI installer on a server that already runs a node
+
+Use the existing CLI checkout on your workstation as the source. The following
+command includes modified and untracked source files. It sends them over SSH to
+a new directory on the test server, along with the pre-commit test script. The
+server needs Bash, Git-compatible build tools (Rust 1.89+, Cargo and a C linker),
+Python 3.9+, jq, and a running Docker engine.
+
+Run this in Bash or Zsh at the root of your working tree. Set `ZV_SERVER` to your
+SSH destination and use the existing CLI profile that contains `installation.json`.
+
+```bash
+(
+  set -eo pipefail
+  git ls-files --cached --others --exclude-standard -z |
+    COPYFILE_DISABLE=1 tar --no-xattrs -czf - --null -T - |
+    ssh "${ZV_SERVER:?Set ZV_SERVER to your SSH destination}" 'set -eu
+      src=$(mktemp -d "$HOME/zovereign-test.XXXXXXXX")
+      cd "$src"
+      tar -xzf -
+      printf "Testing source in %s\n" "$PWD"
+      if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
+      bash scripts/test-cli-precommit.sh "$HOME/.config/zovereign-e2e"'
+)
+```
+
+If the working tree is already on the Docker host, run
+`bash scripts/test-cli-precommit.sh /path/to/existing/cli-profile` from it.
+The script prints `PASS` after these checks succeed:
+
+1. Build the working-tree CLI with the test version `0.0.0` and run the Rust tests.
+2. Read the existing node's status, stats, wallet binding and diagnostics, then verify compact-block service.
+3. Install the real local binary into a temporary home using test download and signer fixtures. Update a copy of it to a newer fixture release with `zovereign update`, including the runtime hand-off and rejected signatures. Exercise real Docker adoption, stop/start, updates and rollback with disposable labelled containers.
+4. Confirm that the existing node still serves a recent compact block.
+
+The release workflow tests the installer with officially signed assets before publishing the CLI.
+
+<details>
+<summary>Linux rehearsal only: reach a second Ztreamer instance from the host</summary>
+
+If `GetLightdInfo` succeeds inside the test container but the host gets `connection refused`, check where that instance listens. A Ztreamer bound only to loopback inside a shared container network namespace needs a host relay for this test. Standard CLI setups already publish the wallet port.
+
+On the **Linux Docker host**, use the Docker context that owns the running test container. This example uses port `19069` on both sides. Replace `YOUR_TEST_CONTAINER` and the internal port with the values for your test. Leave the relay in its own terminal.
+
+```bash
+# On Ubuntu, install these once if needed (omit sudo when logged in as root).
+sudo apt install socat netcat-openbsd util-linux
+(
+  set -eu
+  pid=$(docker inspect -f '{{if .State.Running}}{{.State.Pid}}{{end}}' YOUR_TEST_CONTAINER)
+  test -n "$pid" || { echo "Start the test container first"; exit 1; }
+  sudo socat TCP4-LISTEN:19069,bind=127.0.0.1,reuseaddr,fork \
+    "EXEC:nsenter --target $pid --net nc 127.0.0.1 19069"
+)
+```
+
+In another terminal on that host, run `zovereign --json connect --test http://127.0.0.1:19069`. Continue when `ready` is true. A wallet on another computer can now use `19069` as the destination of its SSH tunnel. Stop the relay with Ctrl+C when finished. If the container restarts during testing, restart the relay to select its current PID.
+
+</details>
 
 ## Optional tests on the healthy Mainnet installation
 

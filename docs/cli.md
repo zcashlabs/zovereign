@@ -16,9 +16,11 @@ the instructions for a [bundled wallet on the node host](wallet.md#connect-and-c
 [an app on the same computer](wallet.md#wallet-on-the-node-host) or
 [a phone](wallet.md#connect-a-phone-wallet).
 
+To inspect the published wallet port, run `zovereign --json connect` on the node host and read `HostPort` under `bindings`. Run wallet commands on the machine holding the keys.
+
 ### Wallet request limits
 
-The protected runtime configures `ztreamerd` with **32 concurrent gRPC streams per connection** (`--grpc-max-concurrent-streams`, via `ZOVEREIGN_MAX_ACTIVE_RPCS`) and at most **4 concurrent `GetBlockRange` streams** (`--max-concurrent-blockrange`, via `ZOVEREIGN_MAX_BLOCK_SCANS`). When the block-range scan limit is reached, `ztreamerd` rejects the excess stream with gRPC `UNAVAILABLE`. Retry after a delay. Other requests can still use the remaining capacity while the scan slots are busy.
+The protected runtime configures `ztreamerd` with **32 concurrent gRPC streams per connection** (`--grpc-max-concurrent-streams`, via `ZOVEREIGN_MAX_ACTIVE_RPCS`) and at most **4 concurrent `GetBlockRange` streams** (`--max-concurrent-blockrange`, via `ZOVEREIGN_MAX_BLOCK_SCANS`). When the block-range scan limit is reached, `ztreamerd` rejects the excess stream with gRPC `UNAVAILABLE`. Retry after a delay. Other requests can still use the remaining capacity while the scan slots are busy. These limits apply to simultaneous work. Zovereign does not configure a requests-per-minute quota per IP or per user. The default wallet port is local to the Docker host; the private phone setup restricts access to the selected device. The separate Zakura JSON-RPC service listens on loopback inside the container.
 
 Before exposing a private phone endpoint, `zovereign connect --device private` checks that the managed container runs a supported runtime image and has valid concurrency settings (`1 <= ZOVEREIGN_MAX_BLOCK_SCANS < ZOVEREIGN_MAX_ACTIVE_RPCS <= 4096`). To test reachability and compact-block service on the node host, run:
 
