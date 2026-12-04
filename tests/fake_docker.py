@@ -28,6 +28,12 @@ if a[0] == 'info':
     info = {'ID': s.get('engine', 'vm-1'), 'OSType': s.get('os', 'linux'), 'Architecture': s.get('arch', 'aarch64'), 'NCPU': s.get('cpus', 4), 'MemTotal': s.get('memory', 16*1024**3)}
     if 'driver' in s:
         info['Driver'] = s['driver']
+    if 'docker_root_dir' in s:
+        info['DockerRootDir'] = s['docker_root_dir']
+    if 'operating_system' in s:
+        info['OperatingSystem'] = s['operating_system']
+    if 'kernel_version' in s:
+        info['KernelVersion'] = s['kernel_version']
     finish(info)
 if a[:2] == ['container','inspect']:
     if s.get('inspect_errors', {}).get('container'): finish(error=s['inspect_errors']['container'])

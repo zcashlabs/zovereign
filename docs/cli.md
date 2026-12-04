@@ -131,6 +131,9 @@ zovereign update --rollback
 
 `--json` returns structured results/errors on stdout. Watch commands emit one
 JSON object per line. Docker pull progress, prompts and streamed logs use stderr.
+Human-readable output uses ANSI colors on interactive terminals and respects
+`NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR=0`, and `TERM=dumb`; override with
+`--color <auto|always|never>` (`--json` never emits color codes).
 Machine-readable runtime phases include initializing, checking_database,
 downloading, verifying, restoring, starting, syncing, ready, stopped and error.
 Download fields distinguish committed bytes and total compressed bytes; status

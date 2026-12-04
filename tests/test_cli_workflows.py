@@ -422,12 +422,12 @@ class Workflows(unittest.TestCase):
             env=self.env, text=True, capture_output=True,
         )
         self.assertEqual(human.returncode, 0, human.stdout + human.stderr)
-        self.assertIn('Preflight check: Ready', human.stdout)
-        self.assertIn('[ok]   Docker     linux (x86_64)', human.stdout)
-        self.assertIn('[ok]   CPUs       12 available (min 4)', human.stdout)
-        self.assertIn('[ok]   Memory     31.24 GiB available (min 15 GiB)', human.stdout)
-        self.assertIn('[info] CPU flags', human.stdout)
-        self.assertIn('[info] Storage', human.stdout)
+        self.assertIn('Preflight check: ✅ Ready', human.stdout)
+        self.assertIn('✅ Docker     linux (x86_64)', human.stdout)
+        self.assertIn('✅ CPUs       12 available (min 4)', human.stdout)
+        self.assertIn('✅ Memory     31.24 GiB available (min 15 GiB)', human.stdout)
+        self.assertIn('ℹ️  Storage', human.stdout)
+        self.assertIn('ℹ️  CPU flags', human.stdout)
         self.assertIn("Next: run 'zovereign up'", human.stdout)
         self.assertNotIn('engine id', human.stdout)
         self.assertNotIn('issues: []', human.stdout)
@@ -442,10 +442,10 @@ class Workflows(unittest.TestCase):
             env=self.env, text=True, capture_output=True,
         )
         self.assertEqual(failing.returncode, 1, failing.stdout + failing.stderr)
-        self.assertIn('Preflight check: Not ready', failing.stdout)
-        self.assertIn('[fail] CPUs       2 available (min 4)', failing.stdout)
-        self.assertIn('[fail] Memory     8.00 GiB available (min 15 GiB)', failing.stdout)
-        self.assertIn('[warn] Warning    The vfs storage driver', failing.stdout)
+        self.assertIn('Preflight check: ❌ Not ready', failing.stdout)
+        self.assertIn('❌ CPUs       2 available (min 4)', failing.stdout)
+        self.assertIn('❌ Memory     8.00 GiB available (min 15 GiB)', failing.stdout)
+        self.assertIn('⚠️  Warning    The vfs storage driver', failing.stdout)
         self.assertIn("Fix the failed checks above, then rerun 'zovereign check'.", failing.stdout)
 
         state = self.state()
@@ -457,7 +457,125 @@ class Workflows(unittest.TestCase):
             env=self.env, text=True, capture_output=True,
         )
         self.assertEqual(setup_run.returncode, 0, setup_run.stdout + setup_run.stderr)
-        self.assertIn('Preflight check: Ready', setup_run.stdout)
+        self.assertIn('Preflight check: ✅ Ready', setup_run.stdout)
         self.assertNotIn("Next: run 'zovereign up'", setup_run.stdout)
+
+    @unittest.skipUnless(os.uname().sysname == 'Linux', 'local DockerRootDir disk check runs on Linux')
+    def test_check_reports_local_linux_storage_and_skips_vm_or_remote_engines(self):
+        state = self.state()
+        state.update(
+            arch='x86_64',
+            cpus=12,
+            memory=32 * 1024**3,
+            docker_root_dir=str(self.root),
+            operating_system='Ubuntu 24.04 LTS',
+            kernel_version='6.8.0-generic',
+        )
+        self.save(state)
+
+        json_run = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), '--json', 'check'],
+            env=self.env, text=True, capture_output=True,
+        )
+        report = json.loads(json_run.stdout)
+        self.assertIsInstance(report['storage_free_bytes'], int)
+        self.assertIsInstance(report['storage_total_bytes'], int)
+        self.assertGreater(report['storage_total_bytes'], 0)
+        meets_storage = report['storage_free_bytes'] >= 700 * 1024**3
+        self.assertEqual(report['ready'], meets_storage)
+        self.assertEqual(json_run.returncode, 0 if meets_storage else 1)
+
+        human_run = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), 'check'],
+            env=self.env, text=True, capture_output=True,
+        )
+        expected_icon = '✅' if meets_storage else '❌'
+        self.assertIn(f'{expected_icon} Storage', human_run.stdout)
+        self.assertIn('GiB free of ', human_run.stdout)
+
+        # Docker Desktop VMs and remote SSH engines must not measure the local host disk.
+        for overrides in (
+            {'operating_system': 'Docker Desktop', 'kernel_version': '7.0.14-linuxkit'},
+            {'operating_system': 'Ubuntu 24.04 LTS', 'socket': 'ssh://user@remote-host'},
+        ):
+            with self.subTest(overrides=overrides):
+                state = self.state()
+                state.update(
+                    arch='x86_64',
+                    cpus=12,
+                    memory=32 * 1024**3,
+                    docker_root_dir=str(self.root),
+                    **overrides,
+                )
+                self.save(state)
+                deferred = json.loads(self.cli('check').stdout)
+                self.assertIsNone(deferred['storage_free_bytes'])
+                self.assertTrue(deferred['ready'])
+
+    def test_color_controls_and_json_stay_clean(self):
+        base_env = {k: v for k, v in self.env.items() if k not in ('NO_COLOR', 'CLICOLOR', 'CLICOLOR_FORCE')}
+        state = self.state()
+        state.update(arch='x86_64', cpus=12, memory=33547161600)
+        self.save(state)
+
+        piped = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), 'check'],
+            env=base_env, text=True, capture_output=True,
+        )
+        self.assertEqual(piped.returncode, 0, piped.stdout + piped.stderr)
+        self.assertNotIn('\x1b[', piped.stdout)
+
+        forced = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), '--color', 'always', 'check'],
+            env=base_env, text=True, capture_output=True,
+        )
+        self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
+        self.assertIn('✅ \x1b[1;32mReady\x1b[0m', forced.stdout)
+        self.assertIn('✅ \x1b[1mDocker\x1b[0m', forced.stdout)
+        self.assertIn('ℹ️  \x1b[1mStorage\x1b[0m', forced.stdout)
+
+        env_forced = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), 'check'],
+            env={**base_env, 'CLICOLOR_FORCE': '1'}, text=True, capture_output=True,
+        )
+        self.assertEqual(env_forced.returncode, 0, env_forced.stdout + env_forced.stderr)
+        self.assertIn('\x1b[1;32mReady\x1b[0m', env_forced.stdout)
+
+        no_color = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), 'check'],
+            env={**base_env, 'CLICOLOR_FORCE': '1', 'NO_COLOR': '1'}, text=True, capture_output=True,
+        )
+        self.assertEqual(no_color.returncode, 0, no_color.stdout + no_color.stderr)
+        self.assertNotIn('\x1b[', no_color.stdout)
+
+        never = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), '--color', 'never', 'check'],
+            env={**base_env, 'CLICOLOR_FORCE': '1'}, text=True, capture_output=True,
+        )
+        self.assertEqual(never.returncode, 0, never.stdout + never.stderr)
+        self.assertNotIn('\x1b[', never.stdout)
+
+        json_with_color = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), '--json', '--color', 'always', 'check'],
+            env={**base_env, 'CLICOLOR_FORCE': '1'}, text=True, capture_output=True,
+        )
+        self.assertEqual(json_with_color.returncode, 0, json_with_color.stdout + json_with_color.stderr)
+        self.assertNotIn('\x1b[', json_with_color.stdout)
+        self.assertTrue(json.loads(json_with_color.stdout)['ready'])
+
+        colored_status = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), '--color', 'always', 'status'],
+            env=base_env, text=True, capture_output=True,
+        )
+        self.assertEqual(colored_status.returncode, 0, colored_status.stdout + colored_status.stderr)
+        self.assertIn('\x1b[1;32mready\x1b[0m', colored_status.stdout)
+        self.assertIn('\x1b[1;32mhealthy\x1b[0m', colored_status.stdout)
+
+        colored_error = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'missing-config'), '--color', 'always', 'status'],
+            env=base_env, text=True, capture_output=True,
+        )
+        self.assertNotEqual(colored_error.returncode, 0)
+        self.assertIn('\x1b[1;31mError:\x1b[0m', colored_error.stderr)
 
 if __name__=='__main__':unittest.main()
