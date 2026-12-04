@@ -13,9 +13,6 @@ path = "src/main.rs"
 zovereign-core = { path = "../zovereign-core" }
 anyhow.workspace = true
 clap.workspace = true
-zovereign-wallet = { path = "../zovereign-wallet" }
-rpassword = "7"
-zeroize = "1"
 serde.workspace = true
 serde_json.workspace = true
 

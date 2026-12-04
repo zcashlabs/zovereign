@@ -71,14 +71,15 @@ still downloads the snapshots and processes blocks after their tips.
    yet sealed), `ztreamerd` downloads and verifies chunks from
    `https://snapshot.ztreamer.sh/mainnet` using its built-in Ed25519 key,
    attests and samples the imported state against your local Zakura RPC, seals
-   the index, and catches up any remaining live blocks. On later starts it
-   reuses the sealed index immediately without contacting the snapshot server.
+   the index, and catches up any remaining live blocks. On restart it checks the
+   published manifest. If the sealed index already covers it, ztreamer skips
+   the import and catches up from Zakura.
 8. Keep both processes supervised. If either exits, stop its peer and exit with
    an error so Docker's restart policy can restart the complete stack.
 
 An existing completed Zakura bootstrap is reused without contacting the Zakura
-snapshot publisher, and a sealed `/data/ztreamer-index` is reused without
-contacting the ztreamer snapshot server. Changing a manifest URL does not
+snapshot publisher. Keep `/data/ztreamer-index` on the persistent volume so
+ztreamer can reopen its sealed ranges. Changing a manifest URL does not
 replace an installed database. The entrypoint refuses to overwrite a nonempty
 Zakura database directory without its bootstrap marker. Use a separate volume
 for independent deployments or tests.
@@ -115,7 +116,7 @@ exit, not to an `unhealthy` status.
 | --- | --- | --- |
 | `DATA_DIR` | `/data` | Root of the persistent volume; mount your volume at the same path if changed. |
 | `ZAKURA_SNAPSHOT_MANIFEST` | `https://zakura.valargroup.dev/mainnet/snapshots.json` | Zakura snapshot catalog. |
-| `ZTREAMER_REPLICATE_FROM` | `https://snapshot.ztreamer.sh/mainnet` | Signed ztreamer snapshot URL for initial LMDB import. Set to empty (`""`) to index solely from local Zakura without downloading a ztreamer snapshot. |
+| `ZTREAMER_REPLICATE_FROM` | `https://snapshot.ztreamer.sh/mainnet` | Signed ztreamer snapshot URL for initial LMDB import. An empty value selects the published mainnet snapshot. |
 | `ZTREAMER_SNAPSHOT_KEY` | unset | Optional hex-encoded Ed25519 public key overriding ztreamer's built-in mainnet snapshot key. |
 | `ZTREAMER_INDEX_MAP_SIZE` | unset | Optional positive integer LMDB map size in bytes passed to `ztreamerd --index-map-size`. |
 | `DOWNLOAD_CHUNK_MIB` | `256` | Size of each retryable HTTP range for Zakura bootstrap. |
@@ -161,6 +162,10 @@ chain state. It can skip the intermediate binary. Upstream recommends allowing a
 backup of the stopped state or a consistent filesystem snapshot needs its own
 space. [Upstream cache reuse](https://github.com/zakura-core/zakura/blob/v1.9.0/crates/zakura-state/src/service/finalized_state/disk_db.rs#L1664-L1680)
 
+After a native migration, `/data/zakura/state/v32/mainnet/version` reports
+`32.0.0`. The `db_major: 30` in `/data/zakura/.bootstrap.json` still describes
+the snapshot that seeded this installation.
+
 **Current CLI limit.** Zovereign refuses cross-format image replacements.
 Its bootstrap checks the original snapshot marker before it starts Zakura,
 and that marker still records the format-30 download. Keep the original
@@ -199,9 +204,7 @@ The snapshots provide historical node state and compact-block data. You still
 trust the Zakura snapshot publisher for imported chain history: SHA-256 catches
 corruption, not a publisher that replaces both archive and manifest. The
 ztreamer snapshot is additionally signed with an Ed25519 key baked into
-`ztreamerd` and attested/sampled against your local Zakura RPC before sealing
-(or you can set `ZTREAMER_REPLICATE_FROM=""` to build `/data/ztreamer-index`
-purely from your local Zakura node). Running your own node subsequently removes
+`ztreamerd` and attested/sampled against your local Zakura RPC before sealing. Running your own node subsequently removes
 the need for a remote RPC backend, but does not turn imported Zakura snapshot
 history into a from-genesis independent verification.
 
@@ -223,7 +226,7 @@ mainnet acceptance run (`tests/accept_mainnet.py --restart`) recorded:
   seconds, reaching `SERVING` and Docker `healthy` at height 3,638,081.
 - Passed `tests/accept_mainnet.py --restart` (`passed: true`,
   `restart_without_download: true`), reusing `/data/zakura` and
-  `/data/ztreamer-index` without contacting snapshot publishers and returning
+  `/data/ztreamer-index` and returning
   to gRPC serving in 13.14 seconds (Docker `healthy` in 18.27 seconds).
 - Verified non-destructive reuse when a pre-existing `/data/lightwalletd`
   directory is present on the same volume.

@@ -20,15 +20,7 @@ Use disposable wallets and test funds with the standalone terminal wallet. [Inst
 
 ## Run a node and local wallet
 
-You can run both the full node and the bundled wallet on your own **Mac**
-(Apple Silicon or Intel) or **Linux computer with glibc** (AMD64 or ARM64)
-if it meets the requirements below. On a Mac, Docker Desktop runs the node
-and the wallet runs directly on macOS.
-
-For our mainnet test, we used a bare-metal Linux server because the test Mac
-lacked the required **700 GiB free on the Docker data volume**. If you have
-the same storage constraint, run the node on a machine with enough space
-and keep the wallet on your computer. [Connect your wallet to a remote node](docs/wallet.md#connect-to-a-node-on-another-computer)
+You can run the node on a Mac with Docker Desktop or a Linux host. The standalone wallet can run on the same computer or connect from another one. We used a bare-metal server because our test Mac lacked the required 700 GiB free on the Docker data volume. [Connect a wallet from another computer](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/wallet.md#connect-to-a-node-on-another-computer)
 
 ### 1. Check your machine
 
@@ -101,11 +93,8 @@ data reuse after a restart. [Test the CLI and node](docs/testing/test-cli-on-a-v
 
 ### 4. Connect your wallet
 
-If the wallet and node share a computer, install the wallet helper there and run `connect --device local`,
-`wallet init`, `wallet sync` and `wallet balance`. The wallet guide walks through
-each command. [Set up your local wallet](docs/wallet.md#install-the-wallet-helper) · [Test the wallet on macOS or Linux](docs/testing/test-wallet.md)
+Run `zovereign connect --device local` to verify and display the wallet endpoint. If `zcash-wallet-cli` is installed on this computer, Zovereign also saves the verified address for it. Install the [standalone wallet CLI](https://github.com/zcashlabs/zcash-wallet-cli) to create, sync or restore a wallet. The existing `zovereign wallet …` spelling forwards to that executable.
 
-Already have a wallet app? [Connect an app on the node host](docs/wallet.md#wallet-on-the-node-host)
-or [connect a phone privately](docs/wallet.md#connect-a-phone-wallet).
+[Connect a wallet app on this computer](docs/wallet.md#wallet-on-the-node-host) · [Connect a phone privately](docs/wallet.md#connect-a-phone-wallet)
 
 [Node commands](docs/cli.md#commands) · [Project website](https://zcashlabs.github.io/zovereign/) · [Contributing](CONTRIBUTING.md)

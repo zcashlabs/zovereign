@@ -156,25 +156,33 @@ else echo '{}'; fi
         self.assertIn("status --watch", result["next"])
         self.assertFalse(self.proxy.exists())
 
-    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires a supported wallet host")
-    def test_save_new_and_existing_wallet_endpoint(self):
+    def test_configure_separately_installed_wallet(self):
         port = self.server()
         self.backend(port)
         url = f"http://127.0.0.1:{port}"
         wallet = self.root / "wallet-directory"
-        args = ("--device", "local", "--wallet-dir", str(wallet))
-        self.assertTrue(self.cli(*args)["wallet_endpoint_saved"])
-        self.assertEqual(json.loads((wallet / "endpoint.json").read_text()), url)
-        profile = wallet / "profile"
-        profile.mkdir()
-        meta = profile / "profile.json"
-        record = {"format": 1, "endpoint": "http://127.0.0.1:123", "salt": "fixture",
-                  "version": "dev", "database": "db-fixture", "future_field": "preserved"}
-        meta.write_text(json.dumps(record))
-        self.cli(*args, ok=False)
-        self.assertEqual(json.loads(meta.read_text()), record)
-        self.cli(*args, "--yes")
-        self.assertEqual(json.loads(meta.read_text()), {**record, "endpoint": url})
+        self.env["WALLET_ARGS"] = str(self.root / "wallet-args")
+        self.tool("zcash-wallet-cli", """#!/bin/sh
+printf '%s\\n' "$@" > "$WALLET_ARGS"
+exit "${WALLET_EXIT:-0}"
+""")
+        result = self.cli("--device", "local", "--wallet-dir", str(wallet), "--yes")
+        self.assertTrue(result["wallet_endpoint_saved"])
+        self.assertEqual(Path(self.env["WALLET_ARGS"]).read_text().splitlines(),
+                         ["--wallet-dir", str(wallet), "--yes", "endpoint", url])
+        self.env["WALLET_EXIT"] = "1"
+        self.cli("--device", "local", ok=False)
+
+    def test_wallet_command_forwards_arguments_and_exit_status(self):
+        self.env["ZOVEREIGN_DOCKER"] = "/no/docker"
+        self.tool("zcash-wallet-cli", """#!/bin/sh
+printf '%s\\n' "$@"
+exit "${WALLET_EXIT:-0}"
+""")
+        result = self.flow.cli("wallet", "--wallet-dir", "path with spaces", "balance")
+        self.assertEqual(result.stdout.splitlines(), ["--json", "--wallet-dir", "path with spaces", "balance"])
+        self.env["WALLET_EXIT"] = "13"
+        self.assertEqual(self.flow.cli("wallet", "balance", ok=False).returncode, 13)
 
     def test_private_selection_certificate_and_funnel_preconditions(self):
         self.backend(self.server())
