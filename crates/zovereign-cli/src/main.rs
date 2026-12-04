@@ -13,8 +13,8 @@ use std::{
 use zovereign_core::{
     config::atomic_json,
     manager::{
-        epoch, ImageSource, LogMode, DEFAULT_IMAGE, MIN_CPUS, MIN_FREE_STORAGE_GIB,
-        MIN_MEMORY_BYTES, MIN_MEMORY_GIB, SUPPORTED_ARCHITECTURES,
+        epoch, ImageSource, LogMode, DEFAULT_IMAGE, MIN_CPUS, MIN_FREE_STORAGE_BYTES,
+        MIN_FREE_STORAGE_GIB, MIN_MEMORY_BYTES, MIN_MEMORY_GIB, SUPPORTED_ARCHITECTURES,
     },
     startup, Manager, StateStore,
 };
@@ -194,17 +194,12 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
     let mut out = String::new();
     let ready = v["ready"] == true;
     let verdict = if ready {
-        style.ok_bold("Ready")
+        format!("✅ {}", style.ok_bold("Ready"))
     } else {
-        style.fail_bold("Not ready")
+        format!("❌ {}", style.fail_bold("Not ready"))
     };
     let _ = writeln!(out, "{} {verdict}", style.bold("Preflight check:"));
     let _ = writeln!(out);
-
-    let ok_tag = style.ok_bold("[ok]");
-    let fail_tag = style.fail_bold("[fail]");
-    let warn_tag = style.warn_bold("[warn]");
-    let info_tag = style.info("[info]");
 
     let os = v["os"].as_str().unwrap_or("unknown");
     let arch = v["architecture"].as_str().unwrap_or("unknown");
@@ -213,26 +208,26 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
     let docker_label = style.bold("Docker");
     match (os_ok, arch_ok) {
         (true, true) => {
-            let _ = writeln!(out, "  {ok_tag}   {docker_label}     {os} ({arch})");
+            let _ = writeln!(out, "  ✅ {docker_label}     {os} ({arch})");
         }
         (false, false) => {
             let _ = writeln!(
                 out,
-                "  {fail_tag} {docker_label}     {os} ({arch}) — {}",
+                "  ❌ {docker_label}     {os} ({arch}) — {}",
                 style.fail("Docker must run Linux containers; unsupported CPU architecture")
             );
         }
         (false, true) => {
             let _ = writeln!(
                 out,
-                "  {fail_tag} {docker_label}     {os} ({arch}) — {}",
+                "  ❌ {docker_label}     {os} ({arch}) — {}",
                 style.fail("Docker must run Linux containers")
             );
         }
         (true, false) => {
             let _ = writeln!(
                 out,
-                "  {fail_tag} {docker_label}     {os} ({arch}) — {}",
+                "  ❌ {docker_label}     {os} ({arch}) — {}",
                 style.fail(format!("Unsupported Docker CPU architecture: {arch}"))
             );
         }
@@ -242,22 +237,19 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
     let min_cpus = style.dim(format!("(min {MIN_CPUS})"));
     match v["cpus"].as_u64() {
         Some(cpus) if cpus >= MIN_CPUS => {
-            let _ = writeln!(
-                out,
-                "  {ok_tag}   {cpus_label}       {cpus} available {min_cpus}"
-            );
+            let _ = writeln!(out, "  ✅ {cpus_label}       {cpus} available {min_cpus}");
         }
         Some(cpus) => {
             let _ = writeln!(
                 out,
-                "  {fail_tag} {cpus_label}       {cpus} available {min_cpus} — {}",
+                "  ❌ {cpus_label}       {cpus} available {min_cpus} — {}",
                 style.fail(format!("Allocate at least {MIN_CPUS} CPUs to Docker"))
             );
         }
         None => {
             let _ = writeln!(
                 out,
-                "  {fail_tag} {cpus_label}       unknown {min_cpus} — {}",
+                "  ❌ {cpus_label}       unknown {min_cpus} — {}",
                 style.fail(format!("Allocate at least {MIN_CPUS} CPUs to Docker"))
             );
         }
@@ -269,14 +261,14 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
         Some(bytes) if bytes >= MIN_MEMORY_BYTES => {
             let _ = writeln!(
                 out,
-                "  {ok_tag}   {mem_label}     {} GiB available {min_mem}",
+                "  ✅ {mem_label}     {} GiB available {min_mem}",
                 gibibytes(bytes)
             );
         }
         Some(bytes) => {
             let _ = writeln!(
                 out,
-                "  {fail_tag} {mem_label}     {} GiB available {min_mem} — {}",
+                "  ❌ {mem_label}     {} GiB available {min_mem} — {}",
                 gibibytes(bytes),
                 style.fail(format!(
                     "Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)"
@@ -286,9 +278,46 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
         None => {
             let _ = writeln!(
                 out,
-                "  {fail_tag} {mem_label}     unknown {min_mem} — {}",
+                "  ❌ {mem_label}     unknown {min_mem} — {}",
                 style.fail(format!(
                     "Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)"
+                ))
+            );
+        }
+    }
+
+    let storage_label = style.bold("Storage");
+    let min_storage = style.dim(format!("(min {MIN_FREE_STORAGE_GIB} GiB)"));
+    match v["storage_free_bytes"].as_u64() {
+        Some(free_bytes) => {
+            let summary = match v["storage_total_bytes"].as_u64() {
+                Some(total_bytes) => {
+                    format!(
+                        "{} GiB free of {} GiB",
+                        gibibytes(free_bytes),
+                        gibibytes(total_bytes)
+                    )
+                }
+                None => format!("{} GiB free", gibibytes(free_bytes)),
+            };
+            if free_bytes >= MIN_FREE_STORAGE_BYTES {
+                let _ = writeln!(out, "  ✅ {storage_label}    {summary} {min_storage}");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  ❌ {storage_label}    {summary} {min_storage} — {}",
+                    style.fail(format!(
+                        "Free up space on the Docker data volume (at least {MIN_FREE_STORAGE_GIB} GiB free required; 1 TB SSD recommended)"
+                    ))
+                );
+            }
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "  ℹ️  {storage_label}    {}",
+                style.dim(format!(
+                    "Checked on the data volume during setup (min {MIN_FREE_STORAGE_GIB} GiB free; 1 TB SSD recommended)"
                 ))
             );
         }
@@ -300,9 +329,10 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
             let covered = issue == "Docker must run Linux containers"
                 || issue.starts_with("Unsupported Docker CPU architecture:")
                 || issue.starts_with("Allocate at least ")
-                || issue.starts_with("Allocate 16 GiB RAM to Docker");
+                || issue.starts_with("Allocate 16 GiB RAM to Docker")
+                || issue.starts_with("Free up space on the Docker data volume");
             if !covered {
-                let _ = writeln!(out, "  {fail_tag} {issue_label}      {}", style.fail(issue));
+                let _ = writeln!(out, "  ❌ {issue_label}      {}", style.fail(issue));
             }
         }
     }
@@ -310,30 +340,18 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
     if let Some(warnings) = v["warnings"].as_array() {
         let warning_label = style.bold("Warning");
         for warning in warnings.iter().filter_map(Value::as_str) {
-            let _ = writeln!(
-                out,
-                "  {warn_tag} {warning_label}    {}",
-                style.warn(warning)
-            );
+            let _ = writeln!(out, "  ⚠️  {warning_label}    {}", style.warn(warning));
         }
     }
 
     if matches!(arch, "x86_64" | "amd64") {
         let _ = writeln!(
             out,
-            "  {info_tag} {}  {}",
+            "  ℹ️  {}  {}",
             style.bold("CPU flags"),
             style.dim("BMI2 and ADX verified inside Docker during setup")
         );
     }
-    let _ = writeln!(
-        out,
-        "  {info_tag} {}    {}",
-        style.bold("Storage"),
-        style.dim(format!(
-            "Checked on the data volume during setup ({MIN_FREE_STORAGE_GIB} GiB free required; 1 TB SSD recommended)"
-        ))
-    );
 
     if !ready {
         let _ = writeln!(out);
@@ -998,22 +1016,24 @@ mod tests {
             "architecture": "x86_64",
             "cpus": 12,
             "memory_bytes": 33_547_161_600_u64,
+            "storage_free_bytes": 862_u64 * 1024_u64.pow(3),
+            "storage_total_bytes": 922_u64 * 1024_u64.pow(3),
             "issues": [],
             "warnings": [],
-            "storage": "Checked on the data volume during setup; plan for a 1 TB SSD."
+            "storage": "Checked on the Docker data volume; plan for a 1 TB SSD."
         });
 
         let rendered = format_preflight(&report, PreflightFooter::ShowNextStep, Style::Plain);
         assert_eq!(
             rendered,
             "\
-Preflight check: Ready
+Preflight check: ✅ Ready
 
-  [ok]   Docker     linux (x86_64)
-  [ok]   CPUs       12 available (min 4)
-  [ok]   Memory     31.24 GiB available (min 15 GiB)
-  [info] CPU flags  BMI2 and ADX verified inside Docker during setup
-  [info] Storage    Checked on the data volume during setup (700 GiB free required; 1 TB SSD recommended)
+  ✅ Docker     linux (x86_64)
+  ✅ CPUs       12 available (min 4)
+  ✅ Memory     31.24 GiB available (min 15 GiB)
+  ✅ Storage    862.00 GiB free of 922.00 GiB (min 700 GiB)
+  ℹ️  CPU flags  BMI2 and ADX verified inside Docker during setup
 
 Next: run 'zovereign up' to install and start the node.
 "
@@ -1029,6 +1049,8 @@ Next: run 'zovereign up' to install and start the node.
             "architecture": "aarch64",
             "cpus": 4,
             "memory_bytes": 16_u64 * 1024_u64.pow(3),
+            "storage_free_bytes": null,
+            "storage_total_bytes": null,
             "issues": [],
             "warnings": [],
             "storage": "Checked on the data volume during setup; plan for a 1 TB SSD."
@@ -1038,12 +1060,12 @@ Next: run 'zovereign up' to install and start the node.
         assert_eq!(
             rendered,
             "\
-Preflight check: Ready
+Preflight check: ✅ Ready
 
-  [ok]   Docker     linux (aarch64)
-  [ok]   CPUs       4 available (min 4)
-  [ok]   Memory     16.00 GiB available (min 15 GiB)
-  [info] Storage    Checked on the data volume during setup (700 GiB free required; 1 TB SSD recommended)
+  ✅ Docker     linux (aarch64)
+  ✅ CPUs       4 available (min 4)
+  ✅ Memory     16.00 GiB available (min 15 GiB)
+  ℹ️  Storage    Checked on the data volume during setup (min 700 GiB free; 1 TB SSD recommended)
 "
         );
     }
@@ -1057,29 +1079,33 @@ Preflight check: Ready
             "architecture": "riscv64",
             "cpus": 2,
             "memory_bytes": 8_u64 * 1024_u64.pow(3),
+            "storage_free_bytes": 420_u64 * 1024_u64.pow(3),
+            "storage_total_bytes": 500_u64 * 1024_u64.pow(3),
             "issues": [
                 "Docker must run Linux containers",
                 "Unsupported Docker CPU architecture: riscv64",
                 "Allocate at least 4 CPUs to Docker",
                 "Allocate 16 GiB RAM to Docker (at least 15 GiB usable)",
+                "Free up space on the Docker data volume (at least 700 GiB free required; 1 TB SSD recommended)",
                 "Custom extra issue"
             ],
             "warnings": [
                 "The vfs storage driver can use substantial extra disk space"
             ],
-            "storage": "Checked on the data volume during setup; plan for a 1 TB SSD."
+            "storage": "Checked on the Docker data volume; plan for a 1 TB SSD."
         });
 
         let rendered = format_preflight(&report, PreflightFooter::ShowNextStep, Style::Plain);
-        assert!(rendered.starts_with("Preflight check: Not ready\n\n"));
-        assert!(rendered.contains("  [fail] Docker     windows (riscv64) — Docker must run Linux containers; unsupported CPU architecture\n"));
+        assert!(rendered.starts_with("Preflight check: ❌ Not ready\n\n"));
+        assert!(rendered.contains("  ❌ Docker     windows (riscv64) — Docker must run Linux containers; unsupported CPU architecture\n"));
         assert!(rendered.contains(
-            "  [fail] CPUs       2 available (min 4) — Allocate at least 4 CPUs to Docker\n"
+            "  ❌ CPUs       2 available (min 4) — Allocate at least 4 CPUs to Docker\n"
         ));
-        assert!(rendered.contains("  [fail] Memory     8.00 GiB available (min 15 GiB) — Allocate 16 GiB RAM to Docker (at least 15 GiB usable)\n"));
-        assert!(rendered.contains("  [fail] Issue      Custom extra issue\n"));
+        assert!(rendered.contains("  ❌ Memory     8.00 GiB available (min 15 GiB) — Allocate 16 GiB RAM to Docker (at least 15 GiB usable)\n"));
+        assert!(rendered.contains("  ❌ Storage    420.00 GiB free of 500.00 GiB (min 700 GiB) — Free up space on the Docker data volume (at least 700 GiB free required; 1 TB SSD recommended)\n"));
+        assert!(rendered.contains("  ❌ Issue      Custom extra issue\n"));
         assert!(rendered.contains(
-            "  [warn] Warning    The vfs storage driver can use substantial extra disk space\n"
+            "  ⚠️  Warning    The vfs storage driver can use substantial extra disk space\n"
         ));
         assert!(
             rendered.ends_with("\nFix the failed checks above, then rerun 'zovereign check'.\n")
@@ -1096,15 +1122,20 @@ Preflight check: Ready
             "architecture": "x86_64",
             "cpus": 12,
             "memory_bytes": 33_547_161_600_u64,
+            "storage_free_bytes": 862_u64 * 1024_u64.pow(3),
+            "storage_total_bytes": 922_u64 * 1024_u64.pow(3),
             "issues": [],
             "warnings": [],
         });
 
         let colored_ready =
             format_preflight(&ready_report, PreflightFooter::ShowNextStep, Style::Ansi);
-        assert!(colored_ready.contains("\x1b[1mPreflight check:\x1b[0m \x1b[1;32mReady\x1b[0m"));
-        assert!(colored_ready.contains("  \x1b[1;32m[ok]\x1b[0m   \x1b[1mDocker\x1b[0m"));
-        assert!(colored_ready.contains("  \x1b[36m[info]\x1b[0m \x1b[1mStorage\x1b[0m"));
+        assert!(colored_ready.contains("\x1b[1mPreflight check:\x1b[0m ✅ \x1b[1;32mReady\x1b[0m"));
+        assert!(colored_ready.contains("  ✅ \x1b[1mDocker\x1b[0m"));
+        assert!(
+            colored_ready.contains("  ✅ \x1b[1mStorage\x1b[0m    862.00 GiB free of 922.00 GiB")
+        );
+        assert!(colored_ready.contains("  ℹ️  \x1b[1mCPU flags\x1b[0m"));
         assert!(colored_ready.contains("\x1b[1;36m'zovereign up'\x1b[0m"));
 
         let failing_report = json!({
@@ -1113,15 +1144,20 @@ Preflight check: Ready
             "architecture": "x86_64",
             "cpus": 2,
             "memory_bytes": 8_u64 * 1024_u64.pow(3),
-            "issues": ["Allocate at least 4 CPUs to Docker"],
+            "storage_free_bytes": 100_u64 * 1024_u64.pow(3),
+            "issues": [
+                "Allocate at least 4 CPUs to Docker",
+                "Free up space on the Docker data volume (at least 700 GiB free required; 1 TB SSD recommended)"
+            ],
             "warnings": ["The vfs storage driver can use substantial extra disk space"],
         });
 
         let colored_fail =
             format_preflight(&failing_report, PreflightFooter::ShowNextStep, Style::Ansi);
-        assert!(colored_fail.contains("\x1b[1;31mNot ready\x1b[0m"));
-        assert!(colored_fail.contains("  \x1b[1;31m[fail]\x1b[0m \x1b[1mCPUs\x1b[0m"));
-        assert!(colored_fail.contains("  \x1b[1;33m[warn]\x1b[0m \x1b[1mWarning\x1b[0m"));
+        assert!(colored_fail.contains("❌ \x1b[1;31mNot ready\x1b[0m"));
+        assert!(colored_fail.contains("  ❌ \x1b[1mCPUs\x1b[0m"));
+        assert!(colored_fail.contains("  ❌ \x1b[1mStorage\x1b[0m    100.00 GiB free"));
+        assert!(colored_fail.contains("  ⚠️  \x1b[1mWarning\x1b[0m"));
         assert!(colored_fail.contains("\x1b[1;36m'zovereign check'\x1b[0m"));
     }
 

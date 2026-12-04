@@ -146,9 +146,72 @@ impl Manager {
             warnings
                 .push("The vfs storage driver can use substantial extra disk space".to_string());
         }
-        Ok(
-            json!({"ready":issues.is_empty(),"engine_id":info["ID"],"os":info["OSType"],"architecture":arch,"cpus":info["NCPU"],"memory_bytes":info["MemTotal"],"issues":issues,"warnings":warnings,"storage":"Checked on the data volume during setup; plan for a 1 TB SSD."}),
-        )
+        let disk = self.detect_local_storage(&info);
+        let storage_note = match disk {
+            Some(space) => {
+                if space.free_bytes < MIN_FREE_STORAGE_BYTES {
+                    issues.push(format!(
+                        "Free up space on the Docker data volume (at least {MIN_FREE_STORAGE_GIB} GiB free required; 1 TB SSD recommended)"
+                    ));
+                }
+                "Checked on the Docker data volume; plan for a 1 TB SSD."
+            }
+            None => "Checked on the data volume during setup; plan for a 1 TB SSD.",
+        };
+        Ok(json!({
+            "ready": issues.is_empty(),
+            "engine_id": info["ID"],
+            "os": info["OSType"],
+            "architecture": arch,
+            "cpus": info["NCPU"],
+            "memory_bytes": info["MemTotal"],
+            "storage_free_bytes": disk.map(|space| space.free_bytes),
+            "storage_total_bytes": disk.map(|space| space.total_bytes),
+            "issues": issues,
+            "warnings": warnings,
+            "storage": storage_note,
+        }))
+    }
+    fn detect_local_storage(&self, info: &Value) -> Option<DiskSpace> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let root_dir = info["DockerRootDir"]
+            .as_str()
+            .filter(|path| path.starts_with('/'))?;
+        let os_name = info["OperatingSystem"].as_str().unwrap_or("");
+        let kernel = info["KernelVersion"].as_str().unwrap_or("");
+        if is_vm_backed_docker(os_name, kernel) {
+            return None;
+        }
+        if !self.uses_local_unix_socket() {
+            return None;
+        }
+        let root_path = std::path::Path::new(root_dir);
+        let volumes_path = root_path.join("volumes");
+        query_path_disk_space(&volumes_path).or_else(|| query_path_disk_space(root_path))
+    }
+    fn uses_local_unix_socket(&self) -> bool {
+        if self.docker.context.is_none() {
+            if let Ok(host) = std::env::var("DOCKER_HOST") {
+                if !host.is_empty() {
+                    return host.starts_with("unix://");
+                }
+            }
+        }
+        let args = match &self.docker.context {
+            Some(ctx) => s(&["context", "inspect", ctx]),
+            None => s(&["context", "inspect"]),
+        };
+        self.docker
+            .json(&args)
+            .ok()
+            .and_then(|contexts| {
+                contexts[0]["Endpoints"]["docker"]["Host"]
+                    .as_str()
+                    .map(|host| host.starts_with("unix://"))
+            })
+            .unwrap_or(false)
     }
     /// Create and start the runtime after validating resources on the Docker host.
     /// Registry mode refreshes the reference; local mode requires a cached image.
@@ -1266,4 +1329,111 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn parses_posix_df_kib_output_including_spaces_in_paths() {
+        let standard = "\
+Filesystem       1024-blocks      Used Available Capacity Mounted on
+/dev/nvme0n1p4     966439704  13456789 903864320       2% /
+";
+        assert_eq!(
+            parse_df_posix_kib(standard),
+            Some(DiskSpace {
+                free_bytes: 903_864_320 * 1024,
+                total_bytes: 966_439_704 * 1024,
+            })
+        );
+
+        let spaced = "\
+Filesystem       1024-blocks      Used Available Capacity Mounted on
+/dev/sda1          500000000 100000000 400000000      20% /mnt/docker data
+";
+        assert_eq!(
+            parse_df_posix_kib(spaced),
+            Some(DiskSpace {
+                free_bytes: 400_000_000 * 1024,
+                total_bytes: 500_000_000 * 1024,
+            })
+        );
+
+        assert_eq!(parse_df_posix_kib("header only\n"), None);
+        assert_eq!(parse_df_posix_kib("header\nnot valid output\n"), None);
+    }
+
+    #[test]
+    fn detects_vm_backed_docker_engines() {
+        assert!(is_vm_backed_docker("Docker Desktop", "7.0.14-linuxkit"));
+        assert!(is_vm_backed_docker("Ubuntu 24.04", "6.6.0-linuxkit"));
+        assert!(is_vm_backed_docker("OrbStack", "6.10.0"));
+        assert!(is_vm_backed_docker("Colima", "6.8.0"));
+        assert!(!is_vm_backed_docker(
+            "Ubuntu 22.04.5 LTS",
+            "5.15.0-112-generic"
+        ));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskSpace {
+    free_bytes: u64,
+    total_bytes: u64,
+}
+
+fn is_vm_backed_docker(operating_system: &str, kernel_version: &str) -> bool {
+    let os_lower = operating_system.to_ascii_lowercase();
+    let kernel_lower = kernel_version.to_ascii_lowercase();
+    [
+        "docker desktop",
+        "orbstack",
+        "colima",
+        "lima",
+        "rancher desktop",
+    ]
+    .iter()
+    .any(|needle| os_lower.contains(needle))
+        || kernel_lower.contains("linuxkit")
+}
+
+fn parse_df_posix_kib(output: &str) -> Option<DiskSpace> {
+    let data_line = output.lines().nth(1)?;
+    let tokens: Vec<&str> = data_line.split_whitespace().collect();
+    // POSIX `df -Pk`: <fs> <1024-blocks> <used> <available> <capacity%> <mountpoint...>
+    for (idx, token) in tokens.iter().enumerate() {
+        if idx < 3 {
+            continue;
+        }
+        let is_percent = token
+            .strip_suffix('%')
+            .is_some_and(|pct| !pct.is_empty() && pct.bytes().all(|b| b.is_ascii_digit()));
+        if !is_percent {
+            continue;
+        }
+        let (Ok(total_kib), Ok(_used_kib), Ok(free_kib)) = (
+            tokens[idx - 3].parse::<u64>(),
+            tokens[idx - 2].parse::<u64>(),
+            tokens[idx - 1].parse::<u64>(),
+        ) else {
+            continue;
+        };
+        return Some(DiskSpace {
+            free_bytes: free_kib.checked_mul(1024)?,
+            total_bytes: total_kib.checked_mul(1024)?,
+        });
+    }
+    None
+}
+
+fn query_path_disk_space(path: &std::path::Path) -> Option<DiskSpace> {
+    let output = std::process::Command::new("df")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["-Pk", "--"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_df_posix_kib(&String::from_utf8(output.stdout).ok()?)
 }
