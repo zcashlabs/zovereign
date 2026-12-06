@@ -5,6 +5,16 @@
 Run your own Zcash node and connect a wallet to it. Zovereign runs Zakura, the
 node, and ztreamer, the service your wallet talks to, together in Docker.
 
+**New node?** Follow [the setup steps](#run-a-node-and-local-wallet). **Already healthy?** Choose where your wallet runs.
+
+| Where is your wallet? | What to do |
+| --- | --- |
+| Same computer as the node | On the node host, run `zovereign connect --device local`. Use the printed address when setting up the standalone CLI or another wallet app. [Local wallet setup](docs/wallet.md#wallet-on-the-node-host) |
+| Another Mac or Linux computer | Install the wallet on that computer, open an SSH tunnel to the node, then probe and sync from the wallet terminal. [Remote wallet setup](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/wallet.md#connect-to-a-node-on-another-computer) |
+| Phone | Select your phone with `zovereign connect --device private` and verify the connection in the wallet app. [Private phone setup](docs/wallet.md#connect-a-phone-wallet) |
+
+Use disposable wallets and test funds with the standalone terminal wallet. [Install the wallet CLI](https://github.com/zcashlabs/zcash-wallet-cli) · [Test sync, payments and recovery](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/testing/test-wallet.md)
+
 <a id="quick-start"></a>
 <a id="set-up-a-node-and-connect-your-wallet"></a>
 
@@ -13,6 +23,8 @@ node, and ztreamer, the service your wallet talks to, together in Docker.
 You can run the node on a Mac with Docker Desktop or a Linux host. The standalone wallet can run on the same computer or connect from another one. We used a bare-metal server because our test Mac lacked the required 700 GiB free on the Docker data volume. [Connect a wallet from another computer](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/wallet.md#connect-to-a-node-on-another-computer)
 
 ### 1. Check your machine
+
+These requirements apply to the **node host**. If the node is already healthy, go straight to [connecting your wallet](#4-connect-your-wallet).
 
 | You need | What to check |
 | --- | --- |
