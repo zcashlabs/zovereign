@@ -202,6 +202,98 @@ class Workflows(unittest.TestCase):
         self.assertIn(str(missing), report['status']['error'])
         self.assertIn('os error 2', report['status']['error'])
 
+    def test_daily_human_reports(self):
+        self.assertIn('your node can serve a wallet', self.human('health').stdout)
+        self.assertIn('no problems found', self.human('doctor').stdout)
+        self.assertIn('2MB / 3MB', self.human('stats').stdout)
+        output = self.human('connect').stdout
+        self.assertEqual(output.splitlines()[0], 'Wallet endpoint: http://127.0.0.1:9067')
+        self.assertIn('Unverified', output)
+        self.assertIn('zovereign connect --test http://127.0.0.1:9067', output)
+        check = ['update', '--local-image', '--image', 'candidate']
+        self.assertIn('Compatible runtime update available', self.human(*check, '--check').stdout)
+        self.assertIn('previous container retained', self.human(*check, '--yes').stdout)
+        self.assertIn('Previous runtime restored', self.human('update', '--rollback', '--yes').stdout)
+
+    def test_noninteractive_connect_uses_only_unambiguous_plaintext_loopback(self):
+        state = self.state()
+        container = state['containers']['original']
+        for hosts, tls, endpoint in [
+            (['::1'], False, 'http://[::1]:19067'),
+            (['0.0.0.0'], False, None),
+            (['127.0.0.1', '::1'], False, None),
+            (['127.0.0.1'], True, None),
+        ]:
+            with self.subTest(hosts=hosts, tls=tls):
+                bindings = [{'HostIp': host, 'HostPort': '19067'} for host in hosts]
+                container['HostConfig']['PortBindings']['9067/tcp'] = bindings
+                container['Config']['Env'] = ENV + (['TLS_CERT=/fixture/cert'] if tls else [])
+                self.save(state)
+                output = self.human('connect').stdout
+                if endpoint:
+                    self.assertEqual(output.splitlines()[0], 'Wallet endpoint: ' + endpoint)
+                else:
+                    self.assertNotIn('http://', output)
+                    for host in hosts:
+                        self.assertIn('19067 on ' + host, output)
+                self.assertEqual(json.loads(self.cli('connect').stdout)['bindings'], bindings)
+
+    def test_unmeasured_ztreamer_catchup_offers_watch_and_diagnosis(self):
+        state = self.state()
+        error = '[zovereign] ERROR: grpcurl exited with status 1'
+        runtime = {'phase': 'syncing', 'service': 'ztreamer', 'node': {'blocks': 500}}
+        state.update(runtime=runtime, health_error=error)
+        self.save(state)
+        report = self.human('health', ok=False).stdout
+        self.assertIn('may still be catching up', report)
+        self.assertIn('zovereign status --watch', report)
+        self.assertIn('zovereign doctor', report)
+        self.assertIn(error, self.human('--verbose', 'health', ok=False).stdout)
+        self.assertFalse(json.loads(self.cli('health', ok=False).stdout)['ready'])
+        runtime['wallet_server_height'] = 500
+        self.save(state)
+        self.assertNotIn('zovereign status --watch', self.human('health', ok=False).stdout)
+
+    def test_checklists_show_observations_and_copyable_recovery(self):
+        self.assertIn('✅ Wallet endpoint', self.human('health').stdout)
+        self.assertIn('✅ Data volume', self.human('doctor').stdout)
+        self.assertIn('✅ Compatibility', self.human('update','--check','--local-image','--image','candidate').stdout)
+        state = self.state()
+        state.update(volume_free_bytes=2*1024**3, log_stderr='ztreamerd: MDB_PAGE_NOTFOUND')
+        state['containers']['original']['HostConfig']['Memory'] = 1024**3
+        state['containers']['original']['State'].update(OOMKilled=True, Error='port is already allocated', Health={'Status':'unhealthy'})
+        self.save(state)
+        report = self.human('doctor').stdout
+        for evidence in ['❌ Memory', '.HostConfig.Memory', 'zovereign check', '❌ Data volume',
+                         'docker --context fake-vm exec zovereign df -h /data', '2.00 GiB free',
+                         '❌ Wallet index', 'zovereign repair --action rebuild-index', '❌ Wallet health',
+                         'zovereign health --verbose', 'docker --context fake-vm ps --format',
+                         'docker --context fake-vm update --memory', 'ZOVEREIGN_CONFIG_DIR=']:
+            self.assertIn(evidence, report)
+        self.assertNotIn('repair --action restart', report)
+        state.update(log_stderr='Zakura RocksDB CORRUPTION', volume_free_bytes=800*1024**3)
+        state['containers']['original']['State'].update(OOMKilled=False, Error='')
+        self.save(state)
+        self.assertNotIn('repair --action rebuild-index', self.human('doctor').stdout)
+        state.update(log_stderr='')
+        self.save(state)
+        self.assertIn('zovereign repair --action restart', self.human('doctor').stdout)
+        self.cli('stop')
+        stopped = self.human('doctor').stdout
+        self.assertIn('No live check while stopped', stopped)
+        self.assertNotIn('✅ Data volume', stopped)
+        self.assertNotIn('repair --action restart', stopped)
+
+    def test_health_distinguishes_sync_and_probe_failure(self):
+        state = self.state()
+        state.update(runtime={'phase':'syncing', 'service':'zakura'}, health_error='Zakura is catching up to the network')
+        self.save(state)
+        self.assertIn('zovereign status --watch', self.human('health', ok=False).stdout)
+        state.update(runtime={'phase':'syncing', 'service':'ztreamer'}, health_error='ztreamer is not serving mainnet')
+        self.save(state)
+        self.assertIn('zovereign doctor', self.human('health', ok=False).stdout)
+        self.assertIn(state['health_error'], self.human('--verbose','health', ok=False).stdout)
+
     def test_doctor_reports_errors_from_both_log_streams_without_mutating(self):
         state = self.state()
         state['log_stderr'] = 'CORRUPTION: compact-block cache needs recovery'

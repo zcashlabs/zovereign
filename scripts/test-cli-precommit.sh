@@ -22,7 +22,7 @@ cli=("$binary" --context "$context" --config-dir "$profile")
 echo "2. Check the running node and wallet endpoint"
 "${cli[@]}" status
 "${cli[@]}" stats
-"${cli[@]}" connect
+"${cli[@]}" connect </dev/null
 "${cli[@]}" doctor
 "${cli[@]}" logs --tail 20
 "${cli[@]}" --json health | jq -e '.ready == true'

@@ -73,13 +73,13 @@ if a[0] == 'create':
     s['containers']['replacement'] = c
     finish('replacement')
 if a[0] == 'exec':
-    if a[-1] == 'health': finish('Healthy: compact block 120')
-    if 'disk_usage' in a[-1]: finish({'free_bytes':800*1024**3,'cpu_compatible':True,'total_bytes':1024**4})
+    if a[-1] == 'health': finish('Healthy: compact block 120', error=s.get('health_error'))
+    if 'disk_usage' in a[-1]: finish({'free_bytes':s.get('volume_free_bytes',800*1024**3),'cpu_compatible':True,'total_bytes':1024**4})
     finish({'phase':'ready','compact_block_height':120})
 if a[0] == 'logs':
     if s.get('log_stderr'): print(s['log_stderr'], file=sys.stderr)
     finish(s.get('log_stdout', 'retained databases'))
-if a[0] == 'stats': finish({'CPUPerc':'4%','MemUsage':'1GiB / 16GiB'})
+if a[0] == 'stats': finish({'CPUPerc':'4%','MemUsage':'1GiB / 16GiB','NetIO':'2MB / 3MB','BlockIO':'4GB / 5GB'})
 if a[0] == 'rm':
     c=find(a[-1]); del s['containers'][c['Id']]; finish('removed container only')
 finish(error='Unimplemented fake Docker command: '+repr(a))
