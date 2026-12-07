@@ -1,4 +1,6 @@
 //! Terminal presentation and prompts for the shared Zovereign installation operations.
+mod diagnostics;
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -47,6 +49,9 @@ struct Cli {
     /// Emit JSON on stdout; progress and streamed logs use stderr.
     #[arg(long, global = true)]
     json: bool,
+    /// Include the underlying error or runtime diagnostic in human-readable output.
+    #[arg(long, global = true)]
+    verbose: bool,
     /// Control terminal color output (auto, always, never); ignored with --json.
     #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
     color: ColorChoice,
@@ -160,6 +165,8 @@ enum Commands {
         no_update_check: bool,
     },
 }
+mod shell;
+
 fn confirm(message: &str, cli: &Cli) -> Result<()> {
     if cli.yes {
         return Ok(());
@@ -694,7 +701,7 @@ fn update(
         (UpdateScope::Cli, _) => json!({}),
         // Before setup, a stack update has only the CLI to update.
         (UpdateScope::Stack, _) if !configured => {
-            json!({"installation": "not set up; run 'zovereign up'"})
+            json!({"installation": "not set up; run 'zovereign up' to set up a node, or 'zovereign adopt --container NAME' to manage an existing one"})
         }
         (_, UpdateAction::Check) => m.updates(image, source)?,
         (_, UpdateAction::Apply) => {
@@ -741,6 +748,9 @@ fn runtime_hand_off(cli: &Cli, m: &Manager, exe: &std::path::Path, tag: &str) ->
     }
     if cli.yes {
         args.push("--yes".into());
+    }
+    if cli.verbose {
+        args.push("--verbose".into());
     }
     args.extend(["update".into(), "--runtime-only".into()]);
     let output = if cli.json {
@@ -995,7 +1005,11 @@ fn main() {
                 println!("{}", json!({"error":format!("{e:#}")}));
             } else {
                 let style = Style::for_stderr(cli.color);
-                eprintln!("{} {e:#}", style.fail_bold("Error:"));
+                eprintln!(
+                    "{} {}",
+                    style.fail_bold("Error:"),
+                    diagnostics::human_error(&e, &cli)
+                );
             }
             std::process::exit(1);
         }

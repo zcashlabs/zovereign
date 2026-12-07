@@ -25,6 +25,7 @@ if a[:2] == ['context', 'inspect']:
 if a[:2] == ['network', 'inspect']:
     finish([{'Driver': s.get('network_driver', 'bridge'), 'Options': s.get('network_options', {})}])
 if a[0] == 'info':
+    if s.get('info_error'): finish(error=s['info_error'])
     info = {'ID': s.get('engine', 'vm-1'), 'OSType': s.get('os', 'linux'), 'Architecture': s.get('arch', 'aarch64'), 'NCPU': s.get('cpus', 4), 'MemTotal': s.get('memory', 16*1024**3)}
     if 'driver' in s:
         info['Driver'] = s['driver']
@@ -53,6 +54,7 @@ if a[:2] == ['volume','create']: finish(a[2])
 if a[0] == 'run': finish({'free_bytes':s.get('free_bytes',800*1024**3),'cpu_compatible':True,'total_bytes':1024**4})
 if a[0] in ('start','stop','restart'):
     c = find(a[-1])
+    if a[0] == 'start' and s.get('start_error'): finish(error=s['start_error'])
     if s.get('fail_start') and a[0]=='start': finish(error='injected start failure')
     if not c: finish(error='No such container')
     c['State']['Running'] = a[0] != 'stop'

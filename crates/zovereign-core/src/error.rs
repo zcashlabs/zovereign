@@ -6,6 +6,13 @@ use std::{error, fmt, io, string::FromUtf8Error};
 pub struct Error {
     source: anyhow::Error,
 }
+impl Error {
+    /// Whether the operation supplied its own message rather than propagating a system or library error.
+    pub fn has_operation_message(&self) -> bool {
+        self.source.is::<&'static str>() || self.source.is::<String>()
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.source, formatter)

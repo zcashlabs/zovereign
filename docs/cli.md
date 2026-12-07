@@ -149,6 +149,8 @@ volume. Restart repair requires confirmation and respects an intentional stop.
 recent ztreamer index corruption reports; it does not prove database integrity.
 Database rebuilds, data migration and destructive repair remain manual.
 
+For a failed command, follow the suggested action. Add `--verbose` to see the underlying error, or use `--json` in scripts. A raw system error points to `zovereign doctor` for the selected installation.
+
 ## VM and operating system support
 
 The code does not depend on a particular cloud provider. Run it inside a VM over

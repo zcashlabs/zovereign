@@ -23,6 +23,22 @@ impl Docker {
     pub fn context(&self) -> Option<&str> {
         self.context.as_deref()
     }
+    /// Read the selected daemon address from local Docker configuration, even if the daemon is offline.
+    pub fn endpoint(&self) -> Option<String> {
+        if self.context.is_none() && std::env::var_os("DOCKER_CONTEXT").is_none() {
+            if let Ok(host) = std::env::var("DOCKER_HOST") {
+                if !host.is_empty() {
+                    return Some(host);
+                }
+            }
+        }
+        let mut args = s(&["context", "inspect"]);
+        args.extend(self.context.iter().cloned());
+        self.json(&args).ok()?[0]["Endpoints"]["docker"]["Host"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
     pub(crate) fn command(&self, args: &[String]) -> Command {
         let mut c = Command::new(&self.executable);
         // Inspect errors are text; keep diagnostics independent of the host locale.
@@ -59,6 +75,27 @@ impl Docker {
         }
         Ok(String::from_utf8(out.stdout)?.trim().to_owned())
     }
+    /// Stream image download progress while preserving Docker's failure reason for the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Docker cannot start or the pull fails.
+    pub(crate) fn pull(&self, image: &str) -> Result<()> {
+        let out = self
+            .command(&s(&["pull", image]))
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(std::io::stderr()))
+            .stderr(Stdio::piped())
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "Docker pull failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
     /// Stream Docker progress and logs to stderr without buffering an unbounded stream.
     ///
     /// # Errors

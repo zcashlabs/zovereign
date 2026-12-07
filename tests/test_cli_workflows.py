@@ -26,6 +26,11 @@ class Workflows(unittest.TestCase):
         if ok:self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         else:self.assertNotEqual(r.returncode,0,r.stdout+r.stderr)
         return r
+    def human(self, *args, ok=True):
+        result = subprocess.run([str(BINARY), '--config-dir', str(self.root / 'config'), *args],
+                                env=self.env, stdin=subprocess.DEVNULL, text=True, capture_output=True)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result
     def state(self):return json.loads(self.path.read_text())
     def save(self,s):self.path.write_text(json.dumps(s))
     def fresh_setup(self):
@@ -368,6 +373,78 @@ class Workflows(unittest.TestCase):
         locales = self.state()['locales']
         self.assertTrue(locales)
         self.assertTrue(all(value == {'LANG': 'C', 'LC_ALL': 'C'} for value in locales), locales)
+
+    def test_missing_ztreamer_version_identifies_selected_profile_container(self):
+        state = self.state()
+        state['containers']['original']['Config']['Env'] = [
+            entry for entry in ENV if not entry.startswith('ZTREAMER_VERSION=')
+        ]
+        self.save(state)
+        output = self.human('status', ok=False).stderr
+        self.assertIn('ZTREAMER_VERSION', output)
+        self.assertIn('profile selects container zovereign', output)
+        self.assertIn('docker --context fake-vm ps -a', output)
+        self.assertEqual(json.loads(self.cli('status', ok=False).stdout)['error'],
+                         'Image is missing ZTREAMER_VERSION')
+        self.assertIn('Image is missing ZTREAMER_VERSION', self.human('--verbose', 'status', ok=False).stderr)
+
+    def test_local_and_remote_docker_diagnostics(self):
+        state = self.state()
+        state['info_error'] = 'Cannot connect to the Docker daemon: connection refused'
+        for endpoint, expected in [('unix:///tmp/test.sock', 'local Docker engine'),
+                                   ('ssh://user@node.example', 'selected Docker host')]:
+            with self.subTest(endpoint=endpoint):
+                state['socket'] = endpoint
+                self.save(state)
+                result = self.human('check', ok=False)
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn('connection refused', result.stderr)
+                self.assertIn('connection refused', self.human('--verbose','check',ok=False).stderr)
+                self.assertIn('connection refused', json.loads(self.cli('check',ok=False).stdout)['error'])
+
+    def test_unwrapped_os_error_offers_diagnosis_only_in_human_output(self):
+        lock = self.root / 'config/operation.lock'
+        lock.unlink()
+        lock.mkdir()  # Opening a directory for writing fails even when the suite runs as root.
+        normal = self.human('--context', 'fake-vm', 'start', ok=False)
+        verbose = self.human('--verbose', 'start', ok=False)
+        machine = self.cli('start', ok=False)
+        raw = json.loads(machine.stdout)['error']
+        self.assertIn('os error', raw)
+        self.assertEqual([normal.returncode, verbose.returncode, machine.returncode], [1, 1, 1])
+        self.assertEqual(verbose.stderr.strip(), 'Error: ' + raw)
+        self.assertIn(raw, normal.stderr)
+        self.assertIn('Run `zovereign doctor', normal.stderr)
+        self.assertIn('--config-dir', normal.stderr)
+        self.assertIn(str(self.root / 'config'), normal.stderr)
+        self.assertIn('--context fake-vm', normal.stderr)
+        self.assertNotIn('--verbose', normal.stderr)
+
+    def test_complete_errors_do_not_offer_empty_verbose_detail(self):
+        self.fresh_setup()
+        for args, ok in [(('status',), False),
+                         (('update', '--check', '--local-image', '--image', 'candidate'), False),
+                         (('update', '--check'), True)]:
+            with self.subTest(command=' '.join(args)):
+                result = self.human(*args, ok=ok)
+                output = result.stdout + result.stderr
+                self.assertIn("'zovereign up' to set up a node", output)
+                self.assertIn("'zovereign adopt --container NAME'", output)
+                self.assertNotIn('--verbose', output)
+                self.assertNotIn('Update check', output)
+                self.assertNotIn('zovereign doctor', output)
+
+    def test_disk_and_port_diagnostics(self):
+        self.fresh_setup()
+        state = self.state()
+        state['free_bytes'] = 50 * 1024**3
+        self.save(state)
+        args = ['setup','--local-image','--image','candidate','--yes']
+        self.assertIn('Volume zovereign-data has 50 GiB free', self.human(*args, ok=False).stderr)
+        state['free_bytes'] = 800 * 1024**3
+        state['start_error'] = 'failed to bind host port for 0.0.0.0:19067:172.17.0.2:9067/tcp: address already in use'
+        self.save(state)
+        self.assertIn('Host port 19067 is already in use', self.human(*args, ok=False).stderr)
 
     def test_unrelated_inspect_failures_never_trigger_setup(self):
         for message in ('Error response from daemon: Docker context test not found',
