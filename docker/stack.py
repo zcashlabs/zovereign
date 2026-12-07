@@ -3,7 +3,9 @@
 
 import fcntl
 import hashlib
+from http.client import HTTPException
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -160,6 +162,15 @@ def status(root):
     result = json.loads(path.read_text()) if path.is_file() else {
         "schema_version": 1, "phase": "unknown", "message": "No progress recorded yet"
     }
+    if result.get("phase") == "downloading":
+        # A stalled range leaves the last completed range on disk. Its speed is stale.
+        if time.time() - result.get("updated_at", 0) > 60:
+            result.pop("bytes_per_second", None)
+            result.pop("eta_seconds", None)
+    if result.get("phase") in ("starting", "syncing") and result.get("service") == "ztreamer":
+        index_height = ztreamer_index_height()
+        if index_height is not None:
+            result["wallet_server_height"] = index_height
     disk = shutil.disk_usage(root)
     result["storage"] = {"free_bytes": disk.free, "total_bytes": disk.total}
     try:
@@ -168,6 +179,41 @@ def status(root):
     except (OSError, ValueError, StackError) as error:
         result["node_error"] = str(error)
     return result
+
+
+def ztreamer_index_height():
+    """Read the local durable-index gauge; metrics are optional during startup."""
+    try:
+        with urlopen("http://127.0.0.1:9999/metrics", timeout=1) as response:
+            height = None
+            for line in response.read(1024 * 1024).splitlines():
+                # Match the complete metric name and skip quoted label values (including spaces
+                # and escaped quotes). An optional Prometheus sample timestamp follows the value.
+                sample = re.fullmatch(
+                    rb'ztreamer_index_durable_block_height(?:\{(?:[^"{}]|"(?:[^"\\]|\\.)*")*\})?'
+                    rb'[ \t]+([^ \t]+)(?:[ \t]+-?[0-9]+)?', line.strip())
+                if sample is None:
+                    continue
+                try:
+                    value = float(sample[1])
+                except ValueError:
+                    continue
+                if value.is_integer() and 0 <= value <= 0xffffffff:
+                    if height is not None and height != int(value):
+                        return None  # The additional series do not identify one index height.
+                    height = int(value)
+            return height
+    except (HTTPException, OSError, ValueError):
+        pass
+    return None
+
+
+def download_estimate(new_bytes, remaining_bytes, elapsed):
+    """Average verified throughput since this process started downloading."""
+    if elapsed < 1 or new_bytes <= 0 or remaining_bytes <= 0:
+        return {}
+    rate = new_bytes / elapsed
+    return {"bytes_per_second": max(1, round(rate)), "eta_seconds": math.ceil(remaining_bytes / rate)}
 
 
 def http_url(value):
@@ -247,6 +293,8 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
         stale.unlink()
     pending = []
     jobs = []
+    initial_offset = offset
+    started_at = time.monotonic()
     next_offset = offset
 
     def enqueue():
@@ -308,7 +356,8 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                     output.truncate(offset)
                     raise
                 offset = end + 1
-                progress("downloading", archive.name.split(".")[0], completed_bytes=offset, total_bytes=size)
+                estimate = download_estimate(offset - initial_offset, size - offset, time.monotonic() - started_at)
+                progress("downloading", archive.name.split(".")[0], completed_bytes=offset, total_bytes=size, **estimate)
                 log(f"{archive.name}: {offset:,}/{size:,} bytes ({offset * 100 // size}%)")
                 chunk.unlink(missing_ok=True)
                 headers.unlink(missing_ok=True)

@@ -8,6 +8,12 @@ The commands below cover operating an installed node.
 <a id="wallet-on-the-node-host"></a>
 <a id="connect-a-phone-wallet"></a>
 
+## Follow the first sync
+
+Run `zovereign status --watch` on the node host. A fresh snapshot download shows its size, average speed since this download started or resumed, and approximate time left for the download. Verification and database restoration follow. Zakura catches up to mainnet, then the Ztreamer wallet server catches up to Zakura. An index height appears when the runtime can measure it. The download estimate and index height require an image built with these progress fields.
+
+When the wallet endpoint can serve a recent compact block and the container is healthy, the watch prints **Ready** and suggests `zovereign connect`. Press Ctrl+C to close the watch.
+
 ## Connect a wallet
 
 From the node host, check `zovereign health` and look for `ready: true`. Choose

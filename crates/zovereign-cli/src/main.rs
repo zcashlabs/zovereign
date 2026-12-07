@@ -33,6 +33,8 @@ const DEFAULT_GRPC_PORT: u16 = 9067;
 const DEFAULT_P2P_PORT: u16 = 8233;
 const DEFAULT_LOCAL_IMAGE: bool = false;
 
+mod progress;
+
 #[derive(Parser)]
 #[command(
     name = "zovereign",
@@ -47,6 +49,9 @@ struct Cli {
     /// Emit JSON on stdout; progress and streamed logs use stderr.
     #[arg(long, global = true)]
     json: bool,
+    /// Include the underlying error or runtime diagnostic in human-readable output.
+    #[arg(long, global = true)]
+    verbose: bool,
     /// Control terminal color output (auto, always, never); ignored with --json.
     #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
     color: ColorChoice,
@@ -383,6 +388,16 @@ fn print_preflight(v: &Value, cli: &Cli, footer: PreflightFooter) -> Result<()> 
     Ok(())
 }
 
+impl Cli {
+    fn detail(&self) -> style::Detail {
+        if self.verbose {
+            style::Detail::Verbose
+        } else {
+            style::Detail::Summary
+        }
+    }
+}
+
 fn style_phase(phase: &str, style: Style) -> String {
     match phase {
         "ready" => style.ok_bold(phase),
@@ -456,58 +471,10 @@ fn style_object_value(key: &str, value: &Value, style: Style) -> String {
 }
 
 fn format_value(v: &Value, style: Style) -> String {
-    let mut out = String::new();
     if v.get("runtime").is_some() {
-        let runtime = &v["runtime"];
-        let phase = runtime["phase"].as_str().unwrap_or("unknown");
-        let state = v["state"].as_str().unwrap_or("unknown");
-        let _ = writeln!(
-            out,
-            "{} {} ({})",
-            style.bold("Zovereign:"),
-            style_phase(phase, style),
-            style_container_state(state, style),
-        );
-        if let Some(message) = runtime["message"].as_str() {
-            let _ = writeln!(out, "{message}");
-        }
-        if let (Some(done), Some(total)) = (
-            runtime["completed_bytes"].as_u64(),
-            runtime["total_bytes"].as_u64(),
-        ) {
-            let tenths = (u128::from(done) * 1_000 + u128::from(total.max(1)) / 2)
-                / u128::from(total.max(1));
-            let service = runtime["service"].as_str().unwrap_or("download");
-            let pct = format!("{}.{}%", tenths / 10, tenths % 10);
-            let _ = writeln!(
-                out,
-                "{}: {} — {} / {} GiB",
-                style.bold(service),
-                style.accent(pct),
-                gibibytes(done),
-                gibibytes(total)
-            );
-        }
-        if let Some(height) = runtime["node"]["blocks"].as_u64() {
-            let _ = writeln!(
-                out,
-                "{}: {height}; {}: {}",
-                style.bold("Node height"),
-                style.bold("estimated tip"),
-                runtime["node"]["estimatedheight"]
-            );
-        }
-        let health = v["health"].as_str().unwrap_or("unknown");
-        let container = v["container"].as_str().unwrap_or("unknown");
-        let _ = writeln!(
-            out,
-            "{}: {}; {}: {container}",
-            style.bold("Health"),
-            style_health(health, style),
-            style.bold("container"),
-        );
-        return out;
+        return progress::status(v, style, progress::ReadyHint::Show, style::Detail::Summary);
     }
+    let mut out = String::new();
     if let Some(object) = v.as_object() {
         for (key, value) in object {
             if !value.is_null() {
@@ -523,13 +490,16 @@ fn format_value(v: &Value, style: Style) -> String {
 }
 
 fn print_value(v: &Value, cli: &Cli) -> Result<()> {
+    print_report(v, cli, |style| format_value(v, style))
+}
+
+fn print_report(v: &Value, cli: &Cli, render: impl FnOnce(Style) -> String) -> Result<()> {
     let mut output = io::stdout().lock();
     if cli.json {
         writeln!(output, "{v}")?;
-        return Ok(());
+    } else {
+        output.write_all(render(Style::for_stdout(cli.color)).as_bytes())?;
     }
-    let style = Style::for_stdout(cli.color);
-    output.write_all(format_value(v, style).as_bytes())?;
     Ok(())
 }
 
@@ -742,6 +712,9 @@ fn runtime_hand_off(cli: &Cli, m: &Manager, exe: &std::path::Path, tag: &str) ->
     if cli.yes {
         args.push("--yes".into());
     }
+    if cli.verbose {
+        args.push("--verbose".into());
+    }
     args.extend(["update".into(), "--runtime-only".into()]);
     let output = if cli.json {
         self_update::Output::Json
@@ -820,13 +793,24 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
         }
         Commands::Start => m.start()?,
         Commands::Stop => m.stop()?,
-        Commands::Status { watch } => loop {
-            print_value(&m.status()?, cli)?;
-            if !watch {
-                return Ok(0);
+        Commands::Status { watch } => {
+            let mut hint = progress::ReadyHint::Show;
+            loop {
+                let v = m.status()?;
+                print_report(&v, cli, |style| {
+                    progress::status(&v, style, hint, cli.detail())
+                })?;
+                hint = if progress::wallet_ready(&v) {
+                    progress::ReadyHint::AlreadyShown
+                } else {
+                    progress::ReadyHint::Show
+                };
+                if !watch {
+                    return Ok(0);
+                }
+                thread::sleep(Duration::from_secs(5));
             }
-            thread::sleep(Duration::from_secs(5));
-        },
+        }
         Commands::Health => {
             let v = m.health()?;
             print_value(&v, cli)?;
@@ -1004,7 +988,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_preflight, format_value, PreflightFooter, Style};
+    use super::{format_preflight, format_value, progress, PreflightFooter, Style};
     use serde_json::json;
 
     #[test]
@@ -1172,16 +1156,34 @@ Preflight check: ✅ Ready
                 "node": {"blocks": 3_634_648, "estimatedheight": 3_634_650}
             }
         });
-        let plain_status = format_value(&status, Style::Plain);
+        let plain_status = progress::status(
+            &status,
+            Style::Plain,
+            progress::ReadyHint::Show,
+            super::style::Detail::Summary,
+        );
         assert_eq!(
             plain_status,
             "\
 Zovereign: ready (running)
-Node height: 3634648; estimated tip: 3634650
+Zakura: 3634648 of about 3634650 blocks (2 behind)
 Health: healthy; container: zovereign
+Ready. Run `zovereign connect` to connect your wallet.
 "
         );
-        let colored_status = format_value(&status, Style::Ansi);
+        let repeated = progress::status(
+            &status,
+            Style::Plain,
+            progress::ReadyHint::AlreadyShown,
+            super::style::Detail::Summary,
+        );
+        assert!(!repeated.contains("zovereign connect"));
+        let colored_status = progress::status(
+            &status,
+            Style::Ansi,
+            progress::ReadyHint::Show,
+            super::style::Detail::Summary,
+        );
         assert!(colored_status
             .contains("\x1b[1mZovereign:\x1b[0m \x1b[1;32mready\x1b[0m (\x1b[32mrunning\x1b[0m)"));
         assert!(colored_status.contains("\x1b[1mHealth\x1b[0m: \x1b[1;32mhealthy\x1b[0m"));

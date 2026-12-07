@@ -6,6 +6,12 @@ use std::{
     io::{self, IsTerminal},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Detail {
+    Summary,
+    Verbose,
+}
+
 /// When to emit ANSI color escape sequences in human-readable terminal output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum ColorChoice {
