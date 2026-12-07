@@ -1,4 +1,6 @@
 //! Terminal presentation and prompts for the shared Zovereign installation operations.
+mod diagnostics;
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -669,7 +671,7 @@ fn update(
         (UpdateScope::Cli, _) => json!({}),
         // Before setup, a stack update has only the CLI to update.
         (UpdateScope::Stack, _) if !configured => {
-            json!({"installation": "not set up; run 'zovereign up'"})
+            json!({"installation": "not set up; run 'zovereign up' to set up a node, or 'zovereign adopt --container NAME' to manage an existing one"})
         }
         (_, UpdateAction::Check) => m.updates(image, source)?,
         (_, UpdateAction::Apply) => {
@@ -1005,7 +1007,11 @@ fn main() {
                 println!("{}", json!({"error":format!("{e:#}")}));
             } else {
                 let style = Style::for_stderr(cli.color);
-                eprintln!("{} {e:#}", style.fail_bold("Error:"));
+                eprintln!(
+                    "{} {}",
+                    style.fail_bold("Error:"),
+                    diagnostics::human_error(&e, &cli)
+                );
             }
             std::process::exit(1);
         }

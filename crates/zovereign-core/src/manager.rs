@@ -102,7 +102,7 @@ impl Manager {
         Ok(self
             .store
             .load()?
-            .context("No managed installation. Run 'zovereign setup' or 'zovereign adopt'.")?)
+            .context("No managed installation. Run 'zovereign up' to set up a node, or 'zovereign adopt --container NAME' to manage an existing one.")?)
     }
     /// Read resource and identity information from the selected Docker engine.
     ///
@@ -185,34 +185,16 @@ impl Manager {
         if is_vm_backed_docker(os_name, kernel) {
             return None;
         }
-        if !self.uses_local_unix_socket() {
+        if !self
+            .docker
+            .endpoint()
+            .is_some_and(|host| host.starts_with("unix://"))
+        {
             return None;
         }
         let root_path = std::path::Path::new(root_dir);
         let volumes_path = root_path.join("volumes");
         query_path_disk_space(&volumes_path).or_else(|| query_path_disk_space(root_path))
-    }
-    fn uses_local_unix_socket(&self) -> bool {
-        if self.docker.context.is_none() {
-            if let Ok(host) = std::env::var("DOCKER_HOST") {
-                if !host.is_empty() {
-                    return host.starts_with("unix://");
-                }
-            }
-        }
-        let args = match &self.docker.context {
-            Some(ctx) => s(&["context", "inspect", ctx]),
-            None => s(&["context", "inspect"]),
-        };
-        self.docker
-            .json(&args)
-            .ok()
-            .and_then(|contexts| {
-                contexts[0]["Endpoints"]["docker"]["Host"]
-                    .as_str()
-                    .map(|host| host.starts_with("unix://"))
-            })
-            .unwrap_or(false)
     }
     /// Create and start the runtime after validating resources on the Docker host.
     /// Registry mode refreshes the reference; local mode requires a cached image.
@@ -259,7 +241,7 @@ impl Manager {
         }
 
         if source == ImageSource::Registry {
-            d.stream(&s(&["pull", image]))?;
+            d.pull(image)?;
         }
         let image_info = d
             .inspect("image", image)?
@@ -286,7 +268,11 @@ impl Manager {
         }
         // A conservative initial gate, not an exact estimate of future chain growth.
         if capacity["free_bytes"].as_u64().unwrap_or(0) < MIN_FREE_STORAGE_BYTES {
-            bail!("Setup needs at least {MIN_FREE_STORAGE_GIB} GiB free on the data volume; use a 1 TB SSD. Existing volume data was preserved.");
+            let available = capacity["free_bytes"].as_u64().map_or_else(
+                || "unknown free space".to_owned(),
+                |bytes| format!("{} GiB free", bytes / 1024_u64.pow(3)),
+            );
+            bail!("Setup needs at least {MIN_FREE_STORAGE_GIB} GiB free on the data volume. Volume {volume} has {available}. Expand the volume and rerun setup.");
         }
         let c = Config {
             schema_version: 1,
@@ -774,7 +760,7 @@ impl Manager {
         let c = self.config()?;
         let i = self.installation(&c)?;
         if source == ImageSource::Registry {
-            self.docker.stream(&s(&["pull", image]))?;
+            self.docker.pull(image)?;
         }
         let target = self
             .docker
@@ -803,7 +789,7 @@ impl Manager {
             bail!("Resolve the previous update first: rollback, or 'update --accept' after verifying health");
         }
         if source == ImageSource::Registry {
-            self.docker.stream(&s(&["pull", image]))?;
+            self.docker.pull(image)?;
         }
         let target = self
             .docker

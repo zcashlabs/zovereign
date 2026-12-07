@@ -173,6 +173,8 @@ zovereign health
 
 Review the confirmation before continuing. The repair takes the supervisor’s volume lock, moves the existing index to a unique backup directory, prints its path, and leaves the node stopped. Starting the node builds a fresh wallet index against the existing Zakura database. The old index remains available for inspection. Other database rebuilds and migrations require manual recovery.
 
+For a failed command, follow the suggested action. Add `--verbose` to see the underlying error, or use `--json` in scripts. A raw system error points to `zovereign doctor` for the selected installation.
+
 ## VM and operating system support
 
 The code does not depend on a particular cloud provider. Run it inside a VM over
