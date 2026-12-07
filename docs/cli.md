@@ -18,6 +18,10 @@ the instructions for a [bundled wallet on the node host](wallet.md#connect-and-c
 
 To inspect the published wallet port, run `zovereign --json connect` on the node host and read `HostPort` under `bindings`. Run wallet commands on the machine holding the keys.
 
+Run `zovereign connect </dev/null` for a noninteractive connection report. A single plaintext loopback binding shows a copyable URL and a command to test it on the Docker host. For TLS, use the hostname on the certificate.
+
+The human health report says **Ready** after the wallet probe succeeds. Scripts can check `zovereign --json health` for `"ready": true`.
+
 ### Wallet request limits
 
 The protected runtime configures `ztreamerd` with **32 concurrent gRPC streams per connection** (`--grpc-max-concurrent-streams`, via `ZOVEREIGN_MAX_ACTIVE_RPCS`) and at most **4 concurrent `GetBlockRange` streams** (`--max-concurrent-blockrange`, via `ZOVEREIGN_MAX_BLOCK_SCANS`). When the block-range scan limit is reached, `ztreamerd` rejects the excess stream with gRPC `UNAVAILABLE`. Retry after a delay. Other requests can still use the remaining capacity while the scan slots are busy. These limits apply to simultaneous work. Zovereign does not configure a requests-per-minute quota per IP or per user. The default wallet port is local to the Docker host; the private phone setup restricts access to the selected device. The separate Zakura JSON-RPC service listens on loopback inside the container.
@@ -147,7 +151,21 @@ Mutations acquire an exclusive file lock. The CLI never removes a database
 volume. Restart repair requires confirmation and respects an intentional stop.
 `doctor` surfaces low space, OOM, pending updates, unhealthy service checks and
 recent ztreamer index corruption reports; it does not prove database integrity.
-Database rebuilds, data migration and destructive repair remain manual.
+In human output, `health`, `doctor`, and `update` mark each observed check as passed (✅), failed (❌), pending (⚠️), or informational (ℹ️). A stopped node has no live wallet health measurement. For low disk space or an out-of-memory exit, `doctor` shows commands for the configured Docker context. Expand the affected disk or adjust the host/VM or container memory limit, then rerun the indicated check.
+
+### Recover a confirmed Ztreamer index error
+
+Use this procedure if the **wallet index** continues to report LMDB corruption. A generic database error can also come from Zakura and needs diagnosis first. Allow free space for a replacement wallet index while the old one stays on the data volume. Resolve an interrupted runtime update before starting.
+
+```sh
+zovereign stop
+zovereign repair --action rebuild-index
+zovereign start
+zovereign status --watch
+zovereign health
+```
+
+Review the confirmation before continuing. The repair takes the supervisor’s volume lock, moves the existing index to a unique backup directory, prints its path, and leaves the node stopped. Starting the node builds a fresh wallet index against the existing Zakura database. The old index remains available for inspection. Other database rebuilds and migrations require manual recovery.
 
 ## VM and operating system support
 

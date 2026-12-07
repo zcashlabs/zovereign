@@ -2,6 +2,7 @@
 use crate::{
     config::{valid_name, Config, Pending, Previous, StateStore, UpdateStage},
     docker::{s, Docker},
+    doctor::{corruption, ContainerChecks, Diagnosis},
 };
 use crate::{error::bail, Result};
 use anyhow::Context;
@@ -619,62 +620,135 @@ impl Manager {
     ///
     /// Returns an error if installation identity or required Docker observations cannot be read.
     pub fn doctor(&self) -> Result<Value> {
-        let c = self.config()?;
-        self.check_engine(&c)?;
-        let mut findings = Vec::new();
-        if c.pending.is_some() {
-            findings.push("Interrupted update: use repair --action rollback to restore the retained container".to_string());
-        }
-        if let Some(i) = self.docker.inspect("container", &c.container)? {
-            validate_installation(&i)?;
-            if i["State"]["OOMKilled"] == true {
-                findings.push("Out of memory: increase Docker/VM memory".into());
-            }
-            if !i["State"]["Error"].as_str().unwrap_or("").is_empty() {
-                findings.push(i["State"]["Error"].to_string());
-            }
-            if i["State"]["Health"]["Status"] == "unhealthy" {
-                findings.push(
-                    "Health checks failed: inspect logs and runtime progress before restarting"
-                        .into(),
-                );
-            }
-            if i["State"]["Running"] == true {
-                let disk = self.docker.json(&s(&[
-                    "exec",
-                    &c.container,
-                    "python3",
-                    "-c",
-                    CAPACITY_SCRIPT,
-                ]))?;
-                if disk["free_bytes"].as_u64().unwrap_or(0) < 20 * 1024_u64.pow(3) {
-                    findings.push("Less than 20 GiB free: expand the data disk".into());
-                }
-                let logs = self
-                    .docker
-                    .output(&s(&["logs", "--tail", "200", &c.container]))?;
-                if !logs.status.success() {
-                    bail!(
-                        "Docker logs failed: {}",
-                        String::from_utf8_lossy(&logs.stderr).trim()
-                    );
-                }
-                let stdout = String::from_utf8_lossy(&logs.stdout);
-                let stderr = String::from_utf8_lossy(&logs.stderr);
-                if ["CORRUPTION", "MDB_CORRUPTED", "MDB_PAGE_NOTFOUND"]
-                    .iter()
-                    .any(|needle| stdout.contains(needle) || stderr.contains(needle))
-                {
-                    findings.push("ztreamer reported an index corruption error; inspect container logs before rebuilding /data/ztreamer-index".into());
-                }
-            }
-        } else {
-            findings.push("Managed container is missing; retained update container may be recoverable with repair --action rollback".into());
-        }
-        Ok(
-            json!({"findings":findings,"pending":c.pending,"previous":c.previous,"data_preserved":true}),
-        )
+        Ok(self.diagnose()?.summary())
     }
+
+    /// Inspect the engine, managed container, mounted storage and recent logs without changing them.
+    ///
+    /// # Errors
+    /// Returns an error if identity or available Docker observations cannot be verified.
+    pub fn diagnose(&self) -> Result<Diagnosis> {
+        let config = self.config()?;
+        self.check_engine(&config)?;
+        let Some(i) = self.docker.inspect("container", &config.container)? else {
+            return Ok(Diagnosis {
+                config,
+                container: None,
+            });
+        };
+        if validate_installation(&i)? != config.volume {
+            bail!("Container volume differs from the managed installation");
+        }
+        let state = &i["State"];
+        let running = state["Running"] == true;
+        let free_bytes = if running {
+            let capacity = self.docker.json(&s(&[
+                "exec",
+                &config.container,
+                "python3",
+                "-c",
+                CAPACITY_SCRIPT,
+            ]))?;
+            capacity["free_bytes"].as_u64()
+        } else {
+            None
+        };
+        let logs = self
+            .docker
+            .output(&s(&["logs", "--tail", "200", &config.container]))?;
+        if !logs.status.success() {
+            bail!(
+                "Docker logs failed: {}",
+                String::from_utf8_lossy(&logs.stderr).trim()
+            );
+        }
+        let checks = ContainerChecks {
+            running,
+            free_bytes,
+            oom_killed: state["OOMKilled"] == true,
+            memory_limit: i["HostConfig"]["Memory"].as_u64().filter(|n| *n > 0),
+            error: state["Error"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            health: state["Health"]["Status"].as_str().map(str::to_owned),
+            corruption: corruption(&logs.stdout, &logs.stderr),
+        };
+        Ok(Diagnosis {
+            config,
+            container: Some(checks),
+        })
+    }
+
+    /// Preserve the stopped wallet index so the next explicit start can build a fresh one.
+    ///
+    /// # Errors
+    /// Refuses running or mismatched installations, pending updates, nested index mounts and busy volumes.
+    pub fn preserve_wallet_index(&self) -> Result<Value> {
+        let _lock = self.store.lock()?;
+        let c = self.config()?;
+        let container = self.installation(&c)?;
+        if c.pending.is_some() {
+            bail!("Resolve the interrupted update before repairing the wallet index");
+        }
+        if c.desired_running
+            || container["State"]["Running"] != false
+            || container["State"]["Status"] != "exited"
+        {
+            bail!("Run 'zovereign stop' and wait for the node to stop before repairing the wallet index");
+        }
+        let host = &container["HostConfig"];
+        let uses_subpath = host["Mounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|mount| {
+                mount["Target"] == "/data"
+                    && mount["VolumeOptions"]["Subpath"]
+                        .as_str()
+                        .is_some_and(|p| !p.is_empty())
+            });
+        if uses_subpath
+            || host["VolumesFrom"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+        {
+            bail!("The container uses a volume subpath or inherited mounts. Inspect its data layout before offline repair");
+        }
+        if container["Mounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|mount| {
+                mount["Destination"].as_str().is_some_and(|dst| {
+                    dst == "/data/.stack.lock"
+                        || std::path::Path::new(dst).starts_with("/data/ztreamer-index")
+                })
+            })
+        {
+            bail!("The wallet index or its lock has a separate mount. Inspect the volume layout before offline repair");
+        }
+        valid_name(&c.volume)?;
+        self.docker.json(&s(&[
+            "run",
+            "--rm",
+            "--pull",
+            "never",
+            "--network",
+            "none",
+            "--read-only",
+            "--user",
+            "10001:10001",
+            "--mount",
+            &format!("type=volume,src={},dst=/data,volume-nocopy", c.volume),
+            "--entrypoint",
+            "python3",
+            text(&container["Image"])?.as_str(),
+            "-c",
+            include_str!("preserve-index.py"),
+        ]))
+    }
+
     /// Restart a runtime that is intended to run and has no pending update.
     ///
     /// # Errors
@@ -962,10 +1036,19 @@ fn parse_wallet_limits(env: &std::collections::BTreeMap<String, String>) -> Resu
 }
 
 pub(crate) fn validate_installation(i: &Value) -> Result<String> {
+    // Docker runs the entrypoint followed by the command, so the runtime may appear in either.
     let entry = i["Config"]["Entrypoint"]
         .as_array()
         .context("Container has no entrypoint")?;
-    if !entry.iter().any(|x| x == "/opt/zovereign/stack.py") {
+    let cmd = i["Config"]["Cmd"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !entry
+        .iter()
+        .chain(cmd)
+        .any(|x| x == "/opt/zovereign/stack.py")
+    {
         bail!("Container is not the combined Zovereign runtime");
     }
     validate_supported_runtime(i)?;
@@ -1253,6 +1336,13 @@ mod tests {
         );
         let mut i = container();
         i["Config"]["Entrypoint"] = json!(["nginx"]);
+        assert!(validate_installation(&i).is_err());
+        // `docker run --entrypoint /usr/bin/tini IMAGE -- python3 /opt/zovereign/stack.py`
+        let mut i = container();
+        i["Config"]["Entrypoint"] = json!(["/usr/bin/tini"]);
+        i["Config"]["Cmd"] = json!(["--", "python3", "/opt/zovereign/stack.py"]);
+        assert_eq!(validate_installation(&i).unwrap(), "zovereign-data");
+        i["Config"]["Cmd"] = json!(["--", "sleep", "infinity"]);
         assert!(validate_installation(&i).is_err());
         let mut i = container();
         i["Mounts"] = json!([]);

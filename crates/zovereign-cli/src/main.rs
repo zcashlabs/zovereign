@@ -26,6 +26,8 @@ mod wallet;
 
 use style::{ColorChoice, Style};
 
+mod report;
+
 // Shared by Clap's explicit setup and the command-free first-run path.
 const DEFAULT_CONTAINER: &str = "zovereign";
 const DEFAULT_VOLUME: &str = "zovereign-data";
@@ -47,6 +49,9 @@ struct Cli {
     /// Emit JSON on stdout; progress and streamed logs use stderr.
     #[arg(long, global = true)]
     json: bool,
+    /// Include the underlying error or runtime diagnostic in human-readable output.
+    #[arg(long, global = true)]
+    verbose: bool,
     /// Control terminal color output (auto, always, never); ignored with --json.
     #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
     color: ColorChoice,
@@ -112,7 +117,7 @@ enum Commands {
     Doctor,
     /// Safe targeted recovery. Databases are never deleted by this command.
     Repair {
-        #[arg(long,value_parser=["restart","rollback"],default_value="restart")]
+        #[arg(long,value_parser=["restart","rollback","rebuild-index"],default_value="restart")]
         action: String,
     },
     /// Update the CLI and runtime, check for updates, or roll back or accept a runtime update.
@@ -160,6 +165,8 @@ enum Commands {
         no_update_check: bool,
     },
 }
+mod shell;
+
 fn confirm(message: &str, cli: &Cli) -> Result<()> {
     if cli.yes {
         return Ok(());
@@ -213,21 +220,21 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
         (false, false) => {
             let _ = writeln!(
                 out,
-                "  ❌ {docker_label}     {os} ({arch}) — {}",
+                "  ❌ {docker_label}     {os} ({arch}) - {}",
                 style.fail("Docker must run Linux containers; unsupported CPU architecture")
             );
         }
         (false, true) => {
             let _ = writeln!(
                 out,
-                "  ❌ {docker_label}     {os} ({arch}) — {}",
+                "  ❌ {docker_label}     {os} ({arch}) - {}",
                 style.fail("Docker must run Linux containers")
             );
         }
         (true, false) => {
             let _ = writeln!(
                 out,
-                "  ❌ {docker_label}     {os} ({arch}) — {}",
+                "  ❌ {docker_label}     {os} ({arch}) - {}",
                 style.fail(format!("Unsupported Docker CPU architecture: {arch}"))
             );
         }
@@ -242,14 +249,14 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
         Some(cpus) => {
             let _ = writeln!(
                 out,
-                "  ❌ {cpus_label}       {cpus} available {min_cpus} — {}",
+                "  ❌ {cpus_label}       {cpus} available {min_cpus} - {}",
                 style.fail(format!("Allocate at least {MIN_CPUS} CPUs to Docker"))
             );
         }
         None => {
             let _ = writeln!(
                 out,
-                "  ❌ {cpus_label}       unknown {min_cpus} — {}",
+                "  ❌ {cpus_label}       unknown {min_cpus} - {}",
                 style.fail(format!("Allocate at least {MIN_CPUS} CPUs to Docker"))
             );
         }
@@ -268,7 +275,7 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
         Some(bytes) => {
             let _ = writeln!(
                 out,
-                "  ❌ {mem_label}     {} GiB available {min_mem} — {}",
+                "  ❌ {mem_label}     {} GiB available {min_mem} - {}",
                 gibibytes(bytes),
                 style.fail(format!(
                     "Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)"
@@ -278,7 +285,7 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
         None => {
             let _ = writeln!(
                 out,
-                "  ❌ {mem_label}     unknown {min_mem} — {}",
+                "  ❌ {mem_label}     unknown {min_mem} - {}",
                 style.fail(format!(
                     "Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)"
                 ))
@@ -305,7 +312,7 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
             } else {
                 let _ = writeln!(
                     out,
-                    "  ❌ {storage_label}    {summary} {min_storage} — {}",
+                    "  ❌ {storage_label}    {summary} {min_storage} - {}",
                     style.fail(format!(
                         "Free up space on the Docker data volume (at least {MIN_FREE_STORAGE_GIB} GiB free required; 1 TB SSD recommended)"
                     ))
@@ -381,6 +388,16 @@ fn print_preflight(v: &Value, cli: &Cli, footer: PreflightFooter) -> Result<()> 
         output.write_all(format_preflight(v, footer, style).as_bytes())?;
     }
     Ok(())
+}
+
+impl Cli {
+    fn detail(&self) -> style::Detail {
+        if self.verbose {
+            style::Detail::Verbose
+        } else {
+            style::Detail::Summary
+        }
+    }
 }
 
 fn style_phase(phase: &str, style: Style) -> String {
@@ -523,13 +540,16 @@ fn format_value(v: &Value, style: Style) -> String {
 }
 
 fn print_value(v: &Value, cli: &Cli) -> Result<()> {
+    print_report(v, cli, |style| format_value(v, style))
+}
+
+fn print_report(v: &Value, cli: &Cli, render: impl FnOnce(Style) -> String) -> Result<()> {
     let mut output = io::stdout().lock();
     if cli.json {
         writeln!(output, "{v}")?;
-        return Ok(());
+    } else {
+        output.write_all(render(Style::for_stdout(cli.color)).as_bytes())?;
     }
-    let style = Style::for_stdout(cli.color);
-    output.write_all(format_value(v, style).as_bytes())?;
     Ok(())
 }
 
@@ -619,7 +639,8 @@ fn run(cli: &Cli) -> Result<i32> {
     }
     if let Some(Commands::Connect(options)) = &cli.command {
         if let Some(url) = &options.test {
-            print_value(&connect::test(url)?, cli)?;
+            let result = connect::test(url)?;
+            print_report(&result, cli, |style| report::connect(&result, style))?;
             return Ok(0);
         }
     }
@@ -727,7 +748,7 @@ fn update(
             object.extend(fields);
         }
     }
-    print_value(&v, cli)?;
+    print_report(&v, cli, |style| report::update(&v, style))?;
     Ok(0)
 }
 /// Let the newly installed CLI update the runtime, since it may support newer runtimes.
@@ -741,6 +762,9 @@ fn runtime_hand_off(cli: &Cli, m: &Manager, exe: &std::path::Path, tag: &str) ->
     }
     if cli.yes {
         args.push("--yes".into());
+    }
+    if cli.verbose {
+        args.push("--verbose".into());
     }
     args.extend(["update".into(), "--runtime-only".into()]);
     let output = if cli.json {
@@ -829,11 +853,17 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
         },
         Commands::Health => {
             let v = m.health()?;
-            print_value(&v, cli)?;
+            print_report(&v, cli, |style| {
+                let status = (v["ready"] == false && v["reason"].is_null())
+                    .then(|| m.status().ok())
+                    .flatten();
+                report::health(&v, status.as_ref(), style, cli.detail())
+            })?;
             return Ok(if v["ready"] == true { 0 } else { 1 });
         }
         Commands::Stats { watch } => loop {
-            print_value(&m.stats()?, cli)?;
+            let stats = m.stats()?;
+            print_report(&stats, cli, |style| report::stats(&stats, style))?;
             if !watch {
                 return Ok(0);
             }
@@ -851,16 +881,27 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
             return Ok(0);
         }
         Commands::Connect(options) => connect::run(m, options, cli)?,
-        Commands::Doctor => m.doctor()?,
+        Commands::Doctor => {
+            let diagnosis = m.diagnose()?;
+            print_report(&diagnosis.summary(), cli, |style| {
+                report::doctor(&diagnosis, style, cli.detail(), cli.config_dir.as_deref())
+            })?;
+            return Ok(0);
+        }
         Commands::Repair { action } => {
-            confirm(
-                "Apply this recovery action? Databases and volumes will be retained.",
-                cli,
-            )?;
-            if action == "rollback" {
-                m.rollback()?
+            if action == "rebuild-index" {
+                confirm("Move the stopped Ztreamer index to a backup on the data volume? The next start will download a fresh wallet index.", cli)?;
+                m.preserve_wallet_index()?
             } else {
-                m.restart()?
+                confirm(
+                    "Apply this recovery action? Databases and volumes will be retained.",
+                    cli,
+                )?;
+                if action == "rollback" {
+                    m.rollback()?
+                } else {
+                    m.restart()?
+                }
             }
         }
         Commands::Update {
@@ -978,7 +1019,11 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
             thread::sleep(Duration::from_secs((*interval).max(10)));
         },
     };
-    print_value(&v, cli)?;
+    print_report(&v, cli, |style| match command {
+        Commands::Connect(_) => report::connect(&v, style),
+        Commands::Update { .. } => report::update(&v, style),
+        _ => format_value(&v, style),
+    })?;
     Ok(0)
 }
 fn main() {
@@ -1097,12 +1142,12 @@ Preflight check: ✅ Ready
 
         let rendered = format_preflight(&report, PreflightFooter::ShowNextStep, Style::Plain);
         assert!(rendered.starts_with("Preflight check: ❌ Not ready\n\n"));
-        assert!(rendered.contains("  ❌ Docker     windows (riscv64) — Docker must run Linux containers; unsupported CPU architecture\n"));
+        assert!(rendered.contains("  ❌ Docker     windows (riscv64) - Docker must run Linux containers; unsupported CPU architecture\n"));
         assert!(rendered.contains(
-            "  ❌ CPUs       2 available (min 4) — Allocate at least 4 CPUs to Docker\n"
+            "  ❌ CPUs       2 available (min 4) - Allocate at least 4 CPUs to Docker\n"
         ));
-        assert!(rendered.contains("  ❌ Memory     8.00 GiB available (min 15 GiB) — Allocate 16 GiB RAM to Docker (at least 15 GiB usable)\n"));
-        assert!(rendered.contains("  ❌ Storage    420.00 GiB free of 500.00 GiB (min 700 GiB) — Free up space on the Docker data volume (at least 700 GiB free required; 1 TB SSD recommended)\n"));
+        assert!(rendered.contains("  ❌ Memory     8.00 GiB available (min 15 GiB) - Allocate 16 GiB RAM to Docker (at least 15 GiB usable)\n"));
+        assert!(rendered.contains("  ❌ Storage    420.00 GiB free of 500.00 GiB (min 700 GiB) - Free up space on the Docker data volume (at least 700 GiB free required; 1 TB SSD recommended)\n"));
         assert!(rendered.contains("  ❌ Issue      Custom extra issue\n"));
         assert!(rendered.contains(
             "  ⚠️  Warning    The vfs storage driver can use substantial extra disk space\n"

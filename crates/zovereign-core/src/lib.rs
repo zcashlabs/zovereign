@@ -5,6 +5,7 @@ pub use error::{Error, Result};
 
 pub mod config;
 pub mod docker;
+pub mod doctor;
 pub mod manager;
 pub mod startup;
 pub use config::{Config, StateStore};

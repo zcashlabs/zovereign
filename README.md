@@ -93,7 +93,7 @@ your container’s name. Then check readiness.
 zovereign health
 ```
 
-Look for **`ready: true`**. Your node has served a recent Zcash block to a wallet client.
+Look for **Ready**. Your node has served a recent Zcash block to a wallet client.
 
 You can test the CLI locally with small Docker containers. On any supported
 host that meets the requirements above, you can also verify mainnet sync and

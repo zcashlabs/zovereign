@@ -175,6 +175,40 @@ class DockerIntegration(unittest.TestCase):
         data_mount = next(m for m in self.inspect()["Mounts"] if m["Destination"] == "/data")
         self.assertEqual(data_mount["Name"], self.volume)
 
+    def test_rebuild_index_preserves_existing_files_and_requires_stopped_unlocked_volume(self):
+        repair = ('repair', '--action', 'rebuild-index', '--yes')
+        self.cli(*repair, ok=False)
+        # Populate only this test's volume with the same service ownership as the runtime.
+        self.docker('exec', self.name, 'sh', '-ec',
+                    'mkdir /data/ztreamer-index /data/zakura; echo original >/data/ztreamer-index/fixture; '
+                    'echo archive >/data/zakura/fixture; touch /data/.stack.lock; chown 10001:10001 /data /data/.stack.lock')
+        self.cli('stop')
+        helper = self.name + '-lock'
+        image = self.original['Image']
+        self.docker('run','-d','--name',helper,'--label', f'{RUN_LABEL}={self.run_id}',
+                    '--network','none','--volumes-from',self.name,'--entrypoint','python3',image,'-c',
+                    "import fcntl,time; f=open('/data/.stack.lock','r+'); fcntl.flock(f,fcntl.LOCK_EX); print('locked',flush=True); time.sleep(60)")
+        try:
+            for _ in range(40):
+                if 'locked' in self.docker('logs',helper).stdout:
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail('Lock fixture did not acquire the supervisor lock')
+            self.assertIn('Another node', self.cli(*repair, ok=False).stdout)
+        finally:
+            self.docker('rm','-f',helper)
+        saved = json.loads(self.cli(*repair).stdout)['preserved_index']
+        self.assertTrue(saved.startswith('/data/ztreamer-index-backup-'))
+        self.assertFalse(self.config()['desired_running'])
+        self.assertFalse(self.inspect()['State']['Running'])
+        self.cli(*repair, ok=False)
+        self.cli('start')
+        self.wait_ready()
+        self.assertEqual(self.docker('exec',self.name,'cat',saved+'/fixture').stdout.strip(), 'original')
+        self.assertEqual(self.docker('exec',self.name,'cat','/data/zakura/fixture').stdout.strip(), 'archive')
+        self.assert_persistent_identity('v1')
+
     def test_adoption_setup_and_daily_observations(self):
         current = self.inspect()
         for key in ("Id", "Config", "HostConfig"):
