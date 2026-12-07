@@ -16,7 +16,7 @@ pub(super) fn wallet_ready(v: &Value) -> bool {
     v["state"] == "running" && v["health"] == "healthy" && v["runtime"]["phase"] == "ready"
 }
 
-fn stage(runtime: &Value) -> &str {
+pub(super) fn stage(runtime: &Value) -> &str {
     match (runtime["phase"].as_str(), runtime["service"].as_str()) {
         (Some("initializing"), _) => "Preparing the node",
         (Some("checking_database"), _) => "Checking existing node data",
@@ -58,62 +58,15 @@ pub(super) fn status(v: &Value, style: Style, hint: ReadyHint, detail: Detail) -
         style.bold("Zovereign:"),
         style_container_state(state, style)
     );
-    if let (Some(done), Some(total)) = (
-        runtime["completed_bytes"].as_u64(),
-        runtime["total_bytes"].as_u64().filter(|v| *v > 0),
-    ) {
-        let tenths = (u128::from(done) * 1000 + u128::from(total) / 2) / u128::from(total);
-        let _ = write!(
-            out,
-            "Snapshot: {}.{}% - {} / {} GiB",
-            tenths / 10,
-            tenths % 10,
-            gibibytes(done),
-            gibibytes(total)
-        );
-        if let (Some(rate), Some(seconds)) = (
-            runtime["bytes_per_second"].as_u64(),
-            runtime["eta_seconds"].as_u64(),
-        ) {
-            let speed = if rate < 1024 * 1024 {
-                format!("{} KiB/s", rate.div_ceil(1024))
-            } else {
-                format!(
-                    "{}.{} MiB/s",
-                    rate / (1024 * 1024),
-                    (rate % (1024 * 1024)) * 10 / (1024 * 1024)
-                )
-            };
-            let _ = write!(
-                out,
-                " · {speed} · about {} left to download",
-                duration(seconds)
-            );
-        }
-        out.push('\n');
-    }
-    let node_height = runtime["node"]["blocks"].as_u64();
-    if let Some(height) = node_height {
-        if let Some(tip) = runtime["node"]["estimatedheight"].as_u64() {
-            let _ = writeln!(
-                out,
-                "Zakura: {height} of about {tip} blocks ({} behind)",
-                tip.saturating_sub(height)
-            );
-        } else {
-            let _ = writeln!(out, "Zakura: block {height}");
-        }
-    }
-    if let Some(indexed) = runtime["wallet_server_height"].as_u64() {
-        let _ = write!(out, "Ztreamer: indexed through block {indexed}");
-        if let Some(node) = node_height {
-            let _ = write!(
-                out,
-                " ({} blocks behind Zakura)",
-                node.saturating_sub(indexed)
-            );
-        }
-        out.push('\n');
+    for line in [
+        snapshot_line(runtime).map(|s| format!("Snapshot: {s}")),
+        zakura_line(runtime).map(|s| format!("Zakura: {s}")),
+        ztreamer_line(runtime).map(|s| format!("Ztreamer: {s}")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = writeln!(out, "{line}");
     }
     let health = v["health"].as_str().unwrap_or("unknown");
     let _ = writeln!(
@@ -141,6 +94,62 @@ pub(super) fn status(v: &Value, style: Style, hint: ReadyHint, detail: Detail) -
         let _ = writeln!(out, "{LOGS}");
     }
     out
+}
+
+/// Download progress, with speed and time left once the runtime has measured them.
+pub(super) fn snapshot_line(runtime: &Value) -> Option<String> {
+    let done = runtime["completed_bytes"].as_u64()?;
+    let total = runtime["total_bytes"].as_u64().filter(|v| *v > 0)?;
+    let tenths = (u128::from(done) * 1000 + u128::from(total) / 2) / u128::from(total);
+    let mut line = format!(
+        "{}.{}% - {} / {} GiB",
+        tenths / 10,
+        tenths % 10,
+        gibibytes(done),
+        gibibytes(total)
+    );
+    if let (Some(rate), Some(seconds)) = (
+        runtime["bytes_per_second"].as_u64(),
+        runtime["eta_seconds"].as_u64(),
+    ) {
+        let speed = if rate < 1024 * 1024 {
+            format!("{} KiB/s", rate.div_ceil(1024))
+        } else {
+            format!(
+                "{}.{} MiB/s",
+                rate / (1024 * 1024),
+                (rate % (1024 * 1024)) * 10 / (1024 * 1024)
+            )
+        };
+        let _ = write!(
+            line,
+            " · {speed} · about {} left to download",
+            duration(seconds)
+        );
+    }
+    Some(line)
+}
+
+pub(super) fn zakura_line(runtime: &Value) -> Option<String> {
+    let height = runtime["node"]["blocks"].as_u64()?;
+    Some(match runtime["node"]["estimatedheight"].as_u64() {
+        Some(tip) => format!(
+            "{height} of about {tip} blocks ({} behind)",
+            tip.saturating_sub(height)
+        ),
+        None => format!("block {height}"),
+    })
+}
+
+pub(super) fn ztreamer_line(runtime: &Value) -> Option<String> {
+    let indexed = runtime["wallet_server_height"].as_u64()?;
+    Some(match runtime["node"]["blocks"].as_u64() {
+        Some(node) => format!(
+            "indexed through block {indexed} ({} blocks behind Zakura)",
+            node.saturating_sub(indexed)
+        ),
+        None => format!("indexed through block {indexed}"),
+    })
 }
 
 fn duration(seconds: u64) -> String {

@@ -585,6 +585,19 @@ fn check_release(m: &Manager) -> Result<()> {
         &json!({"checked_at":epoch(),"tag":tag,"image":format!("ghcr.io/zcashlabs/zovereign:{tag}"),"available":comparable && current!=target,"comparison_known":comparable,"url":r["html_url"]}),
     )?)
 }
+/// The home screen for an installed node. JSON keeps every status field and adds `overview`.
+fn overview(cli: &Cli, m: &Manager) -> Result<i32> {
+    let status = m.status()?;
+    let connect = m.connect().ok();
+    let release = std::fs::read(m.store().root().join("release.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let view = report::Overview::new(&status, connect.as_ref(), release.as_ref(), epoch());
+    let mut v = status.clone();
+    v["overview"] = view.summary();
+    print_report(&v, cli, |style| view.render(style, cli.detail()))?;
+    Ok(0)
+}
 fn run(cli: &Cli) -> Result<i32> {
     if cli.command.is_some() && (cli.health || cli.stats || cli.update) {
         bail!("Use a command or a --health/--stats/--update alias, not both");
@@ -625,7 +638,7 @@ fn run(cli: &Cli) -> Result<i32> {
             Some(command) => return dispatch(cli, &m, command),
             None => {
                 if m.store().load()?.is_some() {
-                    Commands::Status { watch: false }
+                    return overview(cli, &m);
                 } else {
                     Commands::Setup {
                         image: DEFAULT_IMAGE.into(),

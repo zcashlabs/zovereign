@@ -84,7 +84,15 @@ For a new installation, run `./target/debug/zovereign setup`. To manage a
 compatible container you already run with Docker or Compose, use
 `./target/debug/zovereign adopt --container zovereign`, substituting its name.
 
-With no command, the CLI shows status if configured, or starts guided setup.
+Run `zovereign` for a one-screen overview of an installed node. It shows node
+and wallet readiness, disk used and free on the filesystem mounted at `/data`,
+the published wallet endpoint, the background monitor’s latest release check,
+and one suggested next command. Older runtime images may report only free and
+total space. The overview reads the cached release check. Use
+`zovereign update --check` to check for updates now.
+
+On a new machine, running `zovereign` starts guided setup. For scripts,
+`zovereign --json` returns the installed node’s status plus an `overview` object.
 Use `--yes` for unattended setup/adoption. Setup checks engine OS, native CPU
 architecture, Docker's usable CPU/RAM, CPU instructions inside the Docker VM,
 and free space on the actual named volume. It currently requires 4 CPUs,
