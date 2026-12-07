@@ -26,6 +26,11 @@ class Workflows(unittest.TestCase):
         if ok:self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         else:self.assertNotEqual(r.returncode,0,r.stdout+r.stderr)
         return r
+    def human(self, *args, ok=True):
+        result = subprocess.run([str(BINARY), '--config-dir', str(self.root / 'config'), *args],
+                                env=self.env, stdin=subprocess.DEVNULL, text=True, capture_output=True)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result
     def state(self):return json.loads(self.path.read_text())
     def save(self,s):self.path.write_text(json.dumps(s))
     def fresh_setup(self):
@@ -459,6 +464,26 @@ class Workflows(unittest.TestCase):
         self.assertEqual(setup_run.returncode, 0, setup_run.stdout + setup_run.stderr)
         self.assertIn('Preflight check: ✅ Ready', setup_run.stdout)
         self.assertNotIn("Next: run 'zovereign up'", setup_run.stdout)
+
+    def test_first_sync_stages_and_wallet_readiness(self):
+        state = self.state()
+        for runtime, expected in [
+            ({'phase': 'checking_database'}, 'Checking existing node data'),
+            ({'phase': 'downloading', 'completed_bytes': 1024, 'total_bytes': 2048,
+              'bytes_per_second': 1024, 'eta_seconds': 1}, '1 KiB/s · about 1 s left to download'),
+            ({'phase': 'verifying'}, 'Verifying the snapshot checksum'),
+            ({'phase': 'restoring'}, 'Restoring the snapshot database'),
+            ({'phase': 'syncing', 'service': 'ztreamer', 'node': {'blocks': 500, 'estimatedheight': 501},
+              'wallet_server_height': 470}, '30 blocks behind Zakura'),
+            ({'phase': 'ready', 'compact_block_height': 499}, 'Run `zovereign connect`')]:
+            with self.subTest(phase=runtime['phase']):
+                state['runtime'] = runtime
+                self.save(state)
+                self.assertIn(expected, self.human('status').stdout)
+                self.assertEqual(json.loads(self.cli('status').stdout)['runtime'], runtime)
+        state['containers']['original']['State']['Health']['Status'] = 'starting'
+        self.save(state)
+        self.assertNotIn('Run `zovereign connect`', self.human('status').stdout)
 
     @unittest.skipUnless(os.uname().sysname == 'Linux', 'local DockerRootDir disk check runs on Linux')
     def test_check_reports_local_linux_storage_and_skips_vm_or_remote_engines(self):

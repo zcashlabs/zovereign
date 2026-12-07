@@ -60,4 +60,37 @@ class ProgressTests(unittest.TestCase):
         self.assertNotIn('total_bytes', result)
         self.assertEqual(result['phase'], 'ready')
 
+    def test_download_estimate_resumes_from_this_run_and_expires_on_stall(self):
+        self.assertEqual(stack.download_estimate(0, 100, 10), {})
+        self.assertEqual(stack.download_estimate(100, 20, 0.2), {})
+        self.assertEqual(stack.download_estimate(100, 0, 5), {})
+        estimate = stack.download_estimate(100, 21, 10)
+        self.assertEqual(estimate, {'bytes_per_second': 10, 'eta_seconds': 3})
+        with patch.object(stack.time, 'time', return_value=100):
+            stack.progress('downloading', 'zakura', completed_bytes=9100, total_bytes=9121, **estimate)
+        with patch.object(stack, 'blockchain_info', side_effect=OSError()), patch.object(stack.time, 'time', return_value=161):
+            stalled = stack.status(self.root)
+        self.assertNotIn('eta_seconds', stalled)
+        self.assertNotIn('bytes_per_second', stalled)
+        self.assertEqual(stalled['completed_bytes'], 9100)
+
+    def test_optional_ztreamer_metric_does_not_decide_readiness(self):
+        from io import BytesIO
+        stack.progress('syncing', 'ztreamer')
+        for body, expected in [
+                (b'# HELP ztreamer_index_durable_block_height test\nztreamer_index_durable_block_height 124\n', 124),
+                (b'ztreamer_index_durable_block_height{network="main net",shard="a"} 125 1234567\n', 125),
+                (br'ztreamer_index_durable_block_height{source="a } b\"c"} 126', 126),
+                (b'ztreamer_index_durable_block_height_extra{network="main"} 900\n', None),
+                (b'ztreamer_index_durable_block_height{peer="a"} NaN\nztreamer_index_durable_block_height{peer="b"} 125\n', 125),
+                (b'ztreamer_index_durable_block_height{peer="a"} 125\nztreamer_index_durable_block_height{peer="b"} 126\n', None),
+                (b'ztreamer_index_durable_block_height NaN\n', None), (b'', None)]:
+            with self.subTest(body=body), patch.object(stack, 'urlopen', return_value=BytesIO(body)), patch.object(stack, 'blockchain_info', return_value={'blocks': 200}):
+                report = stack.status(self.root)
+                self.assertEqual(report.get('wallet_server_height'), expected)
+                self.assertEqual(report['phase'], 'syncing')
+        with patch.object(stack, 'urlopen', side_effect=OSError('not listening')):
+            self.assertIsNone(stack.ztreamer_index_height())
+
+
 if __name__ == '__main__': unittest.main()

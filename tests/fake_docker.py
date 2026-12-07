@@ -19,6 +19,7 @@ def finish(value=None, error=None):
     raise SystemExit(0)
 def find(name):
     return next((c for c in s['containers'].values() if c['Id'] == name or c['Name'].lstrip('/') == name), None)
+if a[0] == 'exec' and 'stack.status(' in a[-1] and 'runtime' in s: finish(s['runtime'])
 if a == ['context','show']: finish('fake-vm')
 if a[:2] == ['context', 'inspect']:
     finish([{'Endpoints': {'docker': {'Host': s.get('socket', 'unix:///var/run/docker.sock')}}}])

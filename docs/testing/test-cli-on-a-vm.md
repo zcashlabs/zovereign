@@ -92,6 +92,18 @@ cargo build --locked
 ./target/debug/zovereign --help
 ```
 
+### Verify the CLI output before a mainnet download
+
+From the checkout, run the same commands on macOS or Linux. These tests use local fixtures and do not start a mainnet node.
+
+```sh
+cargo build --locked --bin zovereign
+python3 tests/test_cli_progress.py -v
+python3 tests/test_cli_workflows.py -v
+```
+
+The progress tests cover a resumed download, a stale estimate, and Ztreamer index reporting. The CLI workflow tests check the stage names and readiness prompt.
+
 ## A. Test CLI workflows with real Docker
 
 From the `source` directory, run the fast tests, then the opt-in suite that
@@ -191,7 +203,7 @@ zv setup --local-image --image "$image" --container "$node" --volume "$volume" \
 zv status --watch
 ```
 
-Wait for **ready / healthy**, then press Ctrl+C to leave the viewer. During
+Wait for **Ready** and the wallet connection hint, then press Ctrl+C to leave the viewer. Check the download estimate while bytes are arriving, then watch the Zakura and Ztreamer stages. An existing synced volume can skip these stages. During
 download, verification, restoration and catch-up, `zv logs --tail 50` shows
 what the runtime is doing. Look for `Selected Zakura mainnet archive at height`
 in the bootstrap logs. Setup picks the snapshot with the most blocks that your
