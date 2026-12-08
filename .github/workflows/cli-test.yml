@@ -1,7 +1,7 @@
 name: Test and package CLI
 on:
   pull_request:
-    paths: ['Cargo.toml', 'Cargo.lock', 'clippy.toml', 'crates/**', 'wallet-helper/**', 'tests/wallet_*.py', 'tests/wallet_*.mjs', 'scripts/test-wallet-payments.sh', 'scripts/build-wallet-helper.sh', 'tests/test_cli*', 'tests/connect-fixture.mjs', 'tests/cli_test_support.py', 'tests/fake_docker.py', 'tests/docker_fixture/**', 'docker/stack.py', 'Dockerfile', 'scripts/install-cli.sh', '.github/workflows/cli-test.yml', '.github/workflows/release.yml']
+    paths: ['Cargo.toml', 'Cargo.lock', 'clippy.toml', 'crates/**', 'tests/test_cli*', 'tests/connect-fixture.mjs', 'tests/cli_test_support.py', 'tests/fake_docker.py', 'tests/docker_fixture/**', 'docker/stack.py', 'Dockerfile', 'scripts/install-cli.sh', '.github/workflows/cli-test.yml', '.github/workflows/release.yml']
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -83,63 +83,6 @@ jobs:
         with:
           name: zovereign-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/zovereign
-  wallet:
-    name: Package and reopen encrypted wallet (${{ matrix.platform }})
-    strategy:
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            platform: linux-amd64
-          - runner: ubuntu-24.04-arm
-            platform: linux-arm64
-          - runner: macos-15
-            platform: darwin-arm64
-          - runner: macos-15-intel
-            platform: darwin-amd64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.23.4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --locked --bin zovereign
-      - name: Build and exercise the exact optional bundle
-        env:
-          VERSION: ${{ inputs.version || 'dev' }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          set -euo pipefail
-          sh scripts/build-wallet-helper.sh "$PLATFORM" "$VERSION" "$RUNNER_TEMP/assets"
-          mkdir "$RUNNER_TEMP/wallet"
-          tar -xzf "$RUNNER_TEMP/assets/zovereign-wallet-$VERSION-$PLATFORM.tar.gz" -C "$RUNNER_TEMP/wallet"
-          export ZOVEREIGN_TEST_WALLET_BUNDLE="$RUNNER_TEMP/wallet"
-          python3 tests/wallet_helper_linux.py -v
-          # Exercise the source CLI against these same bytes under its explicit development version.
-          cp -a "$RUNNER_TEMP/wallet" "$RUNNER_TEMP/dev-wallet"
-          printf 'dev\n' > "$RUNNER_TEMP/dev-wallet/VERSION"
-          ZOVEREIGN_DEV_WALLET_BUNDLE="$RUNNER_TEMP/dev-wallet" python3 tests/wallet_cli_linux.py -v
-      - name: Exercise funded payments and interrupted submissions on Regtest
-        env:
-          ZOVEREIGN_TEST_WALLET_BUNDLE: ${{ runner.temp }}/wallet
-        run: sh scripts/test-wallet-payments.sh
-      - name: Check wallet upgrade and failed reopen
-        run: |
-          for version in 0.0.1 0.0.2; do
-            ZOVEREIGN_RELEASE_VERSION="$version" cargo build --locked --bin zovereign
-            cp target/debug/zovereign "$RUNNER_TEMP/wallet-cli-$version"
-          done
-          ZOVEREIGN_TEST_WALLET_BUNDLE="$RUNNER_TEMP/wallet" \
-          ZOVEREIGN_TEST_WALLET_PREVIOUS="$RUNNER_TEMP/wallet-cli-0.0.1" \
-          ZOVEREIGN_TEST_WALLET_NEXT="$RUNNER_TEMP/wallet-cli-0.0.2" \
-            python3 tests/wallet_cli_linux.py WalletCLI.test_upgrade_reopens_private_copy -v
-      - uses: actions/upload-artifact@v4
-        if: inputs.version != ''
-        with:
-          name: zovereign-wallet-${{ matrix.platform }}
-          path: ${{ runner.temp }}/assets/*.tar.gz
-
   docker-integration:
     name: Real Docker CLI (${{ matrix.runner }})
     strategy:

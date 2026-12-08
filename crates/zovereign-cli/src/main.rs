@@ -24,7 +24,6 @@ use zovereign_core::{
 mod connect;
 mod self_update;
 mod style;
-mod wallet;
 
 use style::{ColorChoice, Style};
 
@@ -73,8 +72,12 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Commands {
-    /// Create or inspect a private local wallet (macOS or Linux).
-    Wallet(wallet::Wallet),
+    /// Forward wallet commands to a separately installed zcash-wallet-cli.
+    #[command(disable_help_flag = true)]
+    Wallet {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
     /// Install and start the node and ztreamer; downloads begin after checks.
     #[command(visible_alias = "up")]
     Setup {
@@ -602,9 +605,17 @@ fn run(cli: &Cli) -> Result<i32> {
     if cli.command.is_some() && (cli.health || cli.stats || cli.update) {
         bail!("Use a command or a --health/--stats/--update alias, not both");
     }
-    if let Some(Commands::Wallet(command)) = &cli.command {
-        print_value(&wallet::run(command)?, cli)?;
-        return Ok(0);
+    if let Some(Commands::Wallet { args }) = &cli.command {
+        use std::os::unix::process::CommandExt;
+        let mut wallet = std::process::Command::new("zcash-wallet-cli");
+        if cli.json {
+            wallet.arg("--json");
+        }
+        if cli.yes {
+            wallet.arg("--yes");
+        }
+        return Err(wallet.args(args).exec())
+            .context("Install zcash-wallet-cli to use wallet commands");
     }
     if let Some(Commands::Connect(options)) = &cli.command {
         if let Some(url) = &options.test {
@@ -755,7 +766,7 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
         release_notice(m, cli).ok();
     }
     let v = match command {
-        Commands::Wallet(command) => wallet::run(command)?,
+        Commands::Wallet { .. } => unreachable!("wallet dispatched before node management"),
         Commands::Check => {
             let checks = m.preflight()?;
             print_preflight(&checks, cli, PreflightFooter::ShowNextStep)?;
