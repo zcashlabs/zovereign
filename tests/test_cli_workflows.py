@@ -202,6 +202,44 @@ class Workflows(unittest.TestCase):
         self.assertIn(str(missing), report['status']['error'])
         self.assertIn('os error 2', report['status']['error'])
 
+    def test_bare_command_is_an_overview_with_one_next_step(self):
+        gib = 1024**3
+        state = self.state()
+        state['runtime'] = {'phase': 'ready', 'compact_block_height': 499,
+                            'node': {'blocks': 500, 'estimatedheight': 501},
+                            'storage': {'used_bytes': 400 * gib, 'free_bytes': 488 * gib, 'total_bytes': 900 * gib}}
+        self.save(state)
+        home = self.human().stdout
+        for expected in ['Zovereign: ✅ Ready', 'Zakura           500 of about 501 blocks',
+                         'Disk             400 GiB used, 488 GiB free of 900 GiB',
+                         'Wallet endpoint  127.0.0.1:9067', 'Update           Not checked yet',
+                         'Next: Run `zovereign connect`']:
+            self.assertIn(expected, home)
+        self.assertEqual(home.count('Next:'), 1)
+        # The monitor's cached release check feeds the overview without a network call.
+        (self.root / 'config/release.json').write_text(json.dumps(
+            {'checked_at': 0, 'tag': 'v9.9.9', 'available': True, 'comparison_known': True}))
+        home = self.human().stdout
+        self.assertIn('Release v9.9.9 available', home)
+        self.assertIn('Next: Release v9.9.9 is available. Review it with `zovereign update --check`.', home)
+        report = json.loads(self.cli().stdout)
+        self.assertEqual(report['runtime'], state['runtime'])
+        self.assertEqual(report['overview']['wallet_endpoints'], ['127.0.0.1:9067'])
+        self.assertEqual(report['overview']['release']['tag'], 'v9.9.9')
+        self.assertIn('update --check', report['overview']['next'])
+        state['containers']['original']['State']['Health']['Status'] = 'unhealthy'
+        self.save(state)
+        home = self.human().stdout
+        self.assertIn('Needs attention', home)
+        self.assertIn('Wallet health check failed', home)
+        self.assertIn('Next: Run `zovereign health`', home)
+        self.assertNotIn('status --watch', home)
+        self.assertIn('zovereign health', json.loads(self.cli().stdout)['overview']['next'])
+        self.cli('stop')
+        home = self.human().stdout
+        self.assertIn('Zovereign: ℹ️ Stopped', home)
+        self.assertIn('Next: Run `zovereign start`', home)
+
     def test_daily_human_reports(self):
         self.assertIn('your node can serve a wallet', self.human('health').stdout)
         self.assertIn('no problems found', self.human('doctor').stdout)

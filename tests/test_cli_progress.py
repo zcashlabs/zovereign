@@ -50,6 +50,12 @@ class ProgressTests(unittest.TestCase):
         stack.progress('restoring', 'ztreamer')
         with patch.object(stack, 'blockchain_info', side_effect=OSError('not ready')):
             self.assertEqual(stack.status(self.root)['phase'], 'restoring')
+    def test_storage_keeps_reserved_blocks_out_of_used_space(self):
+        disk = Mock(total=1000, used=600, free=350)
+        with patch.object(stack.shutil, 'disk_usage', return_value=disk), patch.object(stack, 'blockchain_info', side_effect=OSError()):
+            self.assertEqual(stack.status(self.root)['storage'],
+                             {'total_bytes': 1000, 'used_bytes': 600, 'free_bytes': 350})
+
     def test_progress_does_not_break_recovery_when_disk_is_full(self):
         with patch.object(stack, 'write_json', side_effect=OSError('disk full')):
             stack.progress('error', message='original failure')

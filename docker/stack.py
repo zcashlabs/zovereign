@@ -172,7 +172,7 @@ def status(root):
         if index_height is not None:
             result["wallet_server_height"] = index_height
     disk = shutil.disk_usage(root)
-    result["storage"] = {"free_bytes": disk.free, "total_bytes": disk.total}
+    result["storage"] = {"used_bytes": disk.used, "free_bytes": disk.free, "total_bytes": disk.total}
     try:
         node = blockchain_info()
         result["node"] = {key: node.get(key) for key in ("blocks", "estimatedheight", "bestblockhash", "pruned", "chain")}

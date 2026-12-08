@@ -1,7 +1,8 @@
 //! Readable reports for day-to-day node commands.
+use super::progress::{snapshot_line, stage, wallet_ready, zakura_line, ztreamer_line};
 use super::style::Detail;
 use super::{format_value, gibibytes, shell::shell_arg, Style};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fmt::{Display, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use zovereign_core::doctor::{Corruption, Diagnosis, LOW_DISK_BYTES};
@@ -177,6 +178,291 @@ pub(super) fn stats(v: &Value, style: Style) -> String {
         );
     }
     out
+}
+
+/// What the bare `zovereign` command shows for an installed node: one screen with the
+/// node's state, disk, wallet endpoint, release notice and the single most useful next step.
+/// Built only from local records, so it never waits on the network or a wallet probe.
+pub(super) struct Overview<'a> {
+    status: &'a Value,
+    endpoints: Vec<String>,
+    tls: bool,
+    release: Option<&'a Value>,
+    now: u64,
+}
+
+impl<'a> Overview<'a> {
+    /// `connect` is the wallet binding report and `release` the monitor's cached release check.
+    pub(super) fn new(
+        status: &'a Value,
+        connect: Option<&Value>,
+        release: Option<&'a Value>,
+        now: u64,
+    ) -> Self {
+        let endpoints = connect
+            .and_then(|c| c["bindings"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|b| {
+                let port = b["HostPort"].as_str().filter(|p| !p.is_empty())?;
+                // Docker reports an empty host address for a binding on every interface.
+                let ip = b["HostIp"]
+                    .as_str()
+                    .filter(|ip| !ip.is_empty())
+                    .unwrap_or("0.0.0.0");
+                Some(if ip.contains(':') {
+                    format!("[{ip}]:{port}")
+                } else {
+                    format!("{ip}:{port}")
+                })
+            })
+            .collect();
+        Self {
+            status,
+            endpoints,
+            tls: connect.is_some_and(|c| c["tls"] == true),
+            release,
+            now,
+        }
+    }
+
+    fn runtime(&self) -> &Value {
+        &self.status["runtime"]
+    }
+
+    fn running(&self) -> bool {
+        self.status["state"] == "running"
+    }
+
+    fn intentionally_stopped(&self) -> bool {
+        !self.running() && self.status["desired_running"] == false
+    }
+
+    fn health_check_failed(&self) -> bool {
+        self.running() && self.status["health"] == "unhealthy"
+    }
+
+    fn needs_attention(&self) -> bool {
+        !self.status["pending_operation"].is_null()
+            || self.status["state"] == "restarting"
+            || (!self.running() && self.status["desired_running"] != false)
+            || (self.running()
+                && matches!(
+                    self.runtime()["phase"].as_str(),
+                    Some("error" | "failed" | "unknown") | None
+                ))
+    }
+
+    fn storage(&self) -> Option<(u64, u64)> {
+        let storage = &self.runtime()["storage"];
+        let total = storage["total_bytes"].as_u64().filter(|t| *t > 0)?;
+        Some((storage["free_bytes"].as_u64()?.min(total), total))
+    }
+
+    fn low_disk(&self) -> bool {
+        self.storage()
+            .is_some_and(|(free, _)| free < LOW_DISK_BYTES)
+    }
+
+    /// The newer release recorded by the monitor, if it differs from the installed runtime.
+    fn release_available(&self) -> Option<&str> {
+        let r = self.release?;
+        if r["available"] == true {
+            r["tag"].as_str()
+        } else {
+            None
+        }
+    }
+
+    /// The one command most worth running now, in order of urgency.
+    pub(super) fn next(&self) -> String {
+        if !self.status["pending_operation"].is_null() {
+            return "An update was interrupted. Run `zovereign doctor` before changing anything else.".into();
+        }
+        if self.intentionally_stopped() {
+            return "Run `zovereign start` when you want the node running.".into();
+        }
+        if !self.running() {
+            return "The node stopped unexpectedly. Run `zovereign doctor` to find out why.".into();
+        }
+        if self.needs_attention() {
+            return "Run `zovereign doctor` to find the problem.".into();
+        }
+        if self.low_disk() {
+            return "Free space is low. Run `zovereign doctor` for the fix.".into();
+        }
+        if self.health_check_failed() {
+            return "Run `zovereign health` to diagnose the failed wallet health check.".into();
+        }
+        if !wallet_ready(self.status) {
+            return "Follow progress with `zovereign status --watch`.".into();
+        }
+        if let Some(tag) = self.release_available() {
+            return format!(
+                "Release {tag} is available. Review it with `zovereign update --check`."
+            );
+        }
+        "Run `zovereign connect` to connect your wallet.".into()
+    }
+
+    /// Fields added to the status report under `overview` for `--json` callers.
+    pub(super) fn summary(&self) -> Value {
+        json!({
+            "wallet_endpoints": self.endpoints,
+            "wallet_tls": self.tls,
+            "release": self.release,
+            "next": self.next(),
+        })
+    }
+
+    pub(super) fn render(&self, style: Style, detail_mode: Detail) -> String {
+        let row = |out: &mut String, mark: Mark, label: &str, detail: &str| {
+            mark.row(out, style, &format!("{label:<15}"), detail);
+        };
+        let runtime = self.runtime();
+        let ready = wallet_ready(self.status);
+        let (mark, verdict) = if ready {
+            (Mark::Pass, "Ready")
+        } else if self.intentionally_stopped() {
+            (Mark::Info, "Stopped")
+        } else if self.needs_attention() || self.health_check_failed() {
+            (Mark::Fail, "Needs attention")
+        } else if runtime["phase"] == "ready" {
+            (Mark::Wait, "Checking wallet readiness")
+        } else {
+            (Mark::Wait, stage(runtime))
+        };
+        let mut out = mark.heading(style, "Zovereign:", verdict);
+
+        if let Some(line) = snapshot_line(runtime) {
+            row(&mut out, Mark::Wait, "Snapshot", &line);
+        }
+        match (zakura_line(runtime), self.running()) {
+            (Some(line), _) => {
+                let mark = if ready { Mark::Pass } else { Mark::Wait };
+                row(&mut out, mark, "Zakura", &line);
+            }
+            (None, true) => row(
+                &mut out,
+                Mark::Wait,
+                "Zakura",
+                "Waiting for a progress report",
+            ),
+            (None, false) => row(&mut out, Mark::Info, "Zakura", "Not running"),
+        }
+        if ready {
+            row(
+                &mut out,
+                Mark::Pass,
+                "Wallet server",
+                "Serving recent blocks",
+            );
+        } else if self.health_check_failed() {
+            row(
+                &mut out,
+                Mark::Fail,
+                "Wallet server",
+                "Wallet health check failed",
+            );
+        } else if let Some(line) = ztreamer_line(runtime) {
+            row(&mut out, Mark::Wait, "Wallet server", &line);
+        } else if self.running() {
+            row(
+                &mut out,
+                Mark::Wait,
+                "Wallet server",
+                "Not serving wallets yet",
+            );
+        } else {
+            row(&mut out, Mark::Info, "Wallet server", "Not running");
+        }
+        match self.storage() {
+            Some((free, total)) => {
+                let free_space =
+                    format!("{} GiB free of {} GiB", whole_gib(free), whole_gib(total));
+                let detail = match runtime["storage"]["used_bytes"].as_u64() {
+                    Some(used) => format!("{} GiB used, {free_space}", whole_gib(used)),
+                    None => free_space,
+                };
+                if free < LOW_DISK_BYTES {
+                    let detail = format!("{detail}. Below the 20 GiB safety margin.");
+                    row(&mut out, Mark::Fail, "Disk", &detail);
+                } else {
+                    row(&mut out, Mark::Pass, "Disk", &detail);
+                }
+            }
+            None if self.running() => row(&mut out, Mark::Info, "Disk", "Not reported yet"),
+            None => row(&mut out, Mark::Info, "Disk", "Measured while the node runs"),
+        }
+        if self.endpoints.is_empty() {
+            row(
+                &mut out,
+                Mark::Info,
+                "Wallet endpoint",
+                "Not published on the Docker host",
+            );
+        } else {
+            let mut detail = self.endpoints.join(", ");
+            if self.tls {
+                detail.push_str(" (TLS)");
+            }
+            row(&mut out, Mark::Info, "Wallet endpoint", &detail);
+        }
+        let checked = self
+            .release
+            .and_then(|r| r["checked_at"].as_u64())
+            .map(|at| ago(self.now.saturating_sub(at)));
+        match (self.release, checked) {
+            (Some(r), Some(when)) => {
+                let tag = r["tag"].as_str().unwrap_or("unknown");
+                let (mark, detail) = if r["available"] == true {
+                    (
+                        Mark::Info,
+                        format!("Release {tag} available (checked {when})"),
+                    )
+                } else if r["comparison_known"] == false {
+                    (
+                        Mark::Info,
+                        format!("Latest release {tag}; could not compare it with this runtime (checked {when})"),
+                    )
+                } else {
+                    (
+                        Mark::Pass,
+                        format!("Up to date with {tag} (checked {when})"),
+                    )
+                };
+                row(&mut out, mark, "Update", &detail);
+            }
+            _ => row(
+                &mut out,
+                Mark::Info,
+                "Update",
+                "Not checked yet. The background monitor checks once a day.",
+            ),
+        }
+        if detail_mode == Detail::Verbose {
+            for key in ["message", "error", "node_error"] {
+                if let Some(detail) = runtime[key].as_str() {
+                    let _ = writeln!(out, "    {detail}");
+                }
+            }
+        }
+        let _ = writeln!(out, "\n{} {}", style.bold("Next:"), self.next());
+        out
+    }
+}
+
+fn whole_gib(bytes: u64) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    (bytes + GIB / 2) / GIB
+}
+
+fn ago(seconds: u64) -> String {
+    match seconds {
+        0..3600 => "within the last hour".into(),
+        3600..86_400 => format!("{} h ago", seconds / 3600),
+        _ => format!("{} d ago", seconds / 86_400),
+    }
 }
 
 pub(super) fn doctor(
@@ -481,7 +767,7 @@ pub(super) fn update(v: &Value, style: Style) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{connect, update, Style};
+    use super::{connect, update, Detail, Overview, Style};
     use serde_json::json;
 
     #[test]
@@ -518,5 +804,122 @@ mod tests {
         assert!(!view.contains("To apply"));
         assert!(view.contains("✅ CLI  up to date"));
         assert!(update(&json!({"accepted":true}), Style::Plain).contains("accepted"));
+    }
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn ready_node() -> serde_json::Value {
+        json!({
+            "state": "running", "health": "healthy", "desired_running": true,
+            "container": "zovereign", "pending_operation": null,
+            "runtime": {
+                "phase": "ready",
+                "node": {"blocks": 3_634_648, "estimatedheight": 3_634_650},
+                "storage": {"used_bytes": 400 * GIB, "free_bytes": 488 * GIB, "total_bytes": 900 * GIB}
+            }
+        })
+    }
+
+    fn bindings() -> serde_json::Value {
+        json!({"bindings": [{"HostIp": "127.0.0.1", "HostPort": "9067"}], "tls": false})
+    }
+
+    #[test]
+    fn overview_shows_disk_endpoint_update_and_one_next_step() {
+        let status = ready_node();
+        let connect = bindings();
+        let release = json!({"checked_at": 1_000, "tag": "v0.3.0", "available": true, "comparison_known": true});
+        let view = Overview::new(&status, Some(&connect), Some(&release), 1_000 + 3 * 3600)
+            .render(Style::Plain, Detail::Summary);
+        assert_eq!(
+            view,
+            "\
+Zovereign: ✅ Ready
+
+  ✅ Zakura           3634648 of about 3634650 blocks (2 behind)
+  ✅ Wallet server    Serving recent blocks
+  ✅ Disk             400 GiB used, 488 GiB free of 900 GiB
+  ℹ️ Wallet endpoint  127.0.0.1:9067
+  ℹ️ Update           Release v0.3.0 available (checked 3 h ago)
+
+Next: Release v0.3.0 is available. Review it with `zovereign update --check`.
+"
+        );
+        let current = json!({"checked_at": 1_000, "tag": "v0.3.0", "available": false, "comparison_known": true});
+        let view = Overview::new(&status, Some(&connect), Some(&current), 1_000);
+        assert!(view
+            .render(Style::Plain, Detail::Summary)
+            .contains("Up to date with v0.3.0 (checked within the last hour)"));
+        assert_eq!(
+            view.next(),
+            "Run `zovereign connect` to connect your wallet."
+        );
+    }
+
+    #[test]
+    fn overview_next_step_follows_urgency() {
+        let connect = bindings();
+        let release = json!({"checked_at": 0, "tag": "v9.0.0", "available": true});
+        let next = |status: &serde_json::Value| {
+            Overview::new(status, Some(&connect), Some(&release), 0).next()
+        };
+
+        let mut syncing = ready_node();
+        syncing["health"] = json!("starting");
+        syncing["runtime"]["phase"] = json!("syncing");
+        assert!(next(&syncing).contains("status --watch"));
+
+        let mut unhealthy = ready_node();
+        unhealthy["health"] = json!("unhealthy");
+        let view = Overview::new(&unhealthy, Some(&connect), Some(&release), 0);
+        assert!(view.next().contains("`zovereign health`"));
+        assert!(view
+            .render(Style::Plain, Detail::Summary)
+            .starts_with("Zovereign: ❌ Needs attention"));
+
+        let mut low = ready_node();
+        // Older runtimes only know the total and available space.
+        low["runtime"]["storage"] = json!({"free_bytes": 5 * GIB, "total_bytes": 900 * GIB});
+        assert!(next(&low).contains("Free space is low"));
+        assert!(Overview::new(&low, None, None, 0)
+            .render(Style::Plain, Detail::Summary)
+            .contains("❌ Disk"));
+        let view = Overview::new(&low, None, None, 0).render(Style::Plain, Detail::Summary);
+        assert!(view.contains("5 GiB free of 900 GiB"));
+        assert!(!view.contains("GiB used"));
+
+        let mut stopped = ready_node();
+        stopped["state"] = json!("exited");
+        stopped["desired_running"] = json!(false);
+        stopped["runtime"] = json!({"phase": "stopped"});
+        assert_eq!(
+            next(&stopped),
+            "Run `zovereign start` when you want the node running."
+        );
+        let view =
+            Overview::new(&stopped, Some(&connect), None, 0).render(Style::Plain, Detail::Summary);
+        assert!(view.starts_with("Zovereign: ℹ️ Stopped"));
+        assert!(view.contains("Disk             Measured while the node runs"));
+        assert!(view.contains("Update           Not checked yet"));
+
+        let mut crashed = stopped.clone();
+        crashed["desired_running"] = json!(true);
+        assert!(next(&crashed).contains("stopped unexpectedly"));
+
+        let mut interrupted = ready_node();
+        interrupted["pending_operation"] = json!({"kind": "update"});
+        assert!(next(&interrupted).contains("update was interrupted"));
+    }
+
+    #[test]
+    fn overview_endpoints_cover_all_interfaces_ipv6_and_tls() {
+        let status = ready_node();
+        let connect = json!({"tls": true, "bindings": [
+            {"HostIp": "", "HostPort": "9067"}, {"HostIp": "::1", "HostPort": "9067"}
+        ]});
+        let view = Overview::new(&status, Some(&connect), None, 0);
+        assert!(view
+            .render(Style::Plain, Detail::Summary)
+            .contains("Wallet endpoint  0.0.0.0:9067, [::1]:9067 (TLS)"));
+        assert_eq!(view.summary()["wallet_endpoints"][1], "[::1]:9067");
     }
 }
