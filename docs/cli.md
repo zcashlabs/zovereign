@@ -113,8 +113,8 @@ Local mode never pulls and fails if the image is missing from the selected
 engine. Both modes enforce the same version and capacity checks. Fresh setup requires
 Zakura 1.9.3, archive format 35 and Ztreamer v0.4.3-nu8. Adoption also
 recognizes the previous 1.9.0 / 32 / v0.2.0 Mainnet runtime for status and
-migration. Use the [NU8 test guide](testing/nu8.md) for local candidate builds
-and the offline migration check.
+migration. Use the [NU8 test guide](testing/nu8.md) for local candidate builds,
+the separate public Testnet profile and the offline migration check.
 A regular update continues to reject mismatched database formats.
 If Docker loses an image, `update --check` uses the managed container's
 versions and reports `current_image_available: false`. A regular update

@@ -45,6 +45,10 @@ still downloads the snapshots and processes blocks after their tips.
 
 ## Startup sequence and recovery
 
+The following snapshot steps apply to Mainnet. Public Testnet uses peer sync
+and builds the wallet index locally. Use the separate Testnet profile in the
+[NU8 test guide](testing/nu8.md).
+
 1. Initialize `/data` and `/data/ztreamer-index`, acquire an exclusive volume
    lock, and drop to UID/GID `10001`. Bootstrap, Zakura, and `ztreamerd` run
    without root privileges. Any pre-existing `/data/lightwalletd` directory from
@@ -104,7 +108,7 @@ to check whether the wallet can read a recent compact block.
 
 Docker health remains `starting` during the initial bootstrap, with a 24-hour
 start period. The probe can report `healthy` earlier as soon as it succeeds.
-It checks that Zakura serves mainnet in archive mode and is close to its
+It checks that Zakura serves the selected network in archive mode and is close to its
 estimated tip, calls `ztreamerd`'s `GetLightdInfo`, and requests an actual
 compact block one block behind the node tip with `GetBlock`. An open TCP port
 alone is insufficient. Docker's standalone restart policy responds to process

@@ -76,6 +76,8 @@ if a[0] == 'create':
     c = copy.deepcopy(next(iter(s['containers'].values()),s['template']))
     c.update(Id='replacement', Name='/'+a[a.index('--name')+1], Image=a[-1])
     c['Config'] = copy.deepcopy(s['images'][a[-1]]['Config'])
+    if 'ZOVEREIGN_NETWORK=testnet' in a:
+        c['Config']['Env'].append('ZOVEREIGN_NETWORK=testnet')
     c['Mounts'] = []
     for mount in (a[n+1] for n,v in enumerate(a) if v=='--mount'):
         spec = dict(part.split('=',1) for part in mount.split(',') if '=' in part)

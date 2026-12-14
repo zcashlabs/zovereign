@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bootstrap and supervise a self-contained mainnet Zakura + ztreamer stack."""
+"""Bootstrap and supervise a self-contained Zakura + ztreamer stack."""
 
 import fcntl
 import hashlib
@@ -400,6 +400,30 @@ def valid_database(kind, path, major=None):
                for segment in segments)
 
 
+def network():
+    name = os.environ.get("ZOVEREIGN_NETWORK", "mainnet")
+    if name not in ("mainnet", "testnet"):
+        raise StackError("Select mainnet or testnet")
+    return name
+
+
+def check_volume(root):
+    """Validate before chown, progress writes or launching either service."""
+    tag = root / ".network.json"
+    selected = network()
+    if tag.exists():
+        if json.loads(tag.read_text()) != {"network": selected}:
+            raise StackError("Data volume belongs to another network. Use a separate empty volume.")
+    elif selected == "testnet" and any(root.iterdir()):
+        raise StackError("Testnet requires an empty or identified Testnet volume")
+    if any(p.name != selected for p in (root / "zakura/state").glob("v[0-9]*/*") if p.is_dir()):
+        raise StackError("Found a database for another network")
+    if selected == "testnet":
+        if (root / "zakura/.bootstrap.json").exists() or any(os.getenv(k) for k in
+                ("ZAKURA_SNAPSHOT_MANIFEST", "ZTREAMER_REPLICATE_FROM", "ZTREAMER_SNAPSHOT_KEY")):
+            raise StackError("Public Testnet uses peer sync and its own local index only")
+
+
 def verify_database(target, major):
     state = target / "state"
     db = state / f"v{major}/mainnet"
@@ -435,8 +459,9 @@ def validate_installed_database(kind, target, item):
 
 def migration(source, destination, copy=False):
     """Only the destination is writable. Never copy a running RocksDB database."""
-    if any(destination.iterdir()):
-        raise StackError("Migration requires an empty, separate destination volume")
+    check_volume(source)
+    if network() != "mainnet" or any(destination.iterdir()):
+        raise StackError("Migration requires an empty, separate destination volume and Mainnet")
     marker = source / "zakura/.bootstrap.json"
     item = json.loads(marker.read_text())
     if not isinstance(item, dict) or item.get("db_major") not in (30, 32):
@@ -553,8 +578,8 @@ def blockchain_info():
     if reply.get("error") or not isinstance(reply.get("result"), dict):
         raise StackError("Zakura RPC returned an error")
     info = reply["result"]
-    if info.get("chain") != "main" or info.get("pruned") is not False:
-        raise StackError("The bundled node must serve mainnet in archive mode")
+    if info.get("chain") != network().removesuffix("net") or info.get("pruned") is not False:
+        raise StackError(f"The bundled node must serve {network()} in archive mode")
     return info
 
 
@@ -572,6 +597,9 @@ def grpc(method, data=None):
         args.extend(["-d", json.dumps(data)])
     args.extend(["127.0.0.1:9067", f"cash.z.wallet.sdk.rpc.CompactTxStreamer/{method}"])
     return json.loads(command(args, capture=True, timeout=8, stderr=subprocess.DEVNULL))
+
+
+NU8_TESTNET = 4_726_000
 
 
 def consensus(info, light):
@@ -593,6 +621,8 @@ def consensus(info, light):
 
     if light and light.get("chainName") != info["chain"]:
         return state("incompatible", "Wrong wallet server network. Check the selected profile.")
+    if network() == "testnet" and upgrades and (NU8_TESTNET, "42e13092", "NU8") not in upgrades:
+        return state("incompatible", "Unexpected public Testnet NU8 activation. Check the runtime versions.")
     if not height or not branch or not light.get("consensusBranchId"):
         return state("unknown", "Consensus metadata unavailable")
     if abs(height - tip) > 1:
@@ -640,7 +670,7 @@ def zakura_environment(root):
            if not key.startswith("ZAKURA_") or "__" in key}
     # Keep the bundled node's RPC private and prevent accidental network/state overrides.
     env.update({
-        "ZAKURA_NETWORK__NETWORK": "Mainnet", "ZAKURA_NETWORK__LISTEN_ADDR": "0.0.0.0:8233",
+        "ZAKURA_NETWORK__NETWORK": network().capitalize(), "ZAKURA_NETWORK__LISTEN_ADDR": "0.0.0.0:8233",
         "ZAKURA_NETWORK__IDENTITY_DIR": str(root / "identity"),
         "ZAKURA_RPC__LISTEN_ADDR": "127.0.0.1:8232", "ZAKURA_RPC__ENABLE_COOKIE_AUTH": "false",
         "ZAKURA_STATE__CACHE_DIR": str(root / "zakura"), "ZAKURA_STATE__STORAGE_MODE": "archive",
@@ -696,7 +726,7 @@ def supervise(root, max_rpcs, max_scans, extra_args=()):
         time.sleep(2)
     args = ztreamer_command(root, max_rpcs, max_scans, extra_args)
     progress("starting", "ztreamer")
-    log("Starting ztreamerd against the bundled Zakura RPC (importing signed snapshot when needed)")
+    log(f"Starting ztreamerd against the bundled {network()} Zakura RPC")
     ztreamer = spawn(args)
     log("Both processes started; Docker health becomes healthy when compact blocks can be served near the node tip")
     last_health = 0
@@ -717,6 +747,7 @@ def run():
     global VOLUME_LOCK, STATUS_ROOT
     root = Path(os.environ.get("DATA_DIR", "/data")).resolve()
     root.mkdir(parents=True, exist_ok=True)
+    check_volume(root)
     cache = root / "bootstrap"
     cache.mkdir(exist_ok=True)
     index_dir = root / "ztreamer-index"
@@ -734,6 +765,11 @@ def run():
         fcntl.flock(VOLUME_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as error:
         raise StackError("Another stack is already using this data volume") from error
+    # Close the race between two first starts selecting different networks.
+    if (root / ".network.json").exists():
+        check_volume(root)
+    else:
+        write_json(root / ".network.json", {"network": network()})
     STATUS_ROOT = root
     progress("initializing")
     chunk_bytes = positive_int(os.environ.get("DOWNLOAD_CHUNK_MIB", "256"), "DOWNLOAD_CHUNK_MIB") * 1024 * 1024
@@ -747,8 +783,11 @@ def run():
     legacy = root / "lightwalletd"
     if legacy.exists():
         log(f"Preserving existing legacy directory {legacy}; remove it manually once ztreamer is healthy")
-    bootstrap("zakura", root, os.environ.get("ZAKURA_SNAPSHOT_MANIFEST", ZAKURA_MANIFEST),
-              chunk_bytes, reserve_bytes)
+    if network() == "mainnet":
+        bootstrap("zakura", root, os.environ.get("ZAKURA_SNAPSHOT_MANIFEST", ZAKURA_MANIFEST),
+                  chunk_bytes, reserve_bytes)
+    else:
+        log("Public Testnet: syncing from peers, without Mainnet snapshots")
     supervise(root, max_rpcs, max_scans, extra_args)
 
 

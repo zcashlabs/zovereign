@@ -3,14 +3,16 @@
 Use a Linux host or a Mac with Docker Desktop.
 Run the CLI on the Docker host.
 The first two sections leave an existing Mainnet container running.
-Later sections migrate a separate copy of its data.
+Later sections describe **separate** public Testnet and Mainnet tests.
+You can run either one first.
+Use disposable Testnet funds only.
 
 [Zakura 1.9.3](https://github.com/zakura-core/zakura/releases/tag/v1.9.3) supports Mainnet through **3,678,627**.
 [Ztreamer v0.4.3-nu8](https://github.com/zcashlabs/ztreamer/releases/tag/v0.4.3-nu8) is a prerelease.
 [ZIP 280](https://zips.z.cash/zip-0280) sets public Testnet activation at **4,726,000**, branch **42e13092**.
 This candidate has no Mainnet NU8 activation.
 Check the latest upstream release and live height before scheduling Mainnet downtime.
-If the chain is at or beyond the support limit, keep the original data and stop before migrating.
+If the chain is at or beyond the support limit, keep the original data and test on Testnet only.
 A release cutoff and a network activation are different events.
 
 ## 1. Build and run the offline checks
@@ -50,7 +52,7 @@ ZOVEREIGN_MIGRATION_IMAGE="$IMAGE" python3 tests/test_migration_docker.py -v
 ```
 
 The first two suites check the supervisor and progress using small fixtures.
-The CLI tests cover cancellation, insufficient space, interrupted copy, support warnings, TLS and access controls.
+The CLI tests cover cancellation, insufficient space, interrupted copy, network selection, support warnings, TLS and access controls.
 Install Caddy on Linux to include the real proxy test.
 Review any skips.
 The last test uses disposable Docker volumes and a stopped, simulated old installation.
@@ -59,6 +61,7 @@ Only the live Mainnet test proves native conversion.
 
 ## 2. Inspect an existing Mainnet installation
 
+Skip this section for a Testnet-only host.
 Find the profile that names the running combined container.
 Use its existing configuration directory for all management commands.
 Avoid operating two profiles for the same installation.
@@ -185,3 +188,76 @@ Retry with a fresh destination.
 If the originals are lost, restore the consistent pre-upgrade backup to separate volumes and use the matching runtime.
 Recovery preserves old data but cannot extend an expired binary's support window.
 Never open a format-35 volume with 1.9.0.
+
+## 5. Run public Testnet independently
+
+Check available disk, RAM and CPU for both workloads before starting.
+Testnet uses peer sync from genesis and builds its own index.
+It can take a long time.
+A synced Testnet chain and index used about 31 GiB in December 2026, so setup requires at least 60 GiB free.
+Allow room for any planned Mainnet recovery copy as well.
+If space is tight, use separate storage or another host.
+
+```bash
+zt() { "$ZV" --context "$DOCKER_CONTEXT" --testnet "$@"; }
+zt check
+zt up --local-image --image "$IMAGE"
+zt status --watch
+```
+
+Stop the watch with Ctrl+C after Ready.
+The default Testnet profile is `testnet/` under the selected config root.
+It uses `zovereign-testnet`, `zovereign-testnet-data`, peer port 18233 and loopback wallet port 19067.
+The Mainnet wallet profile must remain unchanged.
+
+```bash
+zt health
+zt doctor
+zt --json status | jq .readiness
+zt connect --device local
+zt --json connect --test http://127.0.0.1:19067 | jq -e '.ready and .chain == "test"'
+docker exec -i zovereign-testnet python3 - < tests/accept_testnet.py
+```
+
+Expect matched consensus, NU8, block hashes matching at 4,725,999 and 4,726,000 and a real v7 transaction with identical bytes from Zakura and Ztreamer.
+If needed, supply `--v7-height HEIGHT` after the Python dash.
+`pq_transparent` and `pq_compact` are independent.
+The latter can be false.
+
+With an independently verified disposable public Testnet PQ address and both transaction IDs, also run the following read-only check.
+An empty result fails separately from an unsupported RPC.
+Without these inputs the report marks PQ history as untested.
+Wallet creation and signing are tracked in [wallet issue #9](https://github.com/zcashlabs/zcash-wallet-cli/issues/9).
+
+```bash
+read -r -p 'Testnet PQ address (tutest1…): ' PQ
+read -r -p 'Known receipt transaction ID: ' RECEIPT
+read -r -p 'Known spend transaction ID: ' SPEND
+docker exec -i zovereign-testnet python3 - --pq "$PQ" "$RECEIPT" "$SPEND" < tests/accept_testnet.py
+```
+
+### Restart and test private access
+
+```bash
+zt stop
+zt status
+zt start
+zt status --watch
+zt health
+docker exec -i zovereign-testnet python3 - < tests/accept_testnet.py
+```
+
+Confirm that sync resumes from existing data.
+On a shared host compare `zv status`, `zv health`, the Mainnet container ID and mounts with the baseline.
+Do not restart Mainnet to run these checks.
+
+For a private device, use the [Tailscale and Caddy prerequisites](../wallet.md#connect-a-phone-wallet).
+Run `zt connect --device private` and select one device.
+Testnet uses TLS port 18443.
+On the selected computer run `zovereign --testnet connect --test URL` with the printed URL.
+Verify TLS and a recent block.
+A second unselected device must be denied.
+Check the reported limits and the two Ztreamer concurrency flags.
+The defaults are 32 concurrent streams per connection and four block scans.
+These are concurrency limits, not per-user quotas.
+Run `zt connect --remove` to remove the Testnet proxy.

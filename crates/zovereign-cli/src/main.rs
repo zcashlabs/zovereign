@@ -15,8 +15,8 @@ use std::{
 use zovereign_core::{
     config::atomic_json,
     manager::{
-        epoch, ImageSource, LogMode, DEFAULT_IMAGE, MIN_CPUS, MIN_FREE_STORAGE_BYTES,
-        MIN_FREE_STORAGE_GIB, MIN_MEMORY_BYTES, MIN_MEMORY_GIB, SUPPORTED_ARCHITECTURES,
+        epoch, ImageSource, LogMode, Network, DEFAULT_IMAGE, MIN_CPUS, MIN_FREE_STORAGE_GIB,
+        MIN_MEMORY_BYTES, MIN_MEMORY_GIB, SUPPORTED_ARCHITECTURES,
     },
     startup, Manager, StateStore,
 };
@@ -47,6 +47,9 @@ mod progress;
 struct Cli {
     #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
+    /// Use a separate public Testnet profile, ports, database and index.
+    #[arg(long, global = true)]
+    testnet: bool,
     #[arg(long, global = true)]
     context: Option<String>,
     /// Emit JSON on stdout; progress and streamed logs use stderr.
@@ -299,24 +302,23 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
                 out,
                 "  ❌ {mem_label}     {} GiB available {min_mem} - {}",
                 gibibytes(bytes),
-                style.fail(format!(
-                    "Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)"
-                ))
+                style.fail(memory_fix(Host::current()))
             );
         }
         None => {
             let _ = writeln!(
                 out,
                 "  ❌ {mem_label}     unknown {min_mem} - {}",
-                style.fail(format!(
-                    "Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)"
-                ))
+                style.fail(memory_fix(Host::current()))
             );
         }
     }
 
     let storage_label = style.bold("Storage");
-    let min_storage = style.dim(format!("(min {MIN_FREE_STORAGE_GIB} GiB)"));
+    let minimum = v["minimum_disk_gib"]
+        .as_u64()
+        .unwrap_or(MIN_FREE_STORAGE_GIB);
+    let min_storage = style.dim(format!("(min {minimum} GiB)"));
     match v["storage_free_bytes"].as_u64() {
         Some(free_bytes) => {
             let summary = match v["storage_total_bytes"].as_u64() {
@@ -329,14 +331,14 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
                 }
                 None => format!("{} GiB free", gibibytes(free_bytes)),
             };
-            if free_bytes >= MIN_FREE_STORAGE_BYTES {
+            if free_bytes >= minimum * 1024_u64.pow(3) {
                 let _ = writeln!(out, "  ✅ {storage_label}    {summary} {min_storage}");
             } else {
                 let _ = writeln!(
                     out,
                     "  ❌ {storage_label}    {summary} {min_storage} - {}",
                     style.fail(format!(
-                        "Free up space on the Docker data volume (at least {MIN_FREE_STORAGE_GIB} GiB free required; 1 TB SSD recommended)"
+                        "Free up space on the Docker data volume (at least {minimum} GiB free required; 1 TB SSD recommended)"
                     ))
                 );
             }
@@ -346,7 +348,7 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
                 out,
                 "  ℹ️  {storage_label}    {}",
                 style.dim(format!(
-                    "Checked on the data volume during setup (min {MIN_FREE_STORAGE_GIB} GiB free; 1 TB SSD recommended)"
+                    "Checked on the data volume during setup (min {minimum} GiB free; 1 TB SSD recommended)"
                 ))
             );
         }
@@ -401,18 +403,59 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
     out
 }
 
+/// The machine running the CLI, for setup hints that differ by operating system.
+#[derive(Clone, Copy)]
+enum Host {
+    MacOs,
+    Other,
+}
+
+impl Host {
+    const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The fix for too little Docker memory. Docker Desktop hides this setting, so name it on macOS.
+fn memory_fix(host: Host) -> String {
+    let fix = format!("Allocate 16 GiB RAM to Docker (at least {MIN_MEMORY_GIB} GiB usable)");
+    match host {
+        Host::MacOs => format!("{fix}. In Docker Desktop, open Settings → Resources → Memory"),
+        Host::Other => fix,
+    }
+}
+
 fn print_preflight(v: &Value, cli: &Cli, footer: PreflightFooter) -> Result<()> {
     let mut output = io::stdout().lock();
     if cli.json {
         writeln!(output, "{v}")?;
     } else {
         let style = Style::for_stdout(cli.color);
-        output.write_all(format_preflight(v, footer, style).as_bytes())?;
+        let mut text = format_preflight(v, footer, style);
+        if cli.testnet {
+            text = format!(
+                "Public Testnet\n{}",
+                text.replace("'zovereign ", "'zovereign --testnet ")
+                    .replace("; 1 TB SSD recommended", "")
+            );
+        }
+        output.write_all(text.as_bytes())?;
     }
     Ok(())
 }
 
 impl Cli {
+    fn network(&self) -> Network {
+        if self.testnet {
+            Network::Testnet
+        } else {
+            Network::Mainnet
+        }
+    }
     fn detail(&self) -> style::Detail {
         if self.verbose {
             style::Detail::Verbose
@@ -522,7 +565,16 @@ fn print_report(v: &Value, cli: &Cli, render: impl FnOnce(Style) -> String) -> R
     if cli.json {
         writeln!(output, "{v}")?;
     } else {
-        output.write_all(render(Style::for_stdout(cli.color)).as_bytes())?;
+        let mut text = render(Style::for_stdout(cli.color));
+        if cli.testnet {
+            text = format!(
+                "Public Testnet\n{}",
+                text.replace("'zovereign ", "'zovereign --testnet ")
+                    .replace("`zovereign ", "`zovereign --testnet ")
+                    .replace("--testnet --testnet ", "--testnet ")
+            );
+        }
+        output.write_all(text.as_bytes())?;
     }
     Ok(())
 }
@@ -620,6 +672,14 @@ fn run(cli: &Cli) -> Result<i32> {
     if cli.command.is_some() && (cli.health || cli.stats || cli.update) {
         bail!("Use a command or a --health/--stats/--update alias, not both");
     }
+    if cli.testnet
+        && matches!(
+            cli.command,
+            Some(Commands::Wallet { .. } | Commands::Startup { .. })
+        )
+    {
+        bail!("Use a Testnet-compatible external wallet and manage Testnet with --testnet. Wallet commands and the host startup service are Mainnet only.");
+    }
     if let Some(Commands::Wallet { args }) = &cli.command {
         use std::os::unix::process::CommandExt;
         let mut wallet = std::process::Command::new("zcash-wallet-cli");
@@ -634,7 +694,7 @@ fn run(cli: &Cli) -> Result<i32> {
     }
     if let Some(Commands::Connect(options)) = &cli.command {
         if let Some(url) = &options.test {
-            let result = connect::test(url)?;
+            let result = connect::test(url, cli.network())?;
             print_report(&result, cli, |style| report::connect(&result, style))?;
             return Ok(0);
         }
@@ -644,7 +704,7 @@ fn run(cli: &Cli) -> Result<i32> {
         .clone()
         .map(Ok)
         .unwrap_or_else(StateStore::default_root)?;
-    let m = Manager::new(root, cli.context.clone())?;
+    let m = Manager::on_network(root, cli.context.clone(), cli.network())?;
     let command = if cli.health {
         Commands::Health
     } else if cli.stats {
@@ -748,7 +808,16 @@ fn update(
 }
 /// Let the newly installed CLI update the runtime, since it may support newer runtimes.
 fn runtime_hand_off(cli: &Cli, m: &Manager, exe: &std::path::Path, tag: &str) -> Result<i32> {
-    let mut args: Vec<OsString> = vec!["--config-dir".into(), m.store().root().into()];
+    let profile = m.store().root();
+    let base = if cli.testnet {
+        profile.parent().context("Missing Testnet profile parent")?
+    } else {
+        profile
+    };
+    let mut args: Vec<OsString> = vec!["--config-dir".into(), base.into()];
+    if cli.testnet {
+        args.push("--testnet".into());
+    }
     if let Some(context) = &cli.context {
         args.extend(["--context".into(), context.into()]);
     }
@@ -829,6 +898,26 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
             grpc_port,
             p2p_port,
         } => {
+            let container = if cli.testnet && container == DEFAULT_CONTAINER {
+                "zovereign-testnet"
+            } else {
+                container
+            };
+            let volume = if cli.testnet && volume == DEFAULT_VOLUME {
+                "zovereign-testnet-data"
+            } else {
+                volume
+            };
+            let grpc = if cli.testnet && *grpc_port == DEFAULT_GRPC_PORT {
+                19067
+            } else {
+                *grpc_port
+            };
+            let p2p = if cli.testnet && *p2p_port == DEFAULT_P2P_PORT {
+                18233
+            } else {
+                *p2p_port
+            };
             if m.store().load()?.is_some() {
                 bail!("Installation already configured; use start or status");
             }
@@ -846,7 +935,14 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
                 if checks["ready"] != true {
                     return Ok(1);
                 }
-                confirm("Install Zovereign? Initial setup downloads about 300 GB and needs a 1 TB SSD. Snapshot history depends on its publishers.",cli)?;
+                confirm(
+                    if cli.testnet {
+                        "Install public Testnet? This syncs from peers into a separate volume. Use test funds only."
+                    } else {
+                        "Install Zovereign? Initial setup downloads about 300 GB and needs a 1 TB SSD. Snapshot history depends on its publishers."
+                    },
+                    cli,
+                )?;
                 m.setup(
                     image,
                     if *local_image {
@@ -856,12 +952,17 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
                     },
                     container,
                     volume,
-                    *grpc_port,
-                    *p2p_port,
+                    grpc,
+                    p2p,
                 )?
             }
         }
         Commands::Adopt { container } => {
+            let container = if cli.testnet && container == DEFAULT_CONTAINER {
+                "zovereign-testnet"
+            } else {
+                container
+            };
             if m.store().load()?.is_some() {
                 bail!("An installation is already configured");
             }
@@ -1098,7 +1199,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_preflight, format_value, progress, PreflightFooter, Style};
+    use super::{
+        format_preflight, format_value, memory_fix, progress, Host, PreflightFooter, Style,
+    };
     use serde_json::json;
 
     #[test]
@@ -1165,6 +1268,18 @@ Preflight check: ✅ Ready
     }
 
     #[test]
+    fn memory_fix_names_the_docker_desktop_setting_only_on_macos() {
+        assert_eq!(
+            memory_fix(Host::Other),
+            "Allocate 16 GiB RAM to Docker (at least 15 GiB usable)"
+        );
+        assert_eq!(
+            memory_fix(Host::MacOs),
+            "Allocate 16 GiB RAM to Docker (at least 15 GiB usable). In Docker Desktop, open Settings → Resources → Memory"
+        );
+    }
+
+    #[test]
     fn formats_failed_checks_warnings_and_unmapped_issues() {
         let report = json!({
             "ready": false,
@@ -1195,7 +1310,10 @@ Preflight check: ✅ Ready
         assert!(rendered.contains(
             "  ❌ CPUs       2 available (min 4) - Allocate at least 4 CPUs to Docker\n"
         ));
-        assert!(rendered.contains("  ❌ Memory     8.00 GiB available (min 15 GiB) - Allocate 16 GiB RAM to Docker (at least 15 GiB usable)\n"));
+        assert!(rendered.contains(&format!(
+            "  ❌ Memory     8.00 GiB available (min 15 GiB) - {}\n",
+            memory_fix(Host::current())
+        )));
         assert!(rendered.contains("  ❌ Storage    420.00 GiB free of 500.00 GiB (min 700 GiB) - Free up space on the Docker data volume (at least 700 GiB free required; 1 TB SSD recommended)\n"));
         assert!(rendered.contains("  ❌ Issue      Custom extra issue\n"));
         assert!(rendered.contains(
