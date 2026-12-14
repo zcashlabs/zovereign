@@ -50,7 +50,7 @@ still downloads the snapshots and processes blocks after their tips.
    without root privileges. Any pre-existing `/data/lightwalletd` directory from
    an earlier image is preserved untouched on disk.
 2. Fetch the Zakura manifest and select the mainnet **archive** with the highest
-   chain height whose database major matches the image's supported major `32`.
+   chain height whose database major matches the image's supported major `35`.
    The publisher's `latest` entry can require a newer format; an older compatible
    archive is used instead. Fail before downloading if no compatible archive is
    listed. Check the selected entry's height, checksum, URL, and size before use.
@@ -140,55 +140,17 @@ recursively change ownership of unrelated host files.
 
 <a id="upgrading-to-the-format-32-archive"></a>
 
-## Upgrading to Zakura 1.9.0 and ztreamer v0.2.0
+## Upgrading an existing archive
 
-Zakura 1.9.0 supports mainnet through block **3,660,343**. Its format-32
-database stores finalized transaction bodies in `static_files` alongside
-RocksDB. Older Zakura binaries cannot reopen upgraded data. A previous
-container alone cannot restore the old database. [Upstream release notes](https://github.com/zakura-core/zakura/releases/tag/v1.9.0)
+New installations require a format-35 Mainnet archive. Zovereign refuses
+image replacements that change the database format, so an existing Zakura
+1.9.0 installation with a format-32 archive cannot use a regular update.
+Keep its original volume. Never point an older binary at a newer database.
 
-**Upgrading from lightwalletd on a format-32 volume.** When reusing an existing
-format-32 volume, `/data/zakura` is kept in place with no Zakura re-download,
-`ztreamerd` initializes `/data/ztreamer-index` on first startup, and any
-previous `/data/lightwalletd` directory is left untouched on disk. Once the
-ztreamer stack is healthy and verified, operators can reclaim that space
-manually if desired.
-
-**Existing format-30 volume.** Zakura 1.9.0 can reuse the 1.8.7 mainnet archive on the
-same filesystem. It discovers the older state directory, applies the supported
-format changes from 30 through 31 to 32, and catches up from the persisted
-chain state. It can skip the intermediate binary. Upstream recommends allowing about
-11 GB of free space for the transaction-body move on a mainnet archive. Allow headroom for chain growth and RocksDB compaction. A recoverable
-backup of the stopped state or a consistent filesystem snapshot needs its own
-space. [Upstream cache reuse](https://github.com/zakura-core/zakura/blob/v1.9.0/crates/zakura-state/src/service/finalized_state/disk_db.rs#L1664-L1680)
-
-After a native migration, `/data/zakura/state/v32/mainnet/version` reports
-`32.0.0`. The `db_major: 30` in `/data/zakura/.bootstrap.json` still describes
-the snapshot that seeded this installation.
-
-**Current CLI limit.** Zovereign refuses cross-format image replacements.
-Its bootstrap checks the original snapshot marker before it starts Zakura,
-and that marker still records the format-30 download. Keep the original
-marker as provenance. An in-place Zovereign upgrade needs an explicit
-migration workflow before the existing volume can use this route.
-
-**Fresh volume.** To test the currently supported fresh restore, use an empty
-volume with 700 GiB free and keep the old volume intact. The following steps
-apply to that option.
-
-1. Record the old container, volume, port bindings and CLI config directory.
-   Back up the entire old data volume with the node stopped or take a consistent
-   filesystem snapshot. Keep independent copies of static files in any backup
-   of a format-32 installation.
-2. Use the matching 1.9.0 + ztreamer v0.2.0 CLI and runtime image. Run `setup`
-   with a separate `ZOVEREIGN_CONFIG_DIR`, container and volume name. Choose
-   unused wallet and P2P ports if the old installation is still running.
-3. Wait for `status` to report ready, then run `health` and
-   `python3 tests/accept_mainnet.py --container NEW_CONTAINER --restart`
-   against the new installation. Switch clients after these checks pass.
-
-The original volume remains usable by 1.8.7 only within its supported mainnet
-window, through block 3,643,309.
+A format-30 snapshot marker can describe a database that Zakura 1.9.0 already
+migrated to format 32. Then `/data/zakura/state/v32/mainnet/version` reports
+`32.0.0`, while `db_major: 30` in `/data/zakura/.bootstrap.json` still
+describes the snapshot that seeded this installation. Keep the original marker.
 
 ## Serving remote clients with TLS
 

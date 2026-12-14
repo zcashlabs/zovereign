@@ -118,10 +118,12 @@ engine, run `bash scripts/test-weekly-image.sh`. To select a remote engine,
 pass its named Docker context as the argument. The script reports the tested
 platform and the local `zovereign:weekly-test-*` image tag.
 
-Zakura and grpcurl use pinned multi-platform upstream images. Upstream
-ztreamer v0.2.0 publishes source archives only (no prebuilt multi-arch container
-image), so both architectures compile the same commit
-(`8c3d1e5cbe06d0de3e81e5203a2cbb1812d04e20`) with Rust (`rust:1.99-bookworm`
+Zakura and grpcurl use pinned multi-platform upstream images. A prerelease Ztreamer pin keeps commit and weekly test tags separate from
+the stable channel. CI leaves the latest tag unchanged and blocks a stable release.
+See [NU8 acceptance](docs/testing/nu8.md) before changing the pin.
+
+Both architectures compile Ztreamer v0.4.3-nu8 from the same commit
+(`0f69fd2690fe3344ec0f54d095004760ceeb88ed`) with Rust (`rust:1.99-bookworm`
 pinned by digest) using `--profile maxperf`. The Dockerfile verifies the source
 tarball's SHA-256 and builds `ztreamerd` with `--locked` against upstream
 `Cargo.lock`. Preserve the release version, commit, and tarball SHA-256 metadata

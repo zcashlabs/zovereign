@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v6
       - name: Require main and an unused stable version
         env:
           VERSION: ${{ inputs.version }}
@@ -28,6 +29,10 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$GITHUB_REF" = refs/heads/main
+          if ! grep -Eq '^[[:space:]]*ZTREAMER_VERSION=v[0-9]+\.[0-9]+\.[0-9]+([[:space:]]|$)' Dockerfile; then
+            echo '::error::The wallet server is a test candidate. Review Mainnet support before a stable release.'
+            exit 1
+          fi
           if ! [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo '::error::Use a stable version such as v0.1.0.'
             exit 1
@@ -152,10 +157,10 @@ jobs:
 
           Follow the [startup and deployment guide]({server}/{repo}/blob/{version}/docs/single-container.md) to run the image with a persistent data volume.
 
-          - Zakura 1.9.0, mainnet archive database major 32.
-          - ztreamer v0.2.0, connected to the bundled node's private RPC with Ed25519-signed mainnet snapshot import.
+          - Zakura 1.9.3, mainnet archive database major 35. Mainnet support ends at block 3,678,627.
+          - ztreamer v0.4.3-nu8, connected to the bundled node's private RPC with Ed25519-signed mainnet snapshot import.
           - Bootstrap, lifecycle and bundled-binary tests run natively on both architectures.
-          - Full mainnet acceptance passed on Linux AMD64 (Zakura 1.9.0 + ztreamer v0.2.0, 2026-12-03). Full mainnet acceptance on ARM64 and Docker Desktop is pending.
+          - See the NU8 test guide for the separate live-chain acceptance checks.
 
           {cli}
 

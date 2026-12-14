@@ -5,6 +5,11 @@
 Run your own Zcash node and connect a wallet to it. Zovereign runs Zakura, the
 node, and ztreamer, the service your wallet talks to, together in Docker.
 
+**Testing NU8?** This checkout pairs Zakura 1.9.3 with Ztreamer v0.4.3-nu8.
+Use the [NU8 test guide](docs/testing/nu8.md) to build
+locally. This candidate supports Mainnet only through block **3,678,627**.
+A normal update refuses database format changes.
+
 **New node?** Follow [the setup steps](#run-a-node-and-local-wallet). **Already healthy?** Choose where your wallet runs.
 
 | Where is your wallet? | What to do |

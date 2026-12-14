@@ -4,8 +4,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libclang-dev protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-# v0.2.0; build natively for each target architecture from the pinned source archive.
-ADD --checksum=sha256:b2ce26ae626da023be41000d1127edfc6512f92d295896e83d3dd5f7b5f42665 https://codeload.github.com/zcashlabs/ztreamer/tar.gz/8c3d1e5cbe06d0de3e81e5203a2cbb1812d04e20 /tmp/ztreamer.tar.gz
+# v0.4.3-nu8; build natively for each target architecture from the pinned source archive.
+ADD --checksum=sha256:90c6d307618d06b96473234703727e5f8c817ace28c9907b974bba4e2d01f831 https://codeload.github.com/zcashlabs/ztreamer/tar.gz/0f69fd2690fe3344ec0f54d095004760ceeb88ed /tmp/ztreamer.tar.gz
 RUN tar -xzf /tmp/ztreamer.tar.gz --strip-components=1 -C /src \
     && rm /tmp/ztreamer.tar.gz
 ARG ZTREAMER_PROFILE=maxperf
@@ -16,7 +16,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && install -D "target/${ZTREAMER_PROFILE}/ztreamerd" /out/usr/local/bin/ztreamerd
 
 FROM fullstorydev/grpcurl:v1.9.3@sha256:085e183ca334eb4e81ca81ee12cbb2b2737505d1d77f5e33dabc5d066593d998 AS grpcurl
-FROM zakuracore/zakura:1.9.0@sha256:b866f34987aac997fcce522a91a6ab11cf92c8e5075cf64f222c648344c4d20e
+FROM zakuracore/zakura:1.9.3@sha256:4a83b6701f6ac655bd09ee8ab051814638680da807a66148e4193c6d02e3ab00
 
 USER root
 RUN apt-get update \
@@ -28,9 +28,9 @@ COPY docker/stack.py /opt/zovereign/stack.py
 RUN zakurad --version && ztreamerd --version && grpcurl --version
 
 ENV DATA_DIR=/data \
-    ZAKURA_VERSION=1.9.0 \
-    ZAKURA_DB_MAJOR=32 \
-    ZTREAMER_VERSION=v0.2.0 \
+    ZAKURA_VERSION=1.9.3 \
+    ZAKURA_DB_MAJOR=35 \
+    ZTREAMER_VERSION=v0.4.3-nu8 \
     PYTHONUNBUFFERED=1
 WORKDIR /opt/zovereign
 VOLUME ["/data"]

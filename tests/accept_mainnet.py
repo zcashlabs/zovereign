@@ -17,6 +17,7 @@ import stack
 root = Path(os.environ.get('DATA_DIR', '/data'))
 index_dir = root / 'ztreamer-index'
 print(json.dumps({
+    'database_version': (root / 'zakura/state/v35/mainnet/version').read_text().strip(),
     'node': stack.blockchain_info(),
     'ztreamer': stack.grpc('GetLightdInfo'),
     'served_compact_block': stack.health(),
@@ -54,9 +55,11 @@ def wait_healthy(container, timeout):
 
 def probe(container):
     result = json.loads(docker("exec", container, "python3", "-c", PROBE))
+    if result["database_version"] != "35.0.0":
+        raise RuntimeError("Verify the converted archive before acceptance")
     if result["leftover_archives"]:
         raise RuntimeError(f"Bootstrap artifacts were not removed: {result['leftover_archives']}")
-    if result["node"]["blocks"] < result["snapshots"]["zakura"]["height"]:
+    if result["node"]["blocks"] < int(result["snapshots"]["zakura"]["height"]):
         raise RuntimeError("Node tip is below its imported snapshot height")
     if "data.mdb" not in result["ztreamer_index_files"]:
         raise RuntimeError(f"ztreamer LMDB index is missing data.mdb: {result['ztreamer_index_files']}")
@@ -91,6 +94,8 @@ def main():
         logs = docker("logs", "--since", since, args.container)
         if "Downloading " in logs or "Reusing existing zakura database" not in logs:
             raise RuntimeError("Restart did not reuse the bootstrapped Zakura database")
+        if report["after_restart"]["node"]["blocks"] < report["before_restart"]["node"]["blocks"] - 1:
+            raise RuntimeError("Node height regressed across restart")
         report["restart_without_download"] = True
     report["passed"] = True
     rendered = json.dumps(report, indent=2)
