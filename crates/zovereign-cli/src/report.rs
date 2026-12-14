@@ -113,7 +113,11 @@ pub(super) fn health(
             &mut out,
             style,
             "Container",
-            "Stopped. Run `zovereign start` when you want the node running.",
+            if v["readiness"]["support"] == "exceeded" {
+                "Stopped. This release cannot follow Mainnet past its support limit."
+            } else {
+                "Stopped. Run `zovereign start` when you want the node running."
+            },
         );
         Mark::Info.row(
             &mut out,
@@ -279,6 +283,9 @@ impl<'a> Overview<'a> {
         if !self.status["pending_operation"].is_null() {
             return "An update was interrupted. Run `zovereign doctor` before changing anything else.".into();
         }
+        if let Some(action) = self.status["readiness"]["action"].as_str() {
+            return action.to_owned();
+        }
         if self.intentionally_stopped() {
             return "Run `zovereign start` when you want the node running.".into();
         }
@@ -321,7 +328,11 @@ impl<'a> Overview<'a> {
         };
         let runtime = self.runtime();
         let ready = wallet_ready(self.status);
-        let (mark, verdict) = if ready {
+        let (mark, verdict) = if self.status["readiness"]["consensus"]["state"] == "incompatible"
+            || self.status["readiness"]["support"] == "exceeded"
+        {
+            (Mark::Fail, "Needs attention")
+        } else if ready {
             (Mark::Pass, "Ready")
         } else if self.intentionally_stopped() {
             (Mark::Info, "Stopped")
@@ -333,6 +344,11 @@ impl<'a> Overview<'a> {
             (Mark::Wait, stage(runtime))
         };
         let mut out = mark.heading(style, "Zovereign:", verdict);
+        super::progress::network(
+            &mut out,
+            &self.status["readiness"],
+            super::progress::Scope::Brief,
+        );
 
         if let Some(line) = snapshot_line(runtime) {
             row(&mut out, Mark::Wait, "Snapshot", &line);
@@ -522,6 +538,8 @@ pub(super) fn doctor(
         || c.corruption.is_some();
     let retry = if pending {
         "Resolve the interrupted update first.".to_owned()
+    } else if d.readiness["support"] == "exceeded" {
+        "The installed release has reached its Mainnet limit. Keep the original data and review the upgrade first.".to_owned()
     } else if !cfg.desired_running {
         format!("Leave the node stopped until you choose `{cmd} start`.")
     } else if constrained {

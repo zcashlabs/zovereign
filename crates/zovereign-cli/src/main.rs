@@ -897,7 +897,9 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
                 let status = (v["ready"] == false && v["reason"].is_null())
                     .then(|| m.status().ok())
                     .flatten();
-                report::health(&v, status.as_ref(), style, cli.detail())
+                let mut text = report::health(&v, status.as_ref(), style, cli.detail());
+                progress::network(&mut text, &v["readiness"], progress::Scope::Full);
+                text
             })?;
             return Ok(if v["ready"] == true { 0 } else { 1 });
         }
@@ -924,7 +926,10 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
         Commands::Doctor => {
             let diagnosis = m.diagnose()?;
             print_report(&diagnosis.summary(), cli, |style| {
-                report::doctor(&diagnosis, style, cli.detail(), cli.config_dir.as_deref())
+                let mut text =
+                    report::doctor(&diagnosis, style, cli.detail(), cli.config_dir.as_deref());
+                progress::network(&mut text, &diagnosis.readiness, progress::Scope::Full);
+                text
             })?;
             return Ok(0);
         }
@@ -1270,7 +1275,7 @@ Preflight check: ✅ Ready
         assert_eq!(
             plain_status,
             "\
-Zovereign: ready (running)
+Zovereign: Ready (running)
 Zakura: 3634648 of about 3634650 blocks (2 behind)
 Health: healthy; container: zovereign
 Ready. Run `zovereign connect` to connect your wallet.
@@ -1290,7 +1295,7 @@ Ready. Run `zovereign connect` to connect your wallet.
             super::style::Detail::Summary,
         );
         assert!(colored_status
-            .contains("\x1b[1mZovereign:\x1b[0m \x1b[1;32mready\x1b[0m (\x1b[32mrunning\x1b[0m)"));
+            .contains("\x1b[1mZovereign:\x1b[0m \x1b[1;32mReady\x1b[0m (\x1b[32mrunning\x1b[0m)"));
         assert!(colored_status.contains("\x1b[1mHealth\x1b[0m: \x1b[1;32mhealthy\x1b[0m"));
 
         let health = json!({"ready": true, "available": false, "status": "ok"});
