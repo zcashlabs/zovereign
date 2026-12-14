@@ -142,15 +142,20 @@ recursively change ownership of unrelated host files.
 
 ## Upgrading an existing archive
 
-New installations require a format-35 Mainnet archive. Zovereign refuses
-image replacements that change the database format, so an existing Zakura
-1.9.0 installation with a format-32 archive cannot use a regular update.
-Keep its original volume. Never point an older binary at a newer database.
+New installations require a format-35 Mainnet archive. Existing installations
+with Zakura 1.9.0 and Ztreamer v0.2.0 can use the
+[offline copy procedure](testing/nu8.md). The original database, identity and
+index stay on their source volumes. The copy includes a separately mounted
+Ztreamer index. Switching to the candidate requires downtime.
 
-A format-30 snapshot marker can describe a database that Zakura 1.9.0 already
-migrated to format 32. Then `/data/zakura/state/v32/mainnet/version` reports
-`32.0.0`, while `db_major: 30` in `/data/zakura/.bootstrap.json` still
-describes the snapshot that seeded this installation. Keep the original marker.
+A format-30 snapshot marker can describe a database already migrated to
+format 32. Then `/data/zakura/state/v32/mainnet/version` reports `32.0.0`,
+while `db_major: 30` in `/data/zakura/.bootstrap.json` still describes the
+snapshot that seeded this installation. Zovereign checks the database version,
+RocksDB identity, current manifest and transaction files independently. Keep
+the original marker.
+An actual format-30 database or a lightwalletd deployment needs a separate
+upgrade procedure. Never point an older binary at a newer database.
 
 ## Serving remote clients with TLS
 

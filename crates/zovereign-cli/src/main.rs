@@ -95,6 +95,21 @@ enum Commands {
         #[arg(long, default_value_t = DEFAULT_P2P_PORT)]
         p2p_port: u16,
     },
+    /// Check or migrate an existing Mainnet format-32 installation onto a new volume.
+    Migrate {
+        /// An already built or pulled combined format-35 image.
+        #[arg(long)]
+        image: String,
+        /// A separate, pre-created empty Docker volume.
+        #[arg(long)]
+        volume: String,
+        /// Trusted format-32 base image digest for a stopped container whose original image is missing.
+        #[arg(long)]
+        source_template: Option<String>,
+        /// Report required space without stopping the node or writing data.
+        #[arg(long)]
+        check: bool,
+    },
     /// Adopt a README/Compose deployment without changing its container.
     Adopt {
         #[arg(long, default_value = DEFAULT_CONTAINER)]
@@ -771,6 +786,40 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
             let checks = m.preflight()?;
             print_preflight(&checks, cli, PreflightFooter::ShowNextStep)?;
             return Ok(if checks["ready"] == true { 0 } else { 1 });
+        }
+        Commands::Migrate {
+            image,
+            volume,
+            source_template,
+            check,
+        } => {
+            let plan = m.migrate(image, volume, source_template.as_deref(), |report| {
+                if *check {
+                    return Ok(false);
+                }
+                eprintln!("{} → {}. Required {} bytes, available {} bytes.",
+                    report["source_volume"], report["volume"], report["required_bytes"], report["available_bytes"]);
+                if report["source_image_available"] == false {
+                    eprintln!("The original image is missing. Your template supplies configuration defaults only.");
+                    eprintln!("Rollback will restore the stopped container and volumes. It cannot recover the original image.");
+                } else {
+                    eprintln!("Running nodes will stop for the offline copy, conversion and catch-up.");
+                }
+                eprintln!("Keep the original volumes and an independent backup. Older versions cannot open the upgraded copy.");
+                eprint!("Type migrate to confirm the one-way upgrade on the copy: ");
+                io::stderr().flush()?;
+                let mut line = String::new();
+                io::stdin().read_line(&mut line)?;
+                if line.trim() != "migrate" {
+                    return Err(anyhow::anyhow!("Cancelled before shutdown").into());
+                }
+                Ok(true)
+            })?;
+            if !cli.json && plan["sufficient_space"] == false {
+                eprintln!("Insufficient space for the copy. Use a larger destination volume. The original node was not stopped.");
+            }
+            print_value(&plan, cli)?;
+            return Ok(i32::from(plan["can_migrate"] == false));
         }
         Commands::Setup {
             image,

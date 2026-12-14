@@ -117,6 +117,72 @@ class BootstrapTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def migration_source(self, original):
+        target = self.root / "zakura"
+        db = target / "state/v32/mainnet"
+        jars = db / "static_files"
+        jars.mkdir(parents=True)
+        for name, content in (("CURRENT", "MANIFEST-000004\n"), ("IDENTITY", "test-db"),
+                              ("version", "32.0.0"), ("MANIFEST-000004", "manifest")):
+            (db / name).write_text(content)
+        for ext in ("", ".conf", ".off", ".blk", ".sum"):
+            (jars / f"static_file_transactions_1_499999{ext}").write_bytes(b"fixture")
+        (self.root / ".stack.lock").touch()
+        (self.root / "ztreamer-index").mkdir()
+        (self.root / "ztreamer-index/data.mdb").write_bytes(b"test index")
+        (self.root / "identity").mkdir()
+        (self.root / "identity/node").write_bytes(b"node identity")
+        stack.write_json(target / ".bootstrap.json", {"network": "mainnet", "snapshot_kind": "archive",
+                         "db_major": original, "sha256": "a"*64, "size": 100, "url": "https://example.invalid/original"})
+        return db
+
+    def test_old_marker_is_not_a_migration_request(self):
+        db = self.migration_source(30)
+        marker = self.root / "zakura/.bootstrap.json"
+        original = marker.read_bytes()
+        with patch.dict(os.environ, {"ZAKURA_DB_MAJOR": "32"}):
+            stack.bootstrap("zakura", self.root, "invalid", 100, 0)
+            (db / "CURRENT").write_text("MANIFEST-999999")
+            with self.assertRaises(stack.StackError):
+                stack.bootstrap("zakura", self.root, "invalid", 100, 0)
+        self.assertEqual(original, marker.read_bytes())
+        with self.assertRaisesRegex(stack.StackError, "migrate"):
+            stack.bootstrap("zakura", self.root, "invalid", 100, 0)
+
+    @unittest.skipUnless(sys.platform == "linux", "GNU cp and du run in the Linux runtime")
+    def test_copy_migrate_and_reopen_both_provenances(self):
+        self.migration_source(32)
+        marker = self.root / "zakura/.bootstrap.json"
+        for original in (30, 32):
+            stack.write_json(marker, {**json.loads(marker.read_text()), "db_major": original})
+            with tempfile.TemporaryDirectory() as temp, patch.object(stack.shutil, "disk_usage") as usage:
+                dest = Path(temp)
+                usage.return_value.free = 1
+                self.assertFalse(stack.migration(self.root, dest)["sufficient_space"])
+                with self.assertRaisesRegex(stack.StackError, "needs"):
+                    stack.migration(self.root, dest, True)
+                self.assertFalse(list(dest.iterdir()))
+                usage.return_value.free = 30*1024**3
+                with patch.object(stack.subprocess, "run", side_effect=OSError("interruption")), \
+                        patch.object(stack.subprocess, "check_output", return_value=b"1024"):
+                    with self.assertRaisesRegex(OSError, "interruption"):
+                        stack.migration(self.root, dest, True)
+                self.assertFalse((dest / ".migration-35.json").exists())
+                stack.migration(self.root, dest, True)
+                stack.bootstrap("zakura", dest, "invalid", 100, 0)
+                # Simulate Zakura's native directory move, not a real chain conversion.
+                new = dest / "zakura/state/v35/mainnet"
+                new.parent.mkdir()
+                (dest / "zakura/state/v32/mainnet").rename(new)
+                (new / "version").write_text("35.0.0")
+                stack.bootstrap("zakura", dest, "invalid", 100, 0)
+                self.assertEqual((dest / "zakura/.bootstrap.json").read_bytes(), marker.read_bytes())
+                self.assertEqual((dest / "identity/node").read_bytes(), b"node identity")
+                self.assertEqual((dest / "ztreamer-index/data.mdb").read_bytes(), b"test index")
+                self.assertTrue((self.root / "zakura/state/v32/mainnet").is_dir())
+                with patch.dict(os.environ, {"ZAKURA_DB_MAJOR":"32"}), self.assertRaises(stack.StackError):
+                    stack.bootstrap("zakura", dest, "invalid", 100, 0)
+
     def test_selects_highest_compatible_archive_from_mixed_catalog(self):
         with publisher() as server:
             fixtures(server)

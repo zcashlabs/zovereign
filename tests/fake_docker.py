@@ -51,6 +51,11 @@ if a[0] == 'pull':
         s['images'][a[1]] = copy.deepcopy(image)
         s['images'][image['Id']] = copy.deepcopy(image)
     finish('pulled')
+if a[:2] == ['volume','inspect']: finish([{"Name":a[2]}])
+if a[0] == 'ps' and '-aq' in a: finish('')
+if a[0] == 'run' and a[-1] in ('copy','check'):
+    if a[-1]=='copy' and s.get('copy_error'): finish(error='injected copy interruption')
+    finish({'sufficient_space': s.get('migration_space', True), 'required_bytes':200, 'available_bytes':500})
 if a[:2] == ['volume','create']: finish(a[2])
 if a[0] == 'run': finish({'free_bytes':s.get('free_bytes',800*1024**3),'cpu_compatible':True,'total_bytes':1024**4})
 if a[0] in ('start','stop','restart'):
@@ -70,6 +75,11 @@ if a[0] == 'create':
     import copy
     c = copy.deepcopy(next(iter(s['containers'].values()),s['template']))
     c.update(Id='replacement', Name='/'+a[a.index('--name')+1], Image=a[-1])
+    c['Config'] = copy.deepcopy(s['images'][a[-1]]['Config'])
+    c['Mounts'] = []
+    for mount in (a[n+1] for n,v in enumerate(a) if v=='--mount'):
+        spec = dict(part.split('=',1) for part in mount.split(',') if '=' in part)
+        c['Mounts'].append({'Type':spec['type'],'Name':spec['src'],'Destination':spec['dst'],'RW':'readonly' not in mount})
     c['State'] = {'Running':False,'Status':'created'}
     c['HostConfig']['RestartPolicy']['Name'] = 'unless-stopped'
     s['containers']['replacement'] = c
