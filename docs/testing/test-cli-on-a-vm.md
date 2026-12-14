@@ -1,5 +1,7 @@
 # Test the Zovereign CLI on your own VM
 
+For the NU8 candidate, follow the [NU8 test guide](nu8.md).
+
 Choose [A for CLI workflows](#a-test-cli-workflows-with-real-docker) or [B for a real mainnet node](#b-test-a-real-mainnet-node). Both start with the [checkout and test environment](#prepare-a-clean-checkout). If your node is already healthy and you want to test the wallet itself, go directly to the [standalone wallet tests](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/testing/test-wallet.md).
 
 | Path | What you need | What a pass means |

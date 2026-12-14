@@ -24,9 +24,9 @@ pub const MIN_FREE_STORAGE_BYTES: u64 = MIN_FREE_STORAGE_GIB * 1024_u64.pow(3);
 /// Supported Docker CPU architectures for the combined runtime image.
 pub const SUPPORTED_ARCHITECTURES: &[&str] = &["x86_64", "amd64", "aarch64", "arm64"];
 // Keep this approved runtime contract aligned with the root Dockerfile.
-const SUPPORTED_ZAKURA_VERSION: &str = "1.9.0";
-const SUPPORTED_DATABASE_MAJOR: &str = "32";
-const SUPPORTED_ZTREAMER_VERSION: &str = "v0.2.0";
+const SUPPORTED_ZAKURA_VERSION: &str = "1.9.3";
+const SUPPORTED_DATABASE_MAJOR: &str = "35";
+const SUPPORTED_ZTREAMER_VERSION: &str = "v0.4.3-nu8";
 const STATUS_SCRIPT: &str = "import json,pathlib,sys; sys.path.insert(0,'/opt/zovereign'); import stack; print(json.dumps(stack.status(pathlib.Path('/data'))) if hasattr(stack,'status') else json.dumps({'phase':'unknown','message':'This image predates structured status; use logs.'}))";
 const CAPACITY_SCRIPT: &str = "import json,shutil,pathlib,platform; d=shutil.disk_usage('/data'); c=pathlib.Path('/proc/cpuinfo').read_text(); print(json.dumps({'free_bytes':d.free,'total_bytes':d.total,'cpu_compatible':platform.machine() not in ('x86_64','amd64') or all(any(x==f for x in c.split()) for f in ('bmi2','adx'))}))";
 
@@ -1266,7 +1266,7 @@ pub(crate) fn recreate_args(
 mod tests {
     use super::*;
     fn image() -> Value {
-        json!({"Config":{"Env":["ZAKURA_VERSION=1.9.0","ZAKURA_DB_MAJOR=32","ZTREAMER_VERSION=v0.2.0","DATA_DIR=/data"],"Entrypoint":["/usr/bin/tini","--","python3","/opt/zovereign/stack.py"],"Cmd":["run"]}})
+        json!({"Config":{"Env":["ZAKURA_VERSION=1.9.3","ZAKURA_DB_MAJOR=35","ZTREAMER_VERSION=v0.4.3-nu8","DATA_DIR=/data"],"Entrypoint":["/usr/bin/tini","--","python3","/opt/zovereign/stack.py"],"Cmd":["run"]}})
     }
     fn container() -> Value {
         let mut i = image();
@@ -1292,7 +1292,7 @@ mod tests {
         ] {
             assert!(args.contains(&expected.to_string()), "{expected}");
         }
-        assert!(!args.contains(&"ZAKURA_DB_MAJOR=32".into()));
+        assert!(!args.contains(&"ZAKURA_DB_MAJOR=35".into()));
     }
     #[test]
     fn update_uses_new_image_provenance_and_keeps_user_labels() {

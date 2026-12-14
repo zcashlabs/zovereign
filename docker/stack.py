@@ -240,7 +240,7 @@ def validate_snapshot(kind, item):
         raise StackError(f"{kind} snapshot must have a SHA-256 checksum")
     http_url(item.get("url"))
     positive_int(item.get("size"), f"{kind} snapshot size")
-    if item.get("snapshot_kind") != "archive" or item.get("db_major") != int(os.environ.get("ZAKURA_DB_MAJOR", "32")):
+    if item.get("snapshot_kind") != "archive" or item.get("db_major") != int(os.environ.get("ZAKURA_DB_MAJOR", "35")):
         raise StackError("Zakura snapshot must be an archive with the image's supported database major")
 
 
@@ -250,7 +250,7 @@ def choose_snapshot(kind, manifest_url):
     manifest = fetch_json(http_url(manifest_url))
     if not isinstance(manifest, list):
         raise StackError("Zakura manifest must contain a snapshot list")
-    supported_major = int(os.environ.get("ZAKURA_DB_MAJOR", "32"))
+    supported_major = int(os.environ.get("ZAKURA_DB_MAJOR", "35"))
     candidates = [entry for entry in manifest if isinstance(entry, dict)
                   and entry.get("network") == "mainnet"
                   and entry.get("snapshot_kind") == "archive"
@@ -379,7 +379,7 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
 def valid_database(kind, path):
     if kind != "zakura":
         raise StackError(f"Unsupported snapshot kind: {kind}")
-    database = path / "state" / f"v{os.environ.get('ZAKURA_DB_MAJOR', '32')}" / "mainnet"
+    database = path / "state" / f"v{os.environ.get('ZAKURA_DB_MAJOR', '35')}" / "mainnet"
     if not (database / "CURRENT").is_file() or not any(database.glob("MANIFEST-*")):
         return False
     # A native v32 migration keeps genesis in RocksDB and starts its first jar at 1.

@@ -110,13 +110,10 @@ locally built or preloaded image, explicitly select local mode:
 ```
 
 Local mode never pulls and fails if the image is missing from the selected
-engine. Both modes enforce the same version and capacity checks. Setup and
-adoption currently support Zakura `1.9.0`, database major `32` and ztreamer
-`v0.2.0`; other or incomplete version tuples are rejected. Update this policy
-alongside the bundled image after reviewing compatibility. The runtime validates
-Mainnet/archive mode and snapshot compatibility before serving compact blocks.
-Adoption preserves the existing container and never refreshes its image. For a
-format-30 installation, see the [upgrade options and current CLI limits](single-container.md#upgrading-to-the-format-32-archive).
+engine. Both modes enforce the same version and capacity checks. Fresh setup requires
+Zakura 1.9.3, archive format 35 and Ztreamer v0.4.3-nu8. Adoption requires
+the same runtime. Use the [NU8 test guide](testing/nu8.md) for local candidate builds.
+A regular update continues to reject mismatched database formats.
 
 After setup, `status --watch` follows snapshot progress and live node checkpoints.
 If your runtime image predates structured status, use `logs` and `health` to

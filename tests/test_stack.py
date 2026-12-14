@@ -96,13 +96,13 @@ def publisher():
 
 
 def fixtures(server):
-    node = archive({"state/v32/mainnet/CURRENT": b"MANIFEST-000001\n",
-                    "state/v32/mainnet/MANIFEST-000001": b"manifest",
-                    "state/v32/mainnet/000001.sst": os.urandom(8192),
-                    **{f"state/v32/mainnet/static_files/static_file_transactions_1_499999{ext}": b"fixture"
+    node = archive({"state/v35/mainnet/CURRENT": b"MANIFEST-000001\n",
+                    "state/v35/mainnet/MANIFEST-000001": b"manifest",
+                    "state/v35/mainnet/000001.sst": os.urandom(8192),
+                    **{f"state/v35/mainnet/static_files/static_file_transactions_1_499999{ext}": b"fixture"
                        for ext in ("", ".conf", ".off", ".blk", ".sum")}})
     node_info = {"network": "mainnet", "snapshot_kind": "archive", "roles": ["latest"], "height": 100,
-                 "zakura_version": "1.9.0", "db_major": 32, "size_bytes": len(node),
+                 "zakura_version": "1.9.3", "db_major": 35, "size_bytes": len(node),
                  "sha256": hashlib.sha256(node).hexdigest(), "url": server["url"] + "/node.tar.zst"}
     server["files"].update({"/node.tar.zst": node,
                             "/node.json": json.dumps([node_info]).encode()})
@@ -141,7 +141,7 @@ class BootstrapTests(unittest.TestCase):
         with publisher() as server:
             fixtures(server)
             item = json.loads(server["files"]["/node.json"])[0]
-            compatible = {**item, "roles": ["daily"], "zakura_version": "1.9.0-rc2"}
+            compatible = {**item, "roles": ["daily"], "zakura_version": "1.9.3-rc2"}
             incompatible = {**item, "db_major": 31, "zakura_version": "1.8.9", "height": 200,
                             "url": server["url"] + "/incompatible.tar.zst"}
             server["files"]["/node.json"] = json.dumps([incompatible, compatible]).encode()
@@ -150,8 +150,8 @@ class BootstrapTests(unittest.TestCase):
 
             marker = json.loads((self.root / "zakura/.bootstrap.json").read_text())
             self.assertEqual(marker["url"], compatible["url"])
-            self.assertEqual(marker["zakura_version"], "1.9.0-rc2")
-            self.assertEqual(marker["db_major"], 32)
+            self.assertEqual(marker["zakura_version"], "1.9.3-rc2")
+            self.assertEqual(marker["db_major"], 35)
             self.assertTrue(stack.valid_database("zakura", self.root / "zakura"))
             self.assertFalse(any(path == "/incompatible.tar.zst" for path, _ in server["requests"]))
 
@@ -160,12 +160,12 @@ class BootstrapTests(unittest.TestCase):
             stack.bootstrap("zakura", self.root, server["url"] + "/node.json", 2048, 0)
             self.assertEqual(server["requests"], requests)
 
-    def test_reuse_requires_v32_static_transaction_files(self):
+    def test_reuse_requires_v35_static_transaction_files(self):
         with publisher() as server:
             fixtures(server)
             url = server["url"] + "/node.json"
             stack.bootstrap("zakura", self.root, url, 65536, 0)
-            segment = self.root / "zakura/state/v32/mainnet/static_files/static_file_transactions_1_499999"
+            segment = self.root / "zakura/state/v35/mainnet/static_files/static_file_transactions_1_499999"
             segment.unlink()
             server["requests"].clear()
             with self.assertRaisesRegex(stack.StackError, "incomplete"):
@@ -179,7 +179,7 @@ class BootstrapTests(unittest.TestCase):
             stack.bootstrap("zakura", self.root, server["url"] + "/node.json", 65536, 0)
 
         node = self.root / "zakura"
-        files = node / "state/v32/mainnet/static_files"
+        files = node / "state/v35/mainnet/static_files"
         first = files / "static_file_transactions_1_499999"
         later = files / "static_file_transactions_500000_999999"
         extensions = ("", ".conf", ".off", ".blk", ".sum")
@@ -227,7 +227,7 @@ class BootstrapTests(unittest.TestCase):
                 None,
             ]).encode()
 
-            with self.assertRaisesRegex(stack.StackError, "No compatible mainnet archive.*database major 32"):
+            with self.assertRaisesRegex(stack.StackError, "No compatible mainnet archive.*database major 35"):
                 stack.bootstrap("zakura", self.root, server["url"] + "/node.json", 2048, 0)
 
             self.assertEqual(server["requests"], [("/node.json", None)])
@@ -378,7 +378,7 @@ class BootstrapTests(unittest.TestCase):
     def test_missing_database_cleans_staging_but_keeps_download(self):
         with publisher() as server:
             fixtures(server)
-            body = archive({"state/v32/mainnet/other": b"not a database"})
+            body = archive({"state/v35/mainnet/other": b"not a database"})
             manifest = json.loads(server["files"]["/node.json"])
             manifest[0].update(size_bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
             server["files"].update({"/node.tar.zst": body, "/node.json": json.dumps(manifest).encode()})
@@ -509,7 +509,7 @@ class RealBinaryTests(unittest.TestCase):
             config = root / "offline.toml"
             config.write_text("[network]\ninitial_mainnet_peers = []\n")
             output_path = root / "node.log"
-            with patch.dict(os.environ, {"ZAKURA_DB_MAJOR": "32", "ZAKURA_VERSION": "1.9.0", "ZAKURA_SNAPSHOT_MANIFEST": "http://example.invalid/snapshots.json"}):
+            with patch.dict(os.environ, {"ZAKURA_DB_MAJOR": "35", "ZAKURA_VERSION": "1.9.3", "ZAKURA_SNAPSHOT_MANIFEST": "http://example.invalid/snapshots.json"}):
                 env = stack.zakura_environment(root)
             with output_path.open("w") as output:
                 process = subprocess.Popen(["zakurad", "--config", str(config), "start"], env=env,
