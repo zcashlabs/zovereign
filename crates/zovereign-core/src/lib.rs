@@ -7,6 +7,7 @@ pub mod config;
 pub mod docker;
 pub mod doctor;
 pub mod manager;
+mod migration;
 pub mod startup;
 pub use config::{Config, StateStore};
 pub use docker::Docker;

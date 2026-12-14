@@ -232,6 +232,10 @@ def fetch_json(url):
 
 
 def validate_snapshot(kind, item):
+    validate_archive(kind, item, int(os.environ.get("ZAKURA_DB_MAJOR", "35")))
+
+
+def validate_archive(kind, item, expected_major):
     if kind != "zakura":
         raise StackError(f"Unsupported snapshot kind: {kind}")
     if not isinstance(item, dict) or item.get("network") != "mainnet":
@@ -240,7 +244,7 @@ def validate_snapshot(kind, item):
         raise StackError(f"{kind} snapshot must have a SHA-256 checksum")
     http_url(item.get("url"))
     positive_int(item.get("size"), f"{kind} snapshot size")
-    if item.get("snapshot_kind") != "archive" or item.get("db_major") != int(os.environ.get("ZAKURA_DB_MAJOR", "35")):
+    if item.get("snapshot_kind") != "archive" or item.get("db_major") != expected_major:
         raise StackError("Zakura snapshot must be an archive with the image's supported database major")
 
 
@@ -376,10 +380,11 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
         raise StackError("Snapshot checksum mismatch; discarded the corrupt archive")
 
 
-def valid_database(kind, path):
+def valid_database(kind, path, major=None):
     if kind != "zakura":
         raise StackError(f"Unsupported snapshot kind: {kind}")
-    database = path / "state" / f"v{os.environ.get('ZAKURA_DB_MAJOR', '35')}" / "mainnet"
+    major = major or int(os.environ.get("ZAKURA_DB_MAJOR", "35"))
+    database = path / "state" / f"v{major}" / "mainnet"
     if not (database / "CURRENT").is_file() or not any(database.glob("MANIFEST-*")):
         return False
     # A native v32 migration keeps genesis in RocksDB and starts its first jar at 1.
@@ -387,6 +392,75 @@ def valid_database(kind, path):
     segments = (database / "static_files").glob("static_file_transactions_[01]_[0-9]*.conf")
     return any(all(segment.with_suffix(ext).is_file() for ext in ("", ".off", ".blk", ".sum"))
                for segment in segments)
+
+
+def verify_database(target, major):
+    state = target / "state"
+    db = state / f"v{major}/mainnet"
+    if set(state.glob("v[0-9]*/mainnet")) != {db} or not valid_database("zakura", target, major):
+        raise StackError(f"Expected one complete format-{major} mainnet database with static transaction files")
+    current = (db / "CURRENT").read_text().strip()
+    if (not re.fullmatch(r"MANIFEST-[0-9]+", current) or not (db / current).is_file()
+            or (db / "version").read_text().strip() != f"{major}.0.0"
+            or not (db / "IDENTITY").read_bytes().strip()):
+        raise StackError(f"Incomplete format-{major} database. Check version, identity and manifest.")
+
+
+def validate_installed_database(kind, target, item):
+    # The marker describes the download. It must never be rewritten on migration.
+    major = int(os.environ.get("ZAKURA_DB_MAJOR", "35"))
+    original = item.get("db_major") if isinstance(item, dict) else None
+    if original == major:
+        validate_snapshot(kind, item)
+        if not valid_database(kind, target):
+            raise StackError(f"Previously bootstrapped {kind} database is incomplete; refusing to replace it")
+        return
+    if original not in (30, 32) or major not in (32, 35):
+        raise StackError("Unsupported snapshot provenance or database major")
+    validate_archive(kind, item, original)
+    if major == 35 and not (target / "state/v35/mainnet").exists():
+        # Only a sealed offline copy may enter Zakura's native conversion path.
+        seal = target.parent / ".migration-35.json"
+        if not seal.is_file() or json.loads(seal.read_text()) != {"source": 32, "marker": sha256(target / ".bootstrap.json")}:
+            raise StackError("Unsupported database major. Use zovereign migrate --check for an existing format-32 volume.")
+        major = 32
+    verify_database(target, major)
+
+
+def migration(source, destination, copy=False):
+    """Only the destination is writable. Never copy a running RocksDB database."""
+    if any(destination.iterdir()):
+        raise StackError("Migration requires an empty, separate destination volume")
+    marker = source / "zakura/.bootstrap.json"
+    item = json.loads(marker.read_text())
+    if not isinstance(item, dict) or item.get("db_major") not in (30, 32):
+        raise StackError("Expected a format-30 or format-32 archive marker")
+    validate_archive("zakura", item, item["db_major"])
+    verify_database(source / "zakura", 32)
+    if not (source / ".stack.lock").is_file():
+        raise StackError("Missing supervisor lock file. Verify the source installation.")
+    if not (source / "ztreamer-index/data.mdb").is_file() or not (source / "ztreamer-index/data.mdb").stat().st_size:
+        raise StackError("Missing Ztreamer index. Check index mount or rebuild it separately.")
+    size = int(subprocess.check_output(["du", "-s", "-B1", str(source)]).split()[0])
+    required = size + 20 * 1024**3
+    free = shutil.disk_usage(destination).free
+    report = {"source_bytes": size, "required_bytes": required, "available_bytes": free,
+              "source_format": 32, "target_format": 35, "snapshot_format": item["db_major"],
+              "sufficient_space": free >= required}
+    if not copy:
+        return report
+    if free < required:
+        raise StackError(f"Migration needs {required} bytes, only {free} available. Source retained.")
+    with (source / ".stack.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        subprocess.run(["cp", "-a", "--sparse=always", f"{source}/.", str(destination)], check=True)
+        verify_database(destination / "zakura", 32)
+        if sha256(marker) != sha256(destination / "zakura/.bootstrap.json"):
+            raise StackError("Copy failed marker verification")
+        subprocess.run(["sync", "-f", str(destination)], check=True)
+        write_json(destination / ".migration-35.json", {"source": 32, "marker": sha256(marker)})
+        subprocess.run(["sync", "-f", str(destination)], check=True)
+    return report
 
 
 def extract(kind, archive, destination, reserve_bytes):
@@ -427,9 +501,7 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes):
     descriptor = cache / f"{kind}.json"
     staging = cache / f"{kind}.restore"
     if marker.is_file():
-        validate_snapshot(kind, json.loads(marker.read_text()))
-        if not valid_database(kind, target):
-            raise StackError(f"Previously bootstrapped {kind} database is incomplete; refusing to replace it")
+        validate_installed_database(kind, target, json.loads(marker.read_text()))
         archive.unlink(missing_ok=True)
         descriptor.unlink(missing_ok=True)
         log(f"Reusing existing {kind} database; no snapshot download")

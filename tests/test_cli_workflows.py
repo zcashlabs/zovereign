@@ -39,6 +39,134 @@ class Workflows(unittest.TestCase):
         if config.exists():
             shutil.rmtree(config)
         s=self.state();s['containers']={};s['calls']=[];self.save(s)
+    def old_runtime(self):
+        state = self.state()
+        legacy = ["ZAKURA_VERSION=1.9.0", "ZAKURA_DB_MAJOR=32", "ZTREAMER_VERSION=v0.2.0", "DATA_DIR=/data"]
+        state["images"]["sha256:old"]["Config"]["Env"] = legacy
+        c = state["containers"]["original"]
+        c["Config"]["Env"] = legacy
+        c["Mounts"].append({"Type":"volume","Destination":"/data/ztreamer-index","RW":True,"Name":"separate-index"})
+        c["HostConfig"]["Mounts"] = [{"Target":"/data/ztreamer-index","VolumeOptions":{"Subpath":"ztreamer-index"}}]
+        self.save(state)
+
+    def migrate_copy(self, answer, success):
+        result = subprocess.run([str(BINARY), "--config-dir", str(self.root / "config"), "--json", "--yes",
+                                 "migrate", "--volume", "copy", "--image", "candidate"],
+                                env=self.env, text=True, capture_output=True, input=answer+"\n")
+        self.assertEqual(result.returncode == 0, success, result.stderr + result.stdout)
+
+    def missing_source(self):
+        self.old_runtime()
+        state = self.state()
+        template = "sha256:" + "a" * 64
+        state["images"][template] = state["images"].pop("sha256:old")
+        state["images"][template]["Id"] = template
+        state["containers"]["original"]["State"].update(
+            Running=False, Status="exited", ExitCode=1, StartedAt="2026-12-07T00:00:00Z")
+        state["calls"] = []
+        self.save(state)
+        return template
+
+    def test_missing_image_allows_only_read_only_checks_by_default(self):
+        template = self.missing_source()
+        check = ["update", "--local-image", "--image", "candidate"]
+        result = json.loads(self.cli(*check, "--check").stdout)
+        self.assertFalse(result["current_image_available"])
+        self.assertEqual(result["current_contract"]["database_major"], "32")
+        self.assertFalse(result["compatible"])
+        self.assertIn("Original image missing", self.human(*check, "--check").stdout)
+        self.cli(*check, "--yes", ok=False)
+        plan = ["migrate", "--check", "--image", "candidate", "--volume", "copy"]
+        blocked = json.loads(self.cli(*plan, ok=False).stdout)
+        self.assertTrue(blocked["sufficient_space"])
+        self.assertFalse(blocked["can_migrate"])
+        self.migrate_copy("migrate", False)
+        state = self.state()
+        state["migration_space"] = False
+        self.save(state)
+        low = json.loads(self.cli(*plan, "--source-template", template, ok=False).stdout)
+        self.assertFalse(low["can_migrate"])
+        self.assertFalse(low["sufficient_space"])
+        self.assertFalse(any(c[0] in ("stop", "rename", "create", "start", "update")
+                             or (c[0] == "run" and c[-1] == "copy") for c in self.state()["calls"]))
+
+    def test_recovery_template_checks_source_before_writing(self):
+        template = self.missing_source()
+        check = ["migrate", "--check", "--image", "candidate", "--volume", "copy", "--source-template"]
+        self.cli(*check, "untrusted:latest", ok=False)
+        initial = self.state()
+        for field, new_value in (("Entrypoint", ["wrong"]), ("Env", ENV), ("User", "different"),
+                                 ("Healthcheck", {"Test":["NONE"]})):
+            state = copy.deepcopy(initial)
+            state["images"][template]["Config"][field] = new_value
+            self.save(state)
+            self.cli(*check, template, ok=False)
+        initial["containers"]["original"]["State"].update(Running=True, Status="running")
+        self.save(initial)
+        self.cli(*check, template, ok=False)
+        self.assertFalse(any(c[0] == "stop" for c in self.state()["calls"]))
+
+    def test_missing_source_recovery_and_rollback_keep_original_stopped(self):
+        template = self.missing_source()
+        path = self.root / "config/installation.json"
+        args = ["migrate", "--image", "candidate", "--volume", "copy", "--source-template", template]
+        report = json.loads(self.cli(*args, "--check").stdout)
+        self.assertTrue(report["can_migrate"])
+        self.assertFalse(report["source_image_available"])
+        for answer, expected in [("no", False), ("migrate", True)]:
+            result = subprocess.run([str(BINARY), "--config-dir", str(self.root / "config"), "--json", *args],
+                                    env=self.env, text=True, capture_output=True, input=answer+"\n")
+            self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
+            if not expected:
+                self.assertNotIn("replacement", self.state()["containers"])
+        self.assertFalse(json.loads(path.read_text())["desired_running"])
+        self.cli("start")
+        self.cli("repair", "--action", "rollback", "--yes")
+        restored = json.loads(path.read_text())
+        self.assertFalse(restored["desired_running"])
+        self.assertEqual(restored["volume"], "zovereign-data")
+        self.assertEqual(restored["image"], "sha256:old")
+        self.assertFalse(self.state()["containers"]["original"]["State"]["Running"])
+        self.assertFalse(any(c[0] in ("start", "stop") and c[-1] == "original" for c in self.state()["calls"]))
+
+    def test_migration_preflight_cancel_low_space(self):
+        self.old_runtime()
+        args = ("migrate", "--image", "candidate", "--volume", "copy", "--check")
+        self.assertTrue(json.loads(self.cli(*args).stdout)["sufficient_space"])
+        self.migrate_copy("yes", False)
+        state = self.state()
+        state["migration_space"] = False
+        self.save(state)
+        self.assertFalse(json.loads(self.cli(*args,ok=False).stdout)["sufficient_space"])
+        self.migrate_copy("migrate", False)
+        self.assertFalse(any(c[0]=="stop" for c in self.state()["calls"]))
+
+    def test_migration_copies_nested_index_and_rolls_back_separate_volume(self):
+        self.old_runtime()
+        self.migrate_copy("migrate", True)
+        cfg = self.root / "config/installation.json"
+        self.assertEqual(json.loads(cfg.read_text())["volume"], "copy")
+        calls = self.state()["calls"]
+        copy_cmd = next(c for c in calls if c[0]=="run" and c[-1]=="copy")
+        self.assertIn("type=volume,src=separate-index,dst=/data/ztreamer-index,readonly,volume-nocopy,volume-subpath=ztreamer-index",copy_cmd)
+        create = next(c for c in calls if c[0]=="create")
+        self.assertIn("type=volume,src=copy,dst=/data",create)
+        self.assertNotIn("separate-index",str(create))
+        self.cli("repair","--action","rollback","--yes")
+        self.assertEqual(json.loads(cfg.read_text())["volume"], "zovereign-data")
+        self.assertTrue(self.state()["containers"]["original"]["State"]["Running"])
+
+    def test_interrupted_copy_can_restore_untouched_volume(self):
+        self.old_runtime()
+        s = self.state()
+        s["copy_error"] = True
+        self.save(s)
+        self.migrate_copy("migrate", False)
+        self.assertFalse(any(c[0]=="create" for c in self.state()["calls"]))
+        self.cli("repair","--action","rollback","--yes")
+        self.assertEqual(json.loads((self.root/"config/installation.json").read_text())["volume"], "zovereign-data")
+        self.assertTrue(self.state()["containers"]["original"]["State"]["Running"])
+
     def test_setup_creates_a_managed_installation(self):
         self.fresh_setup()
         self.cli('setup','--image','candidate','--yes')
