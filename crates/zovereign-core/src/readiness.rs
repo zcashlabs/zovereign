@@ -22,9 +22,9 @@ impl Manager {
             .get("ZAKURA_VERSION")
             .map(String::as_str)
             .unwrap_or("unknown");
-        let last = match version {
-            "1.9.0" => Some(3_660_343),
-            "1.9.3" => Some(3_678_627),
+        let last = match (self.network(), version) {
+            ("mainnet", "1.9.0") => Some(3_660_343),
+            ("mainnet", "1.9.3") => Some(3_678_627),
             _ => None,
         };
         let saved = self.store().root().join("last-height.json");
@@ -49,13 +49,15 @@ impl Manager {
         let action = if mismatch || matches!(state, "approaching" | "reached" | "exceeded") {
             Some(if version == "1.9.0" {
                 "Review the database upgrade with zovereign migrate --help."
+            } else if self.network() == "testnet" {
+                "Run zovereign --testnet update --check."
             } else {
                 "Run zovereign update --check."
             })
         } else {
             None
         };
-        json!({"network":"mainnet","zakura":version,"last_supported_block":last,
+        json!({"network":self.network(),"zakura":version,"last_supported_block":last,
                "support":state,"halt_logged":halted,"height":height,"cached":live.is_none() && height.is_some(),
                "consensus":runtime["consensus"],"action":action})
     }

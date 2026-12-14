@@ -51,8 +51,8 @@ fn choose(prompt: &str, count: usize) -> Result<usize> {
     Ok(choice - 1)
 }
 
-pub(super) fn test(address: &str) -> Result<Value> {
-    probe::test(address)
+pub(super) fn test(address: &str, network: zovereign_core::manager::Network) -> Result<Value> {
+    probe::test(address, network)
 }
 
 fn funnel_on(value: &Value) -> bool {
@@ -141,7 +141,16 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
     let backend = m.local_wallet_backend()?;
     if local {
         let address = format!("http://{backend}");
-        let mut result = probe::test(&address)?;
+        let mut result = probe::test(&address, cli.network())?;
+        if cli.testnet {
+            ensure!(
+                args.wallet_dir.is_none(),
+                "Testnet cannot save an endpoint to the Mainnet wallet"
+            );
+            result["wallet_endpoint_saved"] = json!(false);
+            result["instructions"] = json!("Use this address only in a public Testnet wallet.");
+            return Ok(result);
+        }
         let mut wallet = Command::new("zcash-wallet-cli");
         if let Some(dir) = &args.wallet_dir {
             wallet.arg("--wallet-dir").arg(dir);
@@ -178,7 +187,7 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
         return Ok(result);
     }
     let limits = m.local_wallet_limits()?;
-    probe::test(&format!("http://{backend}"))
+    probe::test(&format!("http://{backend}"), cli.network())
         .context("The local wallet endpoint must serve compact blocks before sharing")?;
     let net = tailnet::discover(cli)?;
     private_only()?;
@@ -216,6 +225,7 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
     };
     let peer = peer.clone();
     let plan = private::Private {
+        testnet: cli.testnet,
         host: net.host,
         peer,
         backend,
@@ -229,7 +239,7 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
     }
     private::start(root, &plan)?;
     let mut result = plan.summary();
-    let mut host_test = probe::test(&plan.address()).context("Private proxy configured but the host TLS/gRPC test failed. Check Tailscale DNS, certificate permission and the private Caddy log; rerun connect or use --remove")?;
+    let mut host_test = probe::test(&plan.address(),cli.network()).context("Private proxy configured but the host TLS/gRPC test failed. Check Tailscale DNS, certificate permission and the private Caddy log; rerun connect or use --remove")?;
     if host_test["wallet_limits"].is_null() {
         host_test["wallet_limits"] = serde_json::to_value(limits)?;
     }

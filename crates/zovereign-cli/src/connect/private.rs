@@ -12,10 +12,10 @@ use std::{
 };
 use zovereign_core::config::atomic_json;
 
-const PORT: u16 = 8443;
-
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Private {
+    #[serde(default)]
+    pub(super) testnet: bool,
     pub(super) host: Device,
     pub(super) peer: Device,
     pub(super) backend: SocketAddr,
@@ -53,6 +53,7 @@ fn configuration(plan: &Private, admin: &str) -> String {
         .join(" ");
     let name = &plan.host.dns;
     let backend = plan.backend;
+    let port = plan.port();
     format!(
         r#"{{
     admin "{admin}"
@@ -65,7 +66,7 @@ fn configuration(plan: &Private, admin: &str) -> String {
         }}
     }}
 }}
-https://{name}:{PORT} {{
+https://{name}:{port} {{
     bind {bind}
     tls {{
         get_certificate tailscale
@@ -113,8 +114,15 @@ pub(super) fn saved(root: &Path) -> Result<Option<Private>> {
 }
 
 impl Private {
+    fn port(&self) -> u16 {
+        if self.testnet {
+            18443
+        } else {
+            8443
+        }
+    }
     pub(super) fn address(&self) -> String {
-        format!("https://{}:{PORT}", self.host.dns)
+        format!("https://{}:{}", self.host.dns, self.port())
     }
     pub(super) fn summary(&self) -> Value {
         json!({"endpoint":self.address(), "allowed_device":self.peer.dns, "device_verified":false,

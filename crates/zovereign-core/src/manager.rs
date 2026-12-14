@@ -21,6 +21,10 @@ pub const MIN_MEMORY_BYTES: u64 = MIN_MEMORY_GIB * 1024_u64.pow(3);
 pub const MIN_FREE_STORAGE_GIB: u64 = 700;
 /// Minimum free storage in bytes required on the data volume during setup.
 pub const MIN_FREE_STORAGE_BYTES: u64 = MIN_FREE_STORAGE_GIB * 1024_u64.pow(3);
+/// Minimum free storage in GiB for a new public Testnet node, which syncs from peers.
+/// A synced Testnet chain and index used 31 GiB in December 2026. This adds the 20 GiB
+/// low-space reserve and room for growth.
+pub const TESTNET_MIN_FREE_STORAGE_GIB: u64 = 60;
 /// Supported Docker CPU architectures for the combined runtime image.
 pub const SUPPORTED_ARCHITECTURES: &[&str] = &["x86_64", "amd64", "aarch64", "arm64"];
 // Keep this approved runtime contract aligned with the root Dockerfile.
@@ -44,6 +48,7 @@ pub struct WalletLimits {
 pub struct Manager {
     docker: Docker,
     store: StateStore,
+    network: Network,
 }
 /// How to read the container's log stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +70,15 @@ pub enum ImageSource {
     Local,
 }
 
+/// The two public chains supported by the node supervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Network {
+    /// The default, production chain.
+    Mainnet,
+    /// Public Testnet with separate data and endpoints.
+    Testnet,
+}
+
 impl Manager {
     /// Return the immutable Docker transport for this installation.
     pub fn docker(&self) -> &Docker {
@@ -81,7 +95,23 @@ impl Manager {
     ///
     /// Returns an error if stored configuration is invalid or an explicit context conflicts with it.
     pub fn new(root: std::path::PathBuf, context: Option<String>) -> Result<Self> {
-        let store = StateStore::new(root);
+        Self::on_network(root, context, Network::Mainnet)
+    }
+
+    /// Select the network before opening any installation. Testnet has its own profile.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid profile or a conflicting context.
+    pub fn on_network(
+        root: std::path::PathBuf,
+        context: Option<String>,
+        network: Network,
+    ) -> Result<Self> {
+        let store = StateStore::new(if network == Network::Testnet {
+            root.join("testnet")
+        } else {
+            root
+        });
         let config = store.load()?;
         if let (Some(c), Some(ctx)) = (&config, &context) {
             if c.context != *ctx {
@@ -91,8 +121,40 @@ impl Manager {
         Ok(Self {
             docker: Docker::new(context.or_else(|| config.map(|c| c.context))),
             store,
+            network,
         })
     }
+    /// Network bound to this profile.
+    pub fn network(&self) -> &'static str {
+        if self.network == Network::Testnet {
+            "testnet"
+        } else {
+            "mainnet"
+        }
+    }
+
+    fn check_network(&self, i: &Value) -> Result<()> {
+        let env = environment(i);
+        if self.network == Network::Testnet && crate::migration::legacy(i)? {
+            bail!("The previous runtime supports Mainnet only");
+        }
+        if env
+            .get("ZOVEREIGN_NETWORK")
+            .map_or("mainnet", String::as_str)
+            != self.network()
+        {
+            bail!("Container network differs from this profile. Select the right network before continuing.");
+        }
+        Ok(())
+    }
+
+    fn minimum_disk_gib(&self) -> u64 {
+        match self.network {
+            Network::Testnet => TESTNET_MIN_FREE_STORAGE_GIB,
+            Network::Mainnet => MIN_FREE_STORAGE_GIB,
+        }
+    }
+
     /// Load the managed installation identity and its desired state.
     ///
     /// # Errors
@@ -148,11 +210,12 @@ impl Manager {
                 .push("The vfs storage driver can use substantial extra disk space".to_string());
         }
         let disk = self.detect_local_storage(&info);
+        let minimum = self.minimum_disk_gib();
         let storage_note = match disk {
             Some(space) => {
-                if space.free_bytes < MIN_FREE_STORAGE_BYTES {
+                if space.free_bytes < minimum * 1024_u64.pow(3) {
                     issues.push(format!(
-                        "Free up space on the Docker data volume (at least {MIN_FREE_STORAGE_GIB} GiB free required; 1 TB SSD recommended)"
+                        "Free up space on the Docker data volume (at least {minimum} GiB free required; 1 TB SSD recommended)"
                     ));
                 }
                 "Checked on the Docker data volume; plan for a 1 TB SSD."
@@ -161,6 +224,8 @@ impl Manager {
         };
         Ok(json!({
             "ready": issues.is_empty(),
+            "network": self.network(),
+            "minimum_disk_gib":minimum,
             "engine_id": info["ID"],
             "os": info["OSType"],
             "architecture": arch,
@@ -170,7 +235,7 @@ impl Manager {
             "storage_total_bytes": disk.map(|space| space.total_bytes),
             "issues": issues,
             "warnings": warnings,
-            "storage": storage_note,
+            "storage": if self.network==Network::Testnet {format!("Separate Testnet storage, synced from peers. Plan for at least {TESTNET_MIN_FREE_STORAGE_GIB} GiB free.")} else {storage_note.to_owned()},
         }))
     }
     fn detect_local_storage(&self, info: &Value) -> Option<DiskSpace> {
@@ -250,29 +315,35 @@ impl Manager {
         let image_id = text(&image_info["Id"])?;
         d.run(&s(&["volume", "create", volume]))?;
 
+        let volume_check = format!(
+            "import stack,pathlib;stack.check_volume(pathlib.Path('/data'));{CAPACITY_SCRIPT}"
+        );
         let capacity = d.json(&s(&[
             "run",
             "--rm",
             "--network",
             "none",
             "--mount",
-            &format!("type=volume,src={volume},dst=/data,readonly"),
+            &format!("type=volume,src={volume},dst=/data,readonly,volume-nocopy"),
+            "-e",
+            &format!("ZOVEREIGN_NETWORK={}", self.network()),
             "--entrypoint",
             "python3",
             &image_id,
             "-c",
-            CAPACITY_SCRIPT,
+            &volume_check,
         ]))?;
         if capacity["cpu_compatible"] != true {
             bail!("The Docker VM's x86 CPU needs BMI2 and ADX; choose a supported CPU or portable runtime build");
         }
         // A conservative initial gate, not an exact estimate of future chain growth.
-        if capacity["free_bytes"].as_u64().unwrap_or(0) < MIN_FREE_STORAGE_BYTES {
+        let minimum = self.minimum_disk_gib();
+        if capacity["free_bytes"].as_u64().unwrap_or(0) < minimum * 1024_u64.pow(3) {
             let available = capacity["free_bytes"].as_u64().map_or_else(
                 || "unknown free space".to_owned(),
                 |bytes| format!("{} GiB free", bytes / 1024_u64.pow(3)),
             );
-            bail!("Setup needs at least {MIN_FREE_STORAGE_GIB} GiB free on the data volume. Volume {volume} has {available}. Expand the volume and rerun setup.");
+            bail!("Setup needs at least {minimum} GiB free on the data volume. Volume {volume} has {available}. Expand the volume and rerun setup.");
         }
         let c = Config {
             schema_version: 1,
@@ -308,6 +379,9 @@ impl Manager {
             "-p",
             &format!("127.0.0.1:{grpc_port}:9067"),
         ]);
+        if self.network == Network::Testnet {
+            args.extend(s(&["-e", "ZOVEREIGN_NETWORK=testnet"]));
+        }
         args.push(image_id);
         d.run(&args)?;
         // Persist before start: an interrupted start is resumable through `start`.
@@ -317,6 +391,11 @@ impl Manager {
             desired_running: true,
             ..c
         })?;
+        if self.network == Network::Testnet {
+            return Ok(
+                json!({"installed":true,"network":"testnet","capacity":capacity,"next":"Run 'zovereign --testnet status --watch' to follow peer sync."}),
+            );
+        }
         Ok(
             json!({"installed":true,"capacity":capacity,"next":"Run 'zovereign status --watch' to follow snapshot restoration and synchronization."}),
         )
@@ -336,6 +415,7 @@ impl Manager {
             .docker
             .inspect("container", name)?
             .context("Container does not exist")?;
+        self.check_network(&i)?;
         let volume = validate_installation(&i)?;
         let info = self.engine()?;
         let context = match &self.docker.context {
@@ -365,6 +445,7 @@ impl Manager {
             .docker
             .inspect("container", &c.container)?
             .context("Managed container is missing; run doctor")?;
+        self.check_network(&i)?;
         if validate_installation(&i)? != c.volume {
             bail!("Container volume differs from the managed installation");
         }
@@ -493,7 +574,7 @@ impl Manager {
         let i = self.installation(&c)?;
         let e = environment(&i);
         Ok(
-            json!({"bindings":i["HostConfig"]["PortBindings"]["9067/tcp"],"tls":e.contains_key("TLS_CERT"),"docker_context":c.context,"instructions":"Bindings are on the Docker host. For localhost access use a wallet supporting custom servers. For another device use a trusted tunnel or TLS; never expose plaintext gRPC publicly."}),
+            json!({"network":self.network(),"bindings":i["HostConfig"]["PortBindings"]["9067/tcp"],"tls":e.contains_key("TLS_CERT"),"docker_context":c.context,"instructions":"Bindings are on the Docker host. For localhost access use a wallet supporting custom servers. For another device use a trusted tunnel or TLS; never expose plaintext gRPC publicly."}),
         )
     }
     /// Discover the live loopback socket for a wallet on the Docker host.
@@ -630,6 +711,7 @@ impl Manager {
                 readiness: Value::Null,
             });
         };
+        self.check_network(&i)?;
         if validate_installation(&i)? != config.volume {
             bail!("Container volume differs from the managed installation");
         }
@@ -849,8 +931,8 @@ impl Manager {
         let _lock = self.store.lock()?;
         let c = self.config()?;
         let i = self.installation(&c)?;
-        if c.previous.is_some() || c.pending.is_some() {
-            bail!("Migration needs a resolved update journal");
+        if self.network == Network::Testnet || c.previous.is_some() || c.pending.is_some() {
+            bail!("Migration needs Mainnet and a resolved update journal");
         }
         let target = self
             .docker
@@ -1041,6 +1123,7 @@ impl Manager {
             .docker
             .inspect("container", &p.container_id)?
             .context("Retained container missing")?;
+        self.check_network(&old)?;
         let original = p.source_volume.as_ref().unwrap_or(&c.volume);
         if validate_installation(&old)? != *original || old["Image"] != p.image_id {
             bail!("Retained container has a different volume");
@@ -1048,6 +1131,7 @@ impl Manager {
         let mut failed = None;
         if let Some(current) = self.docker.inspect("container", &c.container)? {
             if current["Id"] != old["Id"] {
+                self.check_network(&current)?;
                 if validate_installation(&current)? != c.volume {
                     bail!("Current container has a different volume; rollback refused before shutdown");
                 }
