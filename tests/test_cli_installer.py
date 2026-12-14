@@ -1,8 +1,6 @@
 """Exercise the shipped installer in an isolated home with local release assets."""
 
 import hashlib
-import io
-import tarfile
 import os
 import platform
 import shutil
@@ -117,52 +115,6 @@ class Installer(ReleaseFixture):
         self.assertFalse(self.bin.exists())
         self.assertFalse(self.profile.exists())
 
-    def test_verified_wallet_asset(self):
-        # GNU tar invokes gzip through the isolated PATH to read the wallet archive.
-        for tool in ("ls", "cat", "tar", "gzip"):
-            (self.tools / tool).symlink_to(shutil.which(tool))
-        dest = self.root / "wallet"
-        dest.mkdir()
-        asset = self.assets / f"zovereign-wallet-{self.tag}-linux-amd64.tar.gz"
-        def archive(unsafe=False):
-            with tarfile.open(asset, "w:gz") as tar:
-                for path, data in [("VERSION", self.tag.encode()), ("bin/node", b"node"), ("dist/helper.js", b"js")]:
-                    info = tarfile.TarInfo(path)
-                    info.size, info.mode = len(data), 0o755
-                    tar.addfile(info, io.BytesIO(data))
-                if unsafe:
-                    info = tarfile.TarInfo("bin/link")
-                    info.type, info.linkname = tarfile.SYMTYPE, "/tmp"
-                    tar.addfile(info)
-            self.manifest.write_text(f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}\n")
-            self.sign_fixture()
-
-        archive(unsafe=True)
-        result = self.install("--wallet", self.tag, str(dest), success=False)
-        self.assertIn("Wallet bundle contains links or special files", result.stderr)
-        self.assertEqual(list(dest.iterdir()), [])
-        archive()
-        good = asset.read_bytes()
-        asset.write_bytes(b"tampered")
-        result = self.install("--wallet", self.tag, str(dest), success=False)
-        self.assertIn("SHA-256 mismatch", result.stderr)
-        self.assertEqual(list(dest.iterdir()), [])
-        asset.write_bytes(good)
-        self.install("--wallet", self.tag, str(dest))
-        self.assertEqual((dest / "VERSION").read_text(), self.tag)
-        self.assertFalse(self.bin.exists())
-        for system, machine, platform_name in (("Linux", "aarch64", "linux-arm64"),
-                                               ("Darwin", "arm64", "darwin-arm64"),
-                                               ("Darwin", "x86_64", "darwin-amd64")):
-            with self.subTest(platform=platform_name):
-                self.env.update(OS_NAME=system, ARCH=machine)
-                asset = self.assets / f"zovereign-wallet-{self.tag}-{platform_name}.tar.gz"
-                archive()
-                dest = self.root / platform_name
-                dest.mkdir()
-                self.install("--wallet", self.tag, str(dest))
-                self.assertEqual((dest / "VERSION").read_text(), self.tag)
-
     @unittest.skipUnless(os.environ.get("ZOVEREIGN_SIGNED_DIST"), "release workflow only")
     def test_signed_release(self):
         # Only HTTP transport is local. Exercise the production signer identity,
@@ -177,12 +129,6 @@ class Installer(ReleaseFixture):
         self.install(self.env["TAG"])
         output = subprocess.check_output([self.bin, "--version"], text=True)
         self.assertEqual(output.strip(), "zovereign " + self.env["TAG"][1:])
-        wallet = self.root / "wallet"
-        wallet.mkdir()
-        self.install("--wallet", self.env["TAG"], str(wallet))
-        self.assertEqual((wallet / "VERSION").read_text().strip(), self.env["TAG"])
-        self.assertEqual(subprocess.check_output([wallet / "bin/node", "--version"], text=True).strip(),
-                         "v22.23.4")
 
 
 if __name__ == "__main__":

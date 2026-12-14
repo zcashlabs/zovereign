@@ -142,29 +142,38 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
     if local {
         let address = format!("http://{backend}");
         let mut result = probe::test(&address)?;
-        let support = zovereign_wallet::Wallet::check_host();
-        let supports_wallet = support.is_ok();
-        if args.wallet_dir.is_some() {
-            support?;
+        let mut wallet = Command::new("zcash-wallet-cli");
+        if let Some(dir) = &args.wallet_dir {
+            wallet.arg("--wallet-dir").arg(dir);
         }
-        if supports_wallet {
-            let wallet = crate::wallet::open(args.wallet_dir.as_deref())?;
-            let saved = wallet.saved_endpoint()?;
-            if saved.as_deref() != Some(&address) {
-                if saved.is_some() {
-                    confirm(
-                        "Switch this local wallet to the verified node endpoint?",
-                        cli,
-                    )?;
-                }
-                wallet.save_endpoint(&address)?;
+        if cli.yes {
+            wallet.arg("--yes");
+        }
+        if cli.json {
+            wallet.stdin(std::process::Stdio::null());
+        }
+        let saved = match wallet
+            .args(["endpoint", &address])
+            .stdout(std::process::Stdio::null())
+            .status()
+        {
+            Ok(status) => {
+                ensure!(
+                    status.success(),
+                    "Standalone wallet did not save the endpoint"
+                );
+                true
             }
-        }
-        result["wallet_endpoint_saved"] = json!(supports_wallet);
-        result["instructions"] = json!(if supports_wallet {
-            "Connected to your local node. Your bundled wallet will use this endpoint. You can also copy it to another wallet on this computer."
+            Err(e) if e.kind() == io::ErrorKind::NotFound && args.wallet_dir.is_none() => false,
+            Err(e) => {
+                return Err(e).context("Install zcash-wallet-cli to configure a wallet profile")
+            }
+        };
+        result["wallet_endpoint_saved"] = json!(saved);
+        result["instructions"] = json!(if saved {
+            "Your local wallet is configured. Run zcash-wallet-cli sync after creating or restoring an account."
         } else {
-            "Copy this endpoint into your wallet's custom-server setting on this computer."
+            "Copy this endpoint into your wallet or pass it to zcash-wallet-cli init --endpoint."
         });
         return Ok(result);
     }

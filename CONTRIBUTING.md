@@ -35,7 +35,7 @@ Full-runtime, VM reboot and mainnet acceptance remain separate release gates.
 
 ### Test wallet connections
 
-From the repository root on the Linux host, use Python 3, Node.js, OpenSSL, and standard Caddy. If you already built the Linux wallet helper, `export PATH="$ZOVEREIGN_TEST_WALLET_BUNDLE/bin:$PATH"` makes its Node runtime available. Point `ZOVEREIGN_TEST_CADDY` at the Caddy executable if it is outside `PATH`.
+From the repository root on the Linux host, use Python 3, Node.js, OpenSSL, and standard Caddy. Point `ZOVEREIGN_TEST_CADDY` at the Caddy executable if it is outside `PATH`.
 
 ```sh
 cargo build --locked --bin zovereign &&
@@ -43,7 +43,7 @@ cargo build --locked --bin zovereign &&
   ZOVEREIGN_TEST_BINARY="$PWD/target/debug/zovereign" python3 tests/test_cli_connect.py -v
 ```
 
-A complete Linux run currently reports `Ran 10 tests` and `OK`. Check that `test_tls_trust_and_hostname` and `test_real_caddy_config_and_grpc_data_path` both say `ok`. The latter is skipped when Caddy is unavailable. The suite uses temporary profiles, simulated Tailscale peers, and real TLS and gRPC on loopback. It checks that a trusted hostname works, a mismatched or untrusted certificate fails, and Caddy allows or denies a wallet request when its access rule changes.
+A complete Linux run currently reports `Ran 11 tests` and `OK`. Check that `test_tls_trust_and_hostname` and `test_real_caddy_config_and_grpc_data_path` both say `ok`. The latter is skipped when Caddy is unavailable. The suite uses temporary profiles, simulated Tailscale peers, and real TLS and gRPC on loopback. It checks that a trusted hostname works, a mismatched or untrusted certificate fails, and Caddy allows or denies a wallet request when its access rule changes.
 
 ## Build and test without a blockchain download
 
@@ -83,19 +83,7 @@ container to prove database reuse. It can take hours and download hundreds of
 gigabytes. Acceptance reports can contain deployment details; keep them out
 of commits unless reviewed and sanitized.
 
-## Wallet verification
-
-<a id="1-build-the-native-cli-and-wallet-helper"></a>
-<a id="2-reach-your-own-mainnet-node"></a>
-<a id="3-sync-and-restore-a-mac-or-linux-wallet-on-mainnet"></a>
-<a id="4-check-encrypted-storage-and-installation"></a>
-<a id="5-test-funded-payments-and-recovery-on-regtest"></a>
-<a id="6-use-two-wallets-by-hand-on-regtest"></a>
-<a id="additional-wallet-checks"></a>
-<a id="send-and-receive-between-two-local-wallets"></a>
-<a id="run-the-wallet-commands-by-hand-on-regtest"></a>
-
-Follow the [macOS and Linux wallet test guide](docs/testing/test-wallet.md) to verify sync and recovery against your node, then run the [automated payments test](docs/testing/test-wallet.md#send-and-receive-between-two-local-wallets) or [try the wallet commands by hand](docs/testing/test-wallet.md#run-the-wallet-commands-by-hand-on-regtest).
+Wallet storage, payment and recovery tests are maintained in the [wallet repository](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/testing/test-wallet.md).
 
 ## Continuous integration and image publication
 

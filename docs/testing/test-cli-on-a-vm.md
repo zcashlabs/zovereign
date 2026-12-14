@@ -223,11 +223,15 @@ zv --json health | jq -e '.ready == true'
 zv stats
 zv --json connect
 zd exec "$node" grpcurl -plaintext 127.0.0.1:9067 \
+  cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo |
+  jq -e 'select(.vendor == "Ztreamer" and .chainName == "main") | {vendor, chainName, blockHeight}'
+zd exec "$node" grpcurl -plaintext 127.0.0.1:9067 \
   cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock
 ```
 
-**Pass:** health serves a compact block near the tip, the direct request returns
-a block height, and `--json connect` reports the VM's configured gRPC binding. To verify the route from an actual wallet, follow [Connect a wallet](../cli.md#connect-a-wallet). To run the TLS and access-control tests on the host, see [Test wallet connections](../../CONTRIBUTING.md#test-wallet-connections).
+**Pass:** health serves a compact block near the tip, the endpoint identifies
+itself as `Ztreamer` on `main`, and the latest-block request returns a height.
+`--json connect` reports the VM's configured gRPC binding. To verify the route from an actual wallet, follow [Connect a wallet](../cli.md#connect-a-wallet). To run the TLS and access-control tests on the host, see [Test wallet connections](../../CONTRIBUTING.md#test-wallet-connections).
 
 ### 3. Prove restart and data reuse
 
@@ -485,6 +489,19 @@ restore the helpers in B.1. The first check below succeeds after eight hours.
 A pass means the same container served a compact block, its restart count
 held steady, Docker reported no OOM kill, the Zakura bootstrap marker matched,
 and the chain advanced during the interval.
+
+## Existing-node recovery observed on Linux amd64
+
+On 3 December 2026, ztreamer v0.2.0 was tested alongside an existing Zakura
+1.9.0 mainnet archive node, using its own index volume. It imported all 409
+epochs through height 3,567,999. A subsequent `getblock` connection to Zakura
+failed during catch-up. After Zakura RPC was checked and the same ztreamer
+container was started again, it reported `the index needs no import`, processed
+70,636 blocks through finalized height 3,638,635, and reported `gRPC health is SERVING`.
+
+When reproducing this check with a second wallet server, query its own gRPC
+port with `GetLightdInfo` as in B.2. An older service can still be healthy on
+the original port. Record the tested port and returned block height with the node report.
 
 ## Finish and save the results
 
