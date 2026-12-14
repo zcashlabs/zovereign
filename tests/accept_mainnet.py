@@ -16,10 +16,13 @@ sys.path.insert(0, '/opt/zovereign')
 import stack
 root = Path(os.environ.get('DATA_DIR', '/data'))
 index_dir = root / 'ztreamer-index'
+node = stack.blockchain_info()
+wallet = stack.grpc('GetLightdInfo')
 print(json.dumps({
     'database_version': (root / 'zakura/state/v35/mainnet/version').read_text().strip(),
-    'node': stack.blockchain_info(),
-    'ztreamer': stack.grpc('GetLightdInfo'),
+    'consensus': stack.consensus(node, wallet),
+    'node': node,
+    'ztreamer': wallet,
     'served_compact_block': stack.health(),
     'snapshots': {'zakura': json.loads((root / 'zakura' / '.bootstrap.json').read_text())},
     'ztreamer_index_files': sorted(path.name for path in index_dir.iterdir()) if index_dir.is_dir() else [],
@@ -55,8 +58,10 @@ def wait_healthy(container, timeout):
 
 def probe(container):
     result = json.loads(docker("exec", container, "python3", "-c", PROBE))
-    if result["database_version"] != "35.0.0":
-        raise RuntimeError("Verify the converted archive before acceptance")
+    if result["database_version"] != "35.0.0" or result["consensus"]["state"] != "matched":
+        raise RuntimeError("Verify the converted archive and node/wallet consensus before acceptance")
+    if result["node"]["blocks"] > 3678627:
+        raise RuntimeError("This release has exceeded its Mainnet support window")
     if result["leftover_archives"]:
         raise RuntimeError(f"Bootstrap artifacts were not removed: {result['leftover_archives']}")
     if result["node"]["blocks"] < int(result["snapshots"]["zakura"]["height"]):

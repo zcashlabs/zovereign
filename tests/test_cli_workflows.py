@@ -39,6 +39,23 @@ class Workflows(unittest.TestCase):
         if config.exists():
             shutil.rmtree(config)
         s=self.state();s['containers']={};s['calls']=[];self.save(s)
+    def test_network_readiness_and_stopped_cutoff(self):
+        s = self.state()
+        s["runtime"] = {"phase": "ready", "node":{"blocks":3678627},
+                        "consensus":{"state":"matched", "active":"NU7", "pq_transparent":True, "pq_compact":False}}
+        self.save(s)
+        self.assertIn("last supported block 3678627", self.human().stdout)
+        self.assertIn("PQ address lookup: yes", self.human("health").stdout)
+        self.assertIn("PQ compact data: no", self.human("doctor").stdout)
+        s["runtime"]["consensus"].update(state="incompatible", reason="Different branch")
+        self.save(s)
+        self.assertIn("Different branch", self.human("health",ok=False).stdout)
+        self.cli("stop")
+        report = json.loads(self.cli("status").stdout)["readiness"]
+        self.assertTrue(report["cached"])
+        self.assertEqual(report["support"], "reached")
+        self.assertIn("update --check", self.human("status").stdout)
+
     def old_runtime(self):
         state = self.state()
         legacy = ["ZAKURA_VERSION=1.9.0", "ZAKURA_DB_MAJOR=32", "ZTREAMER_VERSION=v0.2.0", "DATA_DIR=/data"]
@@ -66,6 +83,22 @@ class Workflows(unittest.TestCase):
         state["calls"] = []
         self.save(state)
         return template
+
+    def test_stopped_source_halt_needs_exact_evidence(self):
+        self.missing_source()
+        state = self.state()
+        state["log_stderr"] = "Zakura refuses to run past the last supported Mainnet height 3678627."
+        self.save(state)
+        self.assertEqual(json.loads(self.cli("status").stdout)["readiness"]["support"], "unknown")
+        state["log_stderr"] = "Zakura refuses to run past the last supported Mainnet height 3660343."
+        self.save(state)
+        report = json.loads(self.cli("status").stdout)["readiness"]
+        self.assertTrue(report["halt_logged"])
+        self.assertEqual(report["support"], "exceeded")
+        self.assertIsNone(report["height"])
+        self.assertNotIn("repair --action restart", self.human("doctor").stdout)
+        self.assertNotIn("zovereign start", self.human("health", ok=False).stdout)
+        self.assertIn("migrate --help", self.human("status").stdout)
 
     def test_missing_image_allows_only_read_only_checks_by_default(self):
         template = self.missing_source()
@@ -152,6 +185,7 @@ class Workflows(unittest.TestCase):
         create = next(c for c in calls if c[0]=="create")
         self.assertIn("type=volume,src=copy,dst=/data",create)
         self.assertNotIn("separate-index",str(create))
+        self.cli("update", "--accept", "--yes", ok=False)
         self.cli("repair","--action","rollback","--yes")
         self.assertEqual(json.loads(cfg.read_text())["volume"], "zovereign-data")
         self.assertTrue(self.state()["containers"]["original"]["State"]["Running"])
@@ -923,7 +957,7 @@ class Workflows(unittest.TestCase):
             env=base_env, text=True, capture_output=True,
         )
         self.assertEqual(colored_status.returncode, 0, colored_status.stdout + colored_status.stderr)
-        self.assertIn('\x1b[1;32mready\x1b[0m', colored_status.stdout)
+        self.assertIn('\x1b[1;32mReady\x1b[0m', colored_status.stdout)
         self.assertIn('\x1b[1;32mhealthy\x1b[0m', colored_status.stdout)
 
         colored_error = subprocess.run(

@@ -60,12 +60,17 @@ pub struct Diagnosis {
     pub config: Config,
     /// Absent when the managed container does not exist.
     pub container: Option<ContainerChecks>,
+    /// Consensus observations and release support window.
+    pub readiness: Value,
 }
 
 impl Diagnosis {
     /// Render the existing machine-readable findings and update-journal fields.
     pub fn summary(&self) -> Value {
         let mut findings = Vec::new();
+        if let Some(action) = self.readiness["action"].as_str() {
+            findings.push(action);
+        }
         if self.config.pending.is_some() {
             findings.push("Interrupted update: use repair --action rollback to restore the retained container");
         }
@@ -76,7 +81,7 @@ impl Diagnosis {
             if let Some(detail) = &c.error {
                 findings.push(detail);
             }
-            if c.health.as_deref() == Some("unhealthy") {
+            if c.running && c.health.as_deref() == Some("unhealthy") {
                 findings.push(
                     "Health checks failed: inspect logs and runtime progress before restarting",
                 );
@@ -92,6 +97,6 @@ impl Diagnosis {
         } else {
             findings.push("Managed container is missing; retained update container may be recoverable with repair --action rollback");
         }
-        json!({"findings":findings,"pending":self.config.pending,"previous":self.config.previous,"data_preserved":true})
+        json!({"readiness":self.readiness,"findings":findings,"pending":self.config.pending,"previous":self.config.previous,"data_preserved":true})
     }
 }
