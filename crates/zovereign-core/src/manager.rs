@@ -766,15 +766,20 @@ impl Manager {
             .docker
             .inspect("image", image)?
             .context("Update image missing")?;
-        let old = self
-            .docker
-            .inspect("image", text(&i["Image"])?.as_str())?
-            .context("Current image missing")?;
-        let old_contract = compatibility(&old)?;
+        let old = self.docker.inspect("image", &text(&i["Image"])?)?;
+        if old.is_none() && i["Image"] != c.image {
+            bail!("Container image differs from the saved installation");
+        }
+        // A stopped container still records the effective service versions. This
+        // fallback permits comparison only, never an ordinary update.
+        let old_contract = compatibility(old.as_ref().unwrap_or(&i))?;
         let new_contract = compatibility(&target)?;
-        Ok(
-            json!({"available":i["Image"]!=target["Id"],"current_image":i["Image"],"target_image":target["Id"],"compatible":old_contract==new_contract,"current_contract":old_contract,"target_contract":new_contract,"image":image}),
-        )
+        Ok(json!({
+            "available": i["Image"] != target["Id"], "current_image": i["Image"],
+            "current_image_available": old.is_some(), "target_image": target["Id"],
+            "compatible": old.is_some() && old_contract == new_contract,
+            "current_contract": old_contract, "target_contract": new_contract, "image":image
+        }))
     }
     /// Replace a compatible runtime while retaining its old container and durable recovery journal.
     ///
@@ -783,7 +788,7 @@ impl Manager {
     /// Returns an error if compatibility or configuration cannot be preserved, or a Docker or journal operation fails. An interrupted transition remains recoverable.
     pub fn update(&self, image: &str, source: ImageSource) -> Result<Value> {
         let _lock = self.store.lock()?;
-        let mut c = self.config()?;
+        let c = self.config()?;
         let i = self.installation(&c)?;
         if c.pending.is_some() || c.previous.is_some() {
             bail!("Resolve the previous update first: rollback, or 'update --accept' after verifying health");
@@ -800,13 +805,119 @@ impl Manager {
             .inspect("image", text(&i["Image"])?.as_str())?
             .context("Current image missing")?;
         let contract = compatibility(&old_image)?;
+        if i["HostConfig"]["Mounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|mount| {
+                mount["VolumeOptions"]["Subpath"]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty())
+            })
+        {
+            bail!("A regular update cannot preserve a volume subpath. Use the reviewed copy migration for format 32.");
+        }
         if contract != compatibility(&target)? {
             bail!("Bundled versions/database contract differ. A reviewed migration is required; running installation was not stopped.");
         }
         if target["Id"] == i["Image"] {
             return Ok(json!({"updated":false,"reason":"Already using this image"}));
         }
-        let args = recreate_args(&i, &old_image, text(&target["Id"])?.as_str(), &c.container)?;
+        self.replace(c, &i, &old_image, &target, contract, None)
+    }
+
+    /// Inspect the source and target while locked and copy only after explicit approval.
+    ///
+    /// # Errors
+    /// Refuses an unsupported runtime, unsafe layout, insufficient space or failed copy.
+    pub fn migrate(
+        &self,
+        image: &str,
+        volume: &str,
+        source_template: Option<&str>,
+        approve: impl FnOnce(&Value) -> Result<bool>,
+    ) -> Result<Value> {
+        let _lock = self.store.lock()?;
+        let c = self.config()?;
+        let i = self.installation(&c)?;
+        if c.previous.is_some() || c.pending.is_some() {
+            bail!("Migration needs a resolved update journal");
+        }
+        let target = self
+            .docker
+            .inspect("image", image)?
+            .context("Build or pull the target image first")?;
+        validate_supported_runtime(&target)?;
+        if i["Image"] != c.image || target["Id"] == i["Image"] {
+            bail!("Source identity or version differs from the saved runtime");
+        }
+        let original = self.docker.inspect("image", &c.image)?;
+        let available = original.is_some();
+        let old = match (original, source_template) {
+            (Some(_), Some(_)) => bail!("The original image is available. Omit --source-template."),
+            (None, Some(reference)) => Some(crate::migration::source_template(
+                &self.docker,
+                &i,
+                reference,
+            )?),
+            (image, None) => image,
+        };
+        let contract = compatibility(&i)?;
+        let plan = crate::migration::CopyPlan::new(&self.docker, &i, volume)?;
+        let image_id = text(&target["Id"])?;
+        if let Some(source) = &old {
+            if contract != compatibility(source)? {
+                bail!("Source versions differ from the saved runtime");
+            }
+            recreate_args(&plan.layout, source, &image_id, &c.container)?;
+        }
+        let mut report = plan.execute(&self.docker, &image_id, crate::migration::Step::Check)?;
+        report["source_image_available"] = json!(available);
+        report["source_template"] = json!(source_template);
+        report["can_migrate"] = json!(old.is_some() && report["sufficient_space"] == true);
+        if old.is_none() {
+            report["next"] = json!("Restore the original image or, for a stopped node only, check again with --source-template and the trusted format-32 base image digest.");
+        }
+        report["volume"] = json!(volume);
+        report["source_volume"] = json!(c.volume);
+        report["target_image"] = json!(image_id);
+        report["downtime"]=json!("Offline copy plus database conversion and catch-up. Original volumes retained for recovery.");
+        let Some(old) = old else {
+            return Ok(report);
+        };
+        if report["can_migrate"] != true || !approve(&report)? {
+            return Ok(report);
+        }
+        // Do not use stale metadata if the source was restarted during the prompt.
+        let fresh = self.installation(&c)?;
+        if ["Id", "Image", "HostConfig", "Config", "Mounts"]
+            .iter()
+            .any(|&key| i[key] != fresh[key])
+            || ["Running", "StartedAt", "Status"]
+                .iter()
+                .any(|&key| i["State"][key] != fresh["State"][key])
+        {
+            bail!("Container changed during preflight. Run migrate --check again.");
+        }
+        self.replace(c, &i, &old, &target, contract, Some(plan))
+    }
+
+    fn replace(
+        &self,
+        mut c: Config,
+        i: &Value,
+        old_image: &Value,
+        target: &Value,
+        contract: Value,
+        copy: Option<crate::migration::CopyPlan>,
+    ) -> Result<Value> {
+        let layout = copy.as_ref().map_or(i, |p| &p.layout);
+        let args = recreate_args(
+            layout,
+            old_image,
+            text(&target["Id"])?.as_str(),
+            &c.container,
+        )?;
         let old_id = text(&i["Id"])?;
         let was_running = i["State"]["Running"] == true;
         let policy = text(&i["HostConfig"]["RestartPolicy"]["Name"])?;
@@ -815,6 +926,10 @@ impl Manager {
             image_id: text(&i["Image"])?,
             compatibility: contract,
             restart_policy: policy,
+            restore_stopped: copy.is_some() && !was_running,
+            source_volume: copy
+                .as_ref()
+                .map(|plan| std::mem::replace(&mut c.volume, plan.volume.clone())),
         });
         let mut pending = Pending {
             stage: UpdateStage::Prepared,
@@ -826,9 +941,16 @@ impl Manager {
         self.store.save(&c)?;
         // Stop and disable restart of the retained container before a replacement
         // can open the volume. The journal survives a crash at any later step.
-        self.docker.run(&s(&["stop", "-t", "120", &old_id]))?;
-        self.docker
-            .run(&s(&["update", "--restart", "no", &old_id]))?;
+        if was_running || copy.is_none() {
+            self.docker.run(&s(&["stop", "-t", "120", &old_id]))?;
+        }
+        if copy.is_some() && !was_running {
+            c.desired_running = false;
+        }
+        if i["HostConfig"]["RestartPolicy"]["Name"] != "no" {
+            self.docker
+                .run(&s(&["update", "--restart", "no", &old_id]))?;
+        }
         self.docker.run(&s(&[
             "rename",
             &old_id,
@@ -837,6 +959,16 @@ impl Manager {
         pending.stage = UpdateStage::OldRetained;
         c.pending = Some(pending.clone());
         self.store.save(&c)?;
+        if let Some(plan) = copy {
+            plan.execute(
+                &self.docker,
+                &pending.new_image,
+                crate::migration::Step::Copy,
+            )
+            .context(
+                "Copy failed. Use repair --action rollback before retrying with a new empty volume",
+            )?;
+        }
         self.docker.run(&args)?;
         pending.stage = UpdateStage::ReplacementCreated;
         c.pending = Some(pending);
@@ -864,8 +996,11 @@ impl Manager {
             bail!("Resolve interrupted update before acceptance");
         }
         let p = c.previous.clone().context("No previous update")?;
-        if c.desired_running && self.health()?["ready"] != true {
-            bail!("New runtime is not ready; previous container retained");
+        if c.desired_running || p.source_volume.is_some() {
+            let report = self.health()?;
+            if report["ready"] != true {
+                bail!("New runtime is not ready; previous container retained");
+            }
         }
         if let Some(old) = self.docker.inspect("container", &p.container_id)? {
             if old["State"]["Running"] == true {
@@ -894,7 +1029,8 @@ impl Manager {
             .docker
             .inspect("container", &p.container_id)?
             .context("Retained container missing")?;
-        if validate_installation(&old)? != c.volume {
+        let original = p.source_volume.as_ref().unwrap_or(&c.volume);
+        if validate_installation(&old)? != *original || old["Image"] != p.image_id {
             bail!("Retained container has a different volume");
         }
         let mut failed = None;
@@ -907,7 +1043,12 @@ impl Manager {
                     .docker
                     .inspect("image", text(&current["Image"])?.as_str())?
                     .context("Current image missing")?;
-                if compatibility(&image)? != p.compatibility {
+                if p.source_volume.is_some() {
+                    if original == &c.volume || !crate::migration::legacy(&old)? {
+                        bail!("Cannot restore a migrated database in place");
+                    }
+                    validate_supported_runtime(&image)?;
+                } else if compatibility(&image)? != p.compatibility {
                     bail!("Database compatibility is unproven; automatic rollback refused");
                 }
                 self.docker.run(&s(&["stop", "-t", "120", &c.container]))?;
@@ -922,14 +1063,22 @@ impl Manager {
             self.docker
                 .run(&s(&["rename", &p.container_id, &c.container]))?;
         }
-        self.docker.run(&s(&[
-            "update",
-            "--restart",
-            &p.restart_policy,
-            &p.container_id,
-        ]))?;
+        if old["HostConfig"]["RestartPolicy"]["Name"] != p.restart_policy {
+            self.docker.run(&s(&[
+                "update",
+                "--restart",
+                &p.restart_policy,
+                &p.container_id,
+            ]))?;
+        }
+        if p.restore_stopped {
+            c.desired_running = false;
+        }
         if c.desired_running {
             self.docker.run(&s(&["start", &p.container_id]))?;
+        }
+        if let Some(original) = p.source_volume {
+            c.volume = original;
         }
         c.image = p.image_id;
         c.previous = None;
@@ -1037,7 +1186,9 @@ pub(crate) fn validate_installation(i: &Value) -> Result<String> {
     {
         bail!("Container is not the combined Zovereign runtime");
     }
-    validate_supported_runtime(i)?;
+    if !crate::migration::legacy(i)? {
+        validate_supported_runtime(i)?;
+    }
     let e = environment(i);
     if e.get("DATA_DIR").map(String::as_str).unwrap_or("/data") != "/data" {
         bail!("Custom DATA_DIR is not supported by this CLI yet");

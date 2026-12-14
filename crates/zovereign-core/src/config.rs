@@ -45,6 +45,12 @@ pub struct Previous {
     pub compatibility: Value,
     /// The original restart policy restored on rollback.
     pub restart_policy: String,
+    /// The untouched source volume for a copy-based migration only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_volume: Option<String>,
+    /// A source found stopped before migration must stay stopped even after the copy was tested.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_stopped: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]

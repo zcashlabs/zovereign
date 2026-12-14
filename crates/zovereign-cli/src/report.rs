@@ -665,7 +665,9 @@ pub(super) fn update(v: &Value, style: Style) -> String {
     let available = v["available"].as_bool();
     let compatible = v["compatible"].as_bool();
     let cli = v["cli_update"].as_str();
-    let (mark, verdict) = if available == Some(true) && compatible == Some(false) {
+    let (mark, verdict) = if v["current_image_available"] == false {
+        (Mark::Fail, "Original image missing")
+    } else if available == Some(true) && compatible == Some(false) {
         (Mark::Fail, "Runtime update is incompatible")
     } else if available == Some(true) && compatible == Some(true) {
         (Mark::Pass, "Compatible runtime update available")
@@ -705,6 +707,14 @@ pub(super) fn update(v: &Value, style: Style) -> String {
             ),
         );
         match compatible {
+            _ if v["current_image_available"] == false => Mark::Fail.row(
+                &mut out, style, "Compatibility",
+                if v["current_contract"]["database_major"] == "32" {
+                    "Using saved container versions for comparison only. Run `zovereign migrate --help` to review copy recovery."
+                } else {
+                    "Using saved container versions for comparison only. Restore the original image before updating."
+                },
+            ),
             Some(true) => Mark::Pass.row(
                 &mut out,
                 style,
