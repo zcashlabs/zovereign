@@ -386,8 +386,9 @@ impl Manager {
         } else {
             json!({"phase":"stopped"})
         };
+        let readiness = self.readiness(&i, &runtime);
         Ok(
-            json!({"schema_version":1,"context":c.context,"container":c.container,"image":i["Image"],"state":i["State"]["Status"],"health":i["State"]["Health"]["Status"],"desired_running":c.desired_running,"restart_count":i["RestartCount"],"runtime":runtime,"pending_operation":c.pending}),
+            json!({"schema_version":1,"readiness":readiness,"container_id":i["Id"],"context":c.context,"container":c.container,"image":i["Image"],"state":i["State"]["Status"],"health":i["State"]["Health"]["Status"],"desired_running":c.desired_running,"restart_count":i["RestartCount"],"runtime":runtime,"pending_operation":c.pending}),
         )
     }
     /// Check the actual compact-block serving path of a running installation.
@@ -399,7 +400,9 @@ impl Manager {
         let c = self.config()?;
         let i = self.installation(&c)?;
         if i["State"]["Running"] != true {
-            return Ok(json!({"ready":false,"reason":"Container is stopped"}));
+            return Ok(
+                json!({"ready":false,"reason":"Container is stopped","readiness":self.readiness(&i,&Value::Null)}),
+            );
         }
         let out = self.docker.output(&s(&[
             "exec",
@@ -408,8 +411,9 @@ impl Manager {
             "/opt/zovereign/stack.py",
             "health",
         ]))?;
+        let readiness = self.status()?["readiness"].clone();
         Ok(
-            json!({"ready":out.status.success(),"message":String::from_utf8_lossy(&out.stdout).trim(),"error":String::from_utf8_lossy(&out.stderr).trim()}),
+            json!({"ready":out.status.success() && readiness["support"]!="exceeded" && readiness["consensus"]["state"]!="incompatible","readiness":readiness,"message":String::from_utf8_lossy(&out.stdout).trim(),"error":String::from_utf8_lossy(&out.stderr).trim()}),
         )
     }
     /// Start the existing container and record the intention to keep it running.
@@ -438,6 +442,9 @@ impl Manager {
         let _lock = self.store.lock()?;
         let mut c = self.config()?;
         self.installation(&c)?;
+        if let Ok(status) = self.status() {
+            self.remember_height(&status);
+        }
         // Record intention before stopping so the monitor cannot undo it.
         c.desired_running = false;
         self.store.save(&c)?;
@@ -620,6 +627,7 @@ impl Manager {
             return Ok(Diagnosis {
                 config,
                 container: None,
+                readiness: Value::Null,
             });
         };
         if validate_installation(&i)? != config.volume {
@@ -663,6 +671,7 @@ impl Manager {
         Ok(Diagnosis {
             config,
             container: Some(checks),
+            readiness: self.status()?["readiness"].clone(),
         })
     }
 
@@ -1001,6 +1010,9 @@ impl Manager {
             if report["ready"] != true {
                 bail!("New runtime is not ready; previous container retained");
             }
+            if p.source_volume.is_some() && report["readiness"]["consensus"]["state"] != "matched" {
+                bail!("Verify consensus and wallet readiness before accepting the migration");
+            }
         }
         if let Some(old) = self.docker.inspect("container", &p.container_id)? {
             if old["State"]["Running"] == true {
@@ -1094,6 +1106,7 @@ impl Manager {
         let report = self
             .status()
             .unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
+        self.remember_height(&report);
         crate::config::atomic_json(
             &self.store.root().join("monitor.json"),
             &json!({"checked_at":epoch(),"status":report}),

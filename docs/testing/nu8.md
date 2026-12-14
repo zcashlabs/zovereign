@@ -50,7 +50,7 @@ ZOVEREIGN_MIGRATION_IMAGE="$IMAGE" python3 tests/test_migration_docker.py -v
 ```
 
 The first two suites check the supervisor and progress using small fixtures.
-The CLI tests cover cancellation, insufficient space, interrupted copy, TLS and access controls.
+The CLI tests cover cancellation, insufficient space, interrupted copy, support warnings, TLS and access controls.
 Install Caddy on Linux to include the real proxy test.
 Review any skips.
 The last test uses disposable Docker volumes and a stopped, simulated old installation.
@@ -73,6 +73,7 @@ zv() { "$ZV" --context "$DOCKER_CONTEXT" --config-dir "$MAIN_PROFILE" "$@"; }
 docker inspect "$MAIN" --format '{{json .Mounts}}' | jq .
 zv
 zv status
+zv --json status | jq .readiness
 zv health
 zv doctor
 zv update --check --local-image --image "$IMAGE"
@@ -83,6 +84,12 @@ A separate lightwalletd node or a raw format-30 database is outside this procedu
 
 The 1.9.0 support limit is 3,660,343.
 An expired node may have stopped.
+An unknown height on a stopped node means no recent observation is available.
+The monitor and intentional stop record the last observed height.
+When the container exited with code 1, the CLI also checks its latest run for Zakura's exact halt message.
+A matching message proves support was exceeded, even if no height was saved.
+Warnings and unspecific crashes do not.
+Missing capability fields mean unknown.
 The normal update check must show `compatible: false` for a format change.
 It must leave the node alone.
 
@@ -158,11 +165,12 @@ docker exec "$MAIN" cat /data/zakura/state/v35/mainnet/version
 docker exec "$MAIN" cat /data/zakura/.bootstrap.json | jq .db_major
 zv connect --test http://127.0.0.1:9067
 python3 tests/accept_mainnet.py --container "$MAIN" --restart --output "$HOME/nu8-mainnet.json"
-jq -e '.passed and .restart_without_download' "$HOME/nu8-mainnet.json"
+jq -e '.passed and .restart_without_download and (.after_restart.consensus.state == "matched")' "$HOME/nu8-mainnet.json"
+zv --json status | jq .readiness
 ```
 
 Use your original wallet port if customized.
-Expect 35.0.0, the unchanged snapshot marker and a recent compact block after restart.
+Expect 35.0.0, the unchanged snapshot marker, matched consensus and a recent compact block after restart.
 Wait for another block and confirm the height advances.
 If the copied index is incompatible, inspect logs first.
 Follow [index repair](../cli.md#recover-a-confirmed-ztreamer-index-error) on the replacement only.

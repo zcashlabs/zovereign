@@ -178,6 +178,12 @@ def status(root):
         result["node"] = {key: node.get(key) for key in ("blocks", "estimatedheight", "bestblockhash", "pruned", "chain")}
     except (OSError, ValueError, StackError) as error:
         result["node_error"] = str(error)
+    if "node" in result:
+        try:
+            light = grpc("GetLightdInfo")
+        except (OSError, ValueError, StackError, subprocess.SubprocessError):
+            light = {}
+        result["consensus"] = consensus(node, light)
     return result
 
 
@@ -560,10 +566,54 @@ def grpc(method, data=None):
     # The probe stays on loopback; external clients must validate the server certificate.
     transport = "-insecure" if os.environ.get("TLS_CERT") else "-plaintext"
     args = ["grpcurl", transport, "-max-time", "5"]
+    if method == "GetLightdInfo":
+        args.append("-emit-defaults")
     if data is not None:
         args.extend(["-d", json.dumps(data)])
     args.extend(["127.0.0.1:9067", f"cash.z.wallet.sdk.rpc.CompactTxStreamer/{method}"])
     return json.loads(command(args, capture=True, timeout=8, stderr=subprocess.DEVNULL))
+
+
+def consensus(info, light):
+    """Compare branches at the wallet height, including the activation boundary."""
+    tip = int(info["blocks"])
+    height = int(light.get("blockHeight") or 0)
+    upgrades = sorted((int(v["activationheight"]), k.lower(), v["name"])
+                      for k, v in info.get("upgrades", {}).items() if v.get("activationheight") is not None)
+    active = next((u for u in reversed(upgrades) if u[0] <= tip), None)
+    upcoming = next((u for u in upgrades if u[0] > tip), None)
+    branch = info.get("consensus", {}).get("chaintip", "").lower()
+    result = {"state": "unknown", "active": active[2] if active else None, "branch": branch or None,
+              "next": upcoming[2] if upcoming else None, "activation_height": upcoming[0] if upcoming else None,
+              "wallet_height": height or None, "pq_transparent": light.get("pqTransparentSupport"),
+              "pq_compact": light.get("pqCompactSupport")}
+
+    def state(name, reason):
+        return {**result, "state": name, "reason": reason}
+
+    if light and light.get("chainName") != info["chain"]:
+        return state("incompatible", "Wrong wallet server network. Check the selected profile.")
+    if not height or not branch or not light.get("consensusBranchId"):
+        return state("unknown", "Consensus metadata unavailable")
+    if abs(height - tip) > 1:
+        return state("catching_up", "Wallet server is catching up. Run status --watch.")
+    if active and active[1] != branch:
+        return state("incompatible", "Zakura branch disagrees with its upgrade schedule. Check the runtime versions.")
+    expected = next((u[1] for u in reversed(upgrades) if u[0] <= height), None)
+    if height == tip:
+        expected = branch
+    if not expected:
+        return state("unknown", "Cannot compare branches at the same height")
+    if light["consensusBranchId"].lower() != expected:
+        return state("incompatible", "Zakura and Ztreamer disagree on the consensus branch. Check the runtime versions.")
+    future = next((u for u in upgrades if u[0] > height), None)
+    if "upgradeHeight" in light and upgrades:
+        if int(light["upgradeHeight"]) != (future[0] if future else 0) or (
+                future and light.get("upgradeName", "").upper() != future[2].upper()):
+            return state("incompatible", "Zakura and Ztreamer disagree on the next activation. Check the runtime versions.")
+    elif future or not upgrades:
+        return state("unknown", "Upgrade metadata unavailable")
+    return state("matched", "Node and wallet server agree")
 
 
 def health():
@@ -571,8 +621,11 @@ def health():
     if not near_tip(info):
         raise StackError("Zakura is catching up to the network")
     lightd = grpc("GetLightdInfo")
-    if lightd.get("chainName") != "main":
-        raise StackError("ztreamer is not serving mainnet")
+    if lightd.get("chainName") != info["chain"]:
+        raise StackError("Ztreamer did not confirm the selected network")
+    readiness = consensus(info, lightd)
+    if readiness["state"] in ("incompatible", "catching_up"):
+        raise StackError(readiness["reason"])
     height = max(1, int(info["blocks"]) - 1)
     block = grpc("GetBlock", {"height": height})
     if int(block.get("height", -1)) != height:
