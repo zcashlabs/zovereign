@@ -131,6 +131,11 @@ else echo '{}'; fi
         self.env.pop("SSL_CERT_FILE")
         self.cli("--test", f"https://localhost:{port}", ok=False)
 
+    def test_testnet_probes_only_the_selected_network(self):
+        port = self.server("wrong-chain")
+        self.assertEqual(self.cli("--testnet","--test", f"http://127.0.0.1:{port}")["chain"], "test")
+        self.cli("--testnet", "--test", f"http://127.0.0.1:{self.server()}", ok=False)
+
     def test_local_mapping_and_reject_unsafe_or_remote_backend(self):
         port = self.server()
         self.backend(port)
@@ -233,6 +238,22 @@ esac
         self.backend(self.server())
         self.cli("--device", "private", "--peer", "id-phone", "--yes", ok=False)
         return (self.proxy / "Caddyfile").read_text()
+
+    def test_testnet_private_proxy_uses_its_own_listener_and_profile(self):
+        self.tool("caddy", "#!/bin/sh\nexit 1\n")
+        self.backend(self.server("wrong-chain"))
+        s = self.flow.state()
+        c = s["containers"]["original"]
+        c["Config"]["Env"].append("ZOVEREIGN_NETWORK=testnet")
+        c["Name"] = "/zovereign-testnet"
+        self.flow.save(s)
+        self.flow.cli("--testnet", "adopt", "--yes")
+        self.cli("--testnet", "--device", "private", "--peer", "id-phone", "--yes", ok=False)
+        config = (self.root / "config/testnet/private-wallet/Caddyfile").read_text()
+        self.assertIn("https://server.example.ts.net:18443", config)
+        self.assertIn("remote_ip 100.64.1.2 fd7a:115c:a1e0::2", config)
+        self.assertFalse(self.proxy.exists())
+        self.assertFalse(self.cli("--testnet", "--device", "local")["wallet_endpoint_saved"])
 
     def test_generated_config_saved_and_removable_after_failed_start(self):
         config = self.configure_fixture()

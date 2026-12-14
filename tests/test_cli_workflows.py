@@ -39,6 +39,20 @@ class Workflows(unittest.TestCase):
         if config.exists():
             shutil.rmtree(config)
         s=self.state();s['containers']={};s['calls']=[];self.save(s)
+    def test_testnet_isolated_and_mainnet_cannot_be_adopted(self):
+        before = (self.root / "config/installation.json").read_bytes()
+        self.cli("--testnet", "adopt", "--container", "zovereign", "--yes", ok=False)
+        self.cli("--testnet", "up", "--image", "candidate", "--local-image", "--yes")
+        config = json.loads((self.root / "config/testnet/installation.json").read_text())
+        self.assertEqual(config["volume"], "zovereign-testnet-data")
+        self.assertEqual(config["container"], "zovereign-testnet")
+        args = next(c for c in self.state()["calls"] if c[0] == "create")
+        for value in ("ZOVEREIGN_NETWORK=testnet", "18233:8233", "127.0.0.1:19067:9067"):
+            self.assertIn(value, args)
+        self.assertEqual(before, (self.root / "config/installation.json").read_bytes())
+        self.assertIn("testnet", self.human("--testnet", "status").stdout)
+        self.assertIn("mainnet", self.human("status").stdout)
+
     def test_network_readiness_and_stopped_cutoff(self):
         s = self.state()
         s["runtime"] = {"phase": "ready", "node":{"blocks":3678627},
@@ -774,6 +788,23 @@ class Workflows(unittest.TestCase):
         if 'ZOVEREIGN_TEST_BINARY' not in os.environ:  # the default debug build is a source build
             result = json.loads(self.cli('update', '--cli-only', '--yes').stdout)
             self.assertEqual(result['cli_update'], 'unavailable for source builds; rerun the installer')
+
+    def test_testnet_check_shows_a_real_storage_minimum_without_a_false_warning(self):
+        state = self.state()
+        state.update(arch='x86_64', cpus=12, memory=33547161600)
+        self.save(state)
+
+        report = json.loads(self.cli('--testnet', 'check').stdout)
+        self.assertEqual(report['network'], 'testnet')
+        self.assertEqual(report['minimum_disk_gib'], 60)
+        self.assertEqual(report['warnings'], [])
+        self.assertIn('at least 60 GiB free', report['storage'])
+
+        human = self.human('--testnet', 'check').stdout
+        self.assertIn('Public Testnet', human)
+        self.assertIn('ℹ️  Storage    Checked on the data volume during setup (min 60 GiB free)\n', human)
+        self.assertNotIn('Warning', human)
+        self.assertNotIn('1 TB SSD', human)
 
     def test_check_human_and_json_output(self):
         state = self.state()

@@ -157,7 +157,7 @@ pub(super) fn health(
                 &mut out,
                 style,
                 "Wallet endpoint",
-                "Could not serve a recent mainnet block. Run `zovereign doctor`.",
+                "Could not serve a recent block. Run `zovereign doctor`.",
             );
         }
     }

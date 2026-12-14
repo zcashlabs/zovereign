@@ -132,7 +132,7 @@ where
     Ok(response)
 }
 
-pub(super) fn test(address: &str) -> Result<Value> {
+pub(super) fn test(address: &str, network: zovereign_core::manager::Network) -> Result<Value> {
     let (endpoint, tls) = endpoint(address)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -143,13 +143,14 @@ pub(super) fn test(address: &str) -> Result<Value> {
         let response: tonic::Response<LightdInfo> = get(&mut client, "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo", Empty {}).await?;
         let limits = WalletLimits::reported(response.metadata())?;
         let info = response.into_inner();
-        ensure!(info.chain == "main", "The wallet endpoint is not serving Zcash mainnet");
+        let expected=if network==zovereign_core::manager::Network::Testnet{"test"}else{"main"};
+        ensure!(info.chain == expected, "The wallet endpoint is not serving Zcash {expected}net");
         ensure!(info.height > 0 && info.estimated > 0 && info.estimated.saturating_sub(info.height) <= 5,
             "The wallet endpoint has not reached its estimated chain tip");
         let height = info.height.saturating_sub(1).max(1);
         let block: Block = get(&mut client, "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock", BlockId {height}).await?.into_inner();
         ensure!(block.height == height && block.hash.len() == 32, "Endpoint returned an invalid compact block");
-        Ok(json!({"ready":true, "endpoint":address, "tls_verified":tls, "chain":"main", "compact_block_height":height,
+        Ok(json!({"ready":true, "endpoint":address, "tls_verified":tls, "chain":info.chain, "compact_block_height":height,
             "tested_from":"this device","wallet_limits":limits}))
     })
 }

@@ -183,6 +183,22 @@ class BootstrapTests(unittest.TestCase):
                 with patch.dict(os.environ, {"ZAKURA_DB_MAJOR":"32"}), self.assertRaises(stack.StackError):
                     stack.bootstrap("zakura", dest, "invalid", 100, 0)
 
+    def test_network_isolation_before_writes(self):
+        with patch.dict(os.environ, {"ZOVEREIGN_NETWORK": "testnet"}, clear=True):
+            with self.assertRaisesRegex(stack.StackError, "empty"):
+                stack.check_volume(self.root)
+            self.assertFalse((self.root / ".network.json").exists())
+            (self.root / "bootstrap").rmdir()
+            stack.check_volume(self.root)
+            self.assertEqual(stack.zakura_environment(self.root)["ZAKURA_NETWORK__NETWORK"], "Testnet")
+            stack.write_json(self.root / ".network.json", {"network":"testnet"})
+            stack.check_volume(self.root)
+            with patch.dict(os.environ, {"ZTREAMER_REPLICATE_FROM":"https://snapshot.ztreamer.sh/mainnet"}):
+                with self.assertRaises(stack.StackError):
+                    stack.check_volume(self.root)
+        with self.assertRaisesRegex(stack.StackError, "another network"):
+            stack.check_volume(self.root)
+
     def test_consensus_at_activation_and_capability_flags(self):
         node = {"chain": "test", "blocks": 4726000, "estimatedheight": 4726000,
                 "consensus": {"chaintip": "42e13092"},
@@ -191,20 +207,21 @@ class BootstrapTests(unittest.TestCase):
         light = {"chainName":"test", "blockHeight":"4725999", "consensusBranchId":"77190ad9",
                  "upgradeName":"NU8", "upgradeHeight":"4726000",
                  "pqTransparentSupport": True, "pqCompactSupport": False}
-        result = stack.consensus(node, light)
-        self.assertEqual(result["state"], "matched")
-        self.assertTrue(result["pq_transparent"])
-        self.assertFalse(result["pq_compact"])
-        self.assertIsNone(stack.consensus(node, {})["pq_transparent"])
-        self.assertEqual(stack.consensus(node, {})["state"], "unknown")
-        for key, value in (("consensusBranchId", "42e13092"), ("chainName","main"), ("upgradeHeight","4726001")):
-            with patch.object(stack, "blockchain_info", return_value=node), \
-                    patch.object(stack, "grpc", return_value={**light, key:value}):
-                with self.assertRaises(stack.StackError):
-                    stack.health()
-        self.assertEqual(stack.consensus(node, {**light, "blockHeight":4725000})["state"], "catching_up")
-        at = {**light, "blockHeight":4726000, "consensusBranchId":"42e13092", "upgradeName":"", "upgradeHeight":"0"}
-        self.assertEqual(stack.consensus(node, at)["state"], "matched")
+        with patch.dict(os.environ, {"ZOVEREIGN_NETWORK":"testnet"}):
+            result = stack.consensus(node, light)
+            self.assertEqual(result["state"], "matched")
+            self.assertTrue(result["pq_transparent"])
+            self.assertFalse(result["pq_compact"])
+            self.assertIsNone(stack.consensus(node, {})["pq_transparent"])
+            self.assertEqual(stack.consensus(node, {})["state"], "unknown")
+            for key, value in (("consensusBranchId", "42e13092"), ("chainName","main"), ("upgradeHeight","4726001")):
+                with patch.object(stack, "blockchain_info", return_value=node), \
+                        patch.object(stack, "grpc", return_value={**light, key:value}):
+                    with self.assertRaises(stack.StackError):
+                        stack.health()
+            self.assertEqual(stack.consensus(node, {**light, "blockHeight":4725000})["state"], "catching_up")
+            at = {**light, "blockHeight":4726000, "consensusBranchId":"42e13092", "upgradeName":"", "upgradeHeight":"0"}
+            self.assertEqual(stack.consensus(node, at)["state"], "matched")
 
     def test_selects_highest_compatible_archive_from_mixed_catalog(self):
         with publisher() as server:
