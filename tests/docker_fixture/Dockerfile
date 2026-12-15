@@ -5,9 +5,9 @@ ARG FIXTURE_DB_MAJOR=35
 LABEL io.zovereign.test-fixture="1" \
       org.opencontainers.image.revision="${FIXTURE_REVISION}"
 ENV DATA_DIR=/data \
-    ZAKURA_VERSION=1.9.3 \
+    ZAKURA_VERSION=1.10.0 \
     ZAKURA_DB_MAJOR=${FIXTURE_DB_MAJOR} \
-    ZTREAMER_VERSION=v0.4.3-nu8 \
+    ZTREAMER_VERSION=v0.4.4 \
     FIXTURE_REVISION=${FIXTURE_REVISION} \
     PYTHONUNBUFFERED=1
 COPY stack.py /opt/zovereign/stack.py

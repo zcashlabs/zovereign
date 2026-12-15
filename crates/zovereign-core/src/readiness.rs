@@ -25,6 +25,7 @@ impl Manager {
         let last = match (self.network(), version) {
             ("mainnet", "1.9.0") => Some(3_660_343),
             ("mainnet", "1.9.3") => Some(3_678_627),
+            ("mainnet", "1.10.0") => Some(3_728_739),
             _ => None,
         };
         let saved = self.store().root().join("last-height.json");

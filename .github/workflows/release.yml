@@ -157,8 +157,9 @@ jobs:
 
           Follow the [startup and deployment guide]({server}/{repo}/blob/{version}/docs/single-container.md) to run the image with a persistent data volume.
 
-          - Zakura 1.9.3, mainnet archive database major 35. Mainnet support ends at block 3,678,627.
-          - ztreamer v0.4.3-nu8, connected to the bundled node's private RPC with Ed25519-signed mainnet snapshot import.
+          - Zakura 1.10.0, mainnet archive database major 35. NU8 activates on Mainnet at block 3,685,000. Mainnet support ends at block 3,728,739.
+          - Existing Zakura 1.9.3 installations update in place with `zovereign update`; the database format is unchanged.
+          - ztreamer v0.4.4, connected to the bundled node's private RPC with Ed25519-signed mainnet snapshot import.
           - Bootstrap, lifecycle and bundled-binary tests run natively on both architectures.
           - See the NU8 test guide for the separate live-chain acceptance checks.
 

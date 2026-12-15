@@ -60,7 +60,7 @@ def probe(container):
     result = json.loads(docker("exec", container, "python3", "-c", PROBE))
     if result["database_version"] != "35.0.0" or result["consensus"]["state"] != "matched":
         raise RuntimeError("Verify the converted archive and node/wallet consensus before acceptance")
-    if result["node"]["blocks"] > 3678627:
+    if result["node"]["blocks"] > 3728739:
         raise RuntimeError("This release has exceeded its Mainnet support window")
     if result["leftover_archives"]:
         raise RuntimeError(f"Bootstrap artifacts were not removed: {result['leftover_archives']}")
