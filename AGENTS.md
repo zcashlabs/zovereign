@@ -2,8 +2,8 @@
 
 ## Project
 
-Zovereign provides a multi-platform Linux amd64/arm64 Docker image containing Zakura 1.9.0
-(archive database major 32), ztreamer v0.2.0, and a Python bootstrap and
+Zovereign provides a multi-platform Linux amd64/arm64 Docker image containing Zakura 1.10.0
+(archive database major 35), ztreamer v0.4.4, and a Python bootstrap and
 supervision process. It restores a published mainnet Zakura snapshot, then serves
 ztreamer against the bundled node's private RPC (importing ztreamer's signed
 mainnet snapshot on first run). Read README.md,

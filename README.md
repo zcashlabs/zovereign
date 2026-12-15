@@ -5,9 +5,12 @@
 Run your own Zcash node and connect a wallet to it. Zovereign runs Zakura, the
 node, and ztreamer, the service your wallet talks to, together in Docker.
 
-**Testing NU8?** This checkout pairs Zakura 1.9.3 with Ztreamer v0.4.3-nu8.
-Use the [public Testnet and migration guide](docs/testing/nu8.md) to build
-locally. This candidate supports Mainnet only through block **3,678,627**.
+**NU8:** This checkout pairs Zakura 1.10.0 with Ztreamer v0.4.4.
+NU8 activates on Mainnet at block **3,685,000** and on public Testnet at block **4,726,000**.
+Zakura 1.10.0 supports Mainnet through block **3,728,739**.
+Zakura 1.9.x stopped at block 3,678,627, so update a 1.9.3 node now with `zovereign update`.
+It keeps database format 35 and the same data volume.
+Use the [NU8 test guide](docs/testing/nu8.md) to build and test locally.
 Keep the original data volumes when migrating. A normal update refuses database format changes.
 
 **New node?** Follow [the setup steps](#run-a-node-and-local-wallet). **Already healthy?** Choose where your wallet runs.

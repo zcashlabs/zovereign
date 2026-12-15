@@ -10,7 +10,7 @@ from cli_test_support import monitor_environment
 
 ROOT=Path(__file__).parents[1]
 BINARY=Path(os.environ.get('ZOVEREIGN_TEST_BINARY',ROOT/'target/debug/zovereign'))
-ENV=['ZAKURA_VERSION=1.9.3','ZAKURA_DB_MAJOR=35','ZTREAMER_VERSION=v0.4.3-nu8','DATA_DIR=/data']
+ENV=['ZAKURA_VERSION=1.10.0','ZAKURA_DB_MAJOR=35','ZTREAMER_VERSION=v0.4.4','DATA_DIR=/data']
 IMAGE={'Id':'sha256:old','Config':{'Env':ENV,'Entrypoint':['/usr/bin/tini','--','python3','/opt/zovereign/stack.py'],'Cmd':['run']}}
 CONTAINER={'Id':'original','Name':'/zovereign','Image':'sha256:old','Config':IMAGE['Config'],'Mounts':[{'Type':'volume','Name':'zovereign-data','Destination':'/data','RW':True}], 'HostConfig':{'NetworkMode':'bridge','RestartPolicy':{'Name':'unless-stopped','MaximumRetryCount':0},'PortBindings':{'9067/tcp':[{'HostIp':'127.0.0.1','HostPort':'9067'}]}},'State':{'Running':True,'Status':'running','Health':{'Status':'healthy'}}}
 class Workflows(unittest.TestCase):
@@ -55,10 +55,10 @@ class Workflows(unittest.TestCase):
 
     def test_network_readiness_and_stopped_cutoff(self):
         s = self.state()
-        s["runtime"] = {"phase": "ready", "node":{"blocks":3678627},
+        s["runtime"] = {"phase": "ready", "node":{"blocks":3728739},
                         "consensus":{"state":"matched", "active":"NU7", "pq_transparent":True, "pq_compact":False}}
         self.save(s)
-        self.assertIn("last supported block 3678627", self.human().stdout)
+        self.assertIn("last supported block 3728739", self.human().stdout)
         self.assertIn("PQ address lookup: yes", self.human("health").stdout)
         self.assertIn("PQ compact data: no", self.human("doctor").stdout)
         s["runtime"]["consensus"].update(state="incompatible", reason="Different branch")
@@ -267,6 +267,33 @@ class Workflows(unittest.TestCase):
         s=self.state();s['images']['candidate']['Config']['Env']=[x.replace('DB_MAJOR=35','DB_MAJOR=31') for x in ENV];self.save(s)
         self.cli('update','--image','candidate','--yes',ok=False)
         self.assertFalse(any(c[0]=='stop' for c in self.state()['calls']))
+    def previous_runtime(self, *names):
+        previous = [x.replace('1.10.0', '1.9.3').replace('v0.4.4', 'v0.4.3-nu8') for x in ENV]
+        s = self.state()
+        for kind, name in names:
+            s[kind][name]['Config']['Env'] = previous
+        self.save(s)
+    def test_same_format_runtime_updates_in_place_and_rolls_back(self):
+        self.previous_runtime(('images', 'sha256:old'), ('containers', 'original'))
+        self.assertIn('1.9.3', self.cli('status').stdout)
+        check = json.loads(self.cli('update', '--check', '--local-image', '--image', 'candidate').stdout)
+        self.assertTrue(check['compatible'], check)
+        self.assertIn('Compatible runtime update available', self.human('update', '--check', '--local-image', '--image', 'candidate').stdout)
+        self.cli('update', '--local-image', '--image', 'candidate', '--yes')
+        s = self.state()
+        self.assertTrue(s['containers']['replacement']['State']['Running'])
+        self.assertFalse(any('volume' in c and 'rm' in c for c in s['calls']))
+        self.cli('update', '--rollback', '--yes')
+        s = self.state()
+        self.assertTrue(s['containers']['original']['State']['Running'])
+        self.assertFalse(s['containers']['replacement']['State']['Running'])
+    def test_update_never_downgrades_to_the_previous_runtime(self):
+        self.previous_runtime(('images', 'candidate'))
+        check = json.loads(self.cli('update', '--check', '--local-image', '--image', 'candidate').stdout)
+        self.assertFalse(check['compatible'], check)
+        result = self.cli('update', '--local-image', '--image', 'candidate', '--yes', ok=False)
+        self.assertIn('Update never downgrades', result.stdout + result.stderr)
+        self.assertFalse(any(c[0] == 'stop' for c in self.state()['calls']))
     def test_local_image_check_and_update_do_not_pull(self):
         self.cli('update','--check','--local-image','--image','candidate')
         self.cli('update','--local-image','--image','candidate','--yes')

@@ -1059,13 +1059,12 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
             cli_only,
             runtime_only,
         } => {
-            if *rollback || *accept {
-                confirm("Change the runtime? Services may be briefly unavailable; databases will be retained.",cli)?;
-                if *rollback {
-                    m.rollback()?
-                } else {
-                    m.accept_update()?
-                }
+            if *rollback {
+                confirm("Restore the previous runtime? Services may be briefly unavailable; databases will be retained.",cli)?;
+                m.rollback()?
+            } else if *accept {
+                confirm("Accept the new runtime? This removes the retained previous container, so rollback is no longer possible. Data volumes are kept.",cli)?;
+                m.accept_update()?
             } else {
                 let scope = if *cli_only {
                     UpdateScope::Cli
