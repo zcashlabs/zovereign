@@ -2,7 +2,10 @@
 mod diagnostics;
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{
+    error::{ContextKind, ContextValue, ErrorKind},
+    CommandFactory, Parser, Subcommand,
+};
 use serde_json::{json, Value};
 use std::{
     ffi::OsString,
@@ -1186,8 +1189,109 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
     })?;
     Ok(0)
 }
+/// Return the Damerau-Levenshtein edit distance between `a` and `b` when it is at most 1.
+fn edit_distance_at_most_one(a: &str, b: &str) -> Option<u8> {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a == b {
+        return Some(0);
+    }
+    if a.len() == b.len() {
+        let mismatch = a.iter().zip(&b).position(|(x, y)| x != y)?;
+        let substitution = a.get(mismatch + 1..) == b.get(mismatch + 1..);
+        let transposition = mismatch + 1 < a.len()
+            && a.get(mismatch) == b.get(mismatch + 1)
+            && a.get(mismatch + 1) == b.get(mismatch)
+            && a.get(mismatch + 2..) == b.get(mismatch + 2..);
+        return (substitution || transposition).then_some(1);
+    }
+    let (shorter, longer) = if a.len() + 1 == b.len() {
+        (&a, &b)
+    } else if b.len() + 1 == a.len() {
+        (&b, &a)
+    } else {
+        return None;
+    };
+    let mismatch = shorter
+        .iter()
+        .zip(longer)
+        .position(|(x, y)| x != y)
+        .unwrap_or(shorter.len());
+    (shorter.get(mismatch..) == longer.get(mismatch + 1..)).then_some(1)
+}
+
+fn visible_subcommand_names(cmd: &clap::Command) -> Vec<&str> {
+    let mut names = Vec::new();
+    for sub in cmd.get_subcommands() {
+        if sub.is_hide_set() {
+            continue;
+        }
+        names.push(sub.get_name());
+        names.extend(sub.get_visible_aliases());
+    }
+    names
+}
+
+fn fallback_subcommand_suggestions(invalid: &str, cmd: &clap::Command) -> Vec<String> {
+    let needle = invalid.to_lowercase();
+    let mut exact = Vec::new();
+    let mut one_edit = Vec::new();
+
+    for candidate in visible_subcommand_names(cmd) {
+        let candidate_lower = candidate.to_lowercase();
+        match edit_distance_at_most_one(&needle, &candidate_lower) {
+            Some(0) if !exact.iter().any(|seen| seen == candidate) => {
+                exact.push(candidate.to_owned());
+            }
+            Some(1) if !one_edit.iter().any(|seen| seen == candidate) => {
+                one_edit.push(candidate.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    if !exact.is_empty() {
+        exact
+    } else {
+        one_edit
+    }
+}
+
+fn has_suggested_subcommand(err: &clap::Error) -> bool {
+    matches!(
+        err.get(ContextKind::SuggestedSubcommand),
+        Some(ContextValue::String(s)) if !s.is_empty()
+    ) || matches!(
+        err.get(ContextKind::SuggestedSubcommand),
+        Some(ContextValue::Strings(items)) if !items.is_empty()
+    )
+}
+
+fn parse_cli_from<I, T>(args: I) -> std::result::Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    Cli::try_parse_from(args).map_err(|mut err| {
+        if err.kind() == ErrorKind::InvalidSubcommand && !has_suggested_subcommand(&err) {
+            if let Some(ContextValue::String(invalid)) = err.get(ContextKind::InvalidSubcommand) {
+                let mut cmd = Cli::command();
+                cmd.build();
+                let suggestions = fallback_subcommand_suggestions(invalid, &cmd);
+                if !suggestions.is_empty() {
+                    err.insert(
+                        ContextKind::SuggestedSubcommand,
+                        ContextValue::Strings(suggestions),
+                    );
+                }
+            }
+        }
+        err
+    })
+}
+
 fn main() {
-    let cli = Cli::parse();
+    let cli = parse_cli_from(std::env::args_os()).unwrap_or_else(|err| err.exit());
     match run(&cli) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
@@ -1214,8 +1318,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_preflight, format_value, memory_fix, progress, Host, PreflightFooter, Style,
+        edit_distance_at_most_one, format_preflight, format_value, memory_fix, parse_cli_from,
+        progress, Commands, Host, PreflightFooter, Style,
     };
+    use clap::error::ErrorKind;
     use serde_json::json;
 
     #[test]
@@ -1435,5 +1541,101 @@ Ready. Run `zovereign connect` to connect your wallet.
         assert!(colored_health.contains("\x1b[1mready\x1b[0m: \x1b[1;32mtrue\x1b[0m"));
         assert!(colored_health.contains("\x1b[1mavailable\x1b[0m: \x1b[2mfalse\x1b[0m"));
         assert!(colored_health.contains("\x1b[1mstatus\x1b[0m: \x1b[1;32mok\x1b[0m"));
+    }
+
+    #[test]
+    fn edit_distance_at_most_one_handles_single_edits_and_rejects_far_strings() {
+        assert_eq!(edit_distance_at_most_one("up", "up"), Some(0));
+        assert_eq!(edit_distance_at_most_one("uo", "up"), Some(1));
+        assert_eq!(edit_distance_at_most_one("ip", "up"), Some(1));
+        assert_eq!(edit_distance_at_most_one("pu", "up"), Some(1));
+        assert_eq!(edit_distance_at_most_one("u", "up"), Some(1));
+        assert_eq!(edit_distance_at_most_one("upp", "up"), Some(1));
+        assert_eq!(edit_distance_at_most_one("ls", "up"), None);
+        assert_eq!(edit_distance_at_most_one("x", "up"), None);
+        assert_eq!(edit_distance_at_most_one("", "up"), None);
+        assert_eq!(edit_distance_at_most_one("xyz", "up"), None);
+    }
+
+    #[test]
+    fn short_subcommand_typos_suggest_up_via_clap_error_formatting() {
+        for typo in ["uo", "ip", "pu", "UP", "Uo"] {
+            let Err(err) = parse_cli_from(["zovereign", typo]) else {
+                panic!("expected InvalidSubcommand error for '{typo}'");
+            };
+            assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+            assert_eq!(err.exit_code(), 2);
+            let rendered = err.render().to_string();
+            assert!(
+                rendered.contains("tip: a similar subcommand exists: 'up'"),
+                "expected 'up' suggestion for '{typo}', got:\n{rendered}"
+            );
+        }
+
+        let Err(err) = parse_cli_from(["zovereign", "--testnet", "uo"]) else {
+            panic!("expected InvalidSubcommand error for '--testnet uo'");
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+        assert!(err
+            .render()
+            .to_string()
+            .contains("tip: a similar subcommand exists: 'up'"));
+
+        let Err(err) = parse_cli_from(["zovereign", "help", "uo"]) else {
+            panic!("expected InvalidSubcommand error for 'help uo'");
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+        assert!(err
+            .render()
+            .to_string()
+            .contains("tip: a similar subcommand exists: 'up'"));
+    }
+
+    #[test]
+    fn preserves_clap_suggestions_case_fallback_and_ignores_unrelated_commands() {
+        let Err(err) = parse_cli_from(["zovereign", "migrat"]) else {
+            panic!("expected InvalidSubcommand error for 'migrat'");
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+        assert!(err
+            .render()
+            .to_string()
+            .contains("tip: a similar subcommand exists: 'migrate'"));
+
+        let Err(err) = parse_cli_from(["zovereign", "statu"]) else {
+            panic!("expected InvalidSubcommand error for 'statu'");
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+        let rendered = err.render().to_string();
+        assert!(
+            rendered.contains("some similar subcommands exist:") && rendered.contains("'status'"),
+            "expected Clap suggestion for 'statu', got:\n{rendered}"
+        );
+
+        let Err(err) = parse_cli_from(["zovereign", "STATUS"]) else {
+            panic!("expected InvalidSubcommand error for 'STATUS'");
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+        assert!(err
+            .render()
+            .to_string()
+            .contains("tip: a similar subcommand exists: 'status'"));
+
+        for unknown in ["xyz", "ls", "x", ""] {
+            let Err(err) = parse_cli_from(["zovereign", unknown]) else {
+                panic!("expected InvalidSubcommand error for '{unknown}'");
+            };
+            assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+            let rendered = err.render().to_string();
+            assert!(
+                !rendered.contains("similar subcommand"),
+                "did not expect a suggestion for '{unknown}', got:\n{rendered}"
+            );
+        }
+
+        let Ok(cli) = parse_cli_from(["zovereign", "up"]) else {
+            panic!("expected 'zovereign up' to parse");
+        };
+        assert!(matches!(cli.command, Some(Commands::Setup { .. })));
     }
 }
