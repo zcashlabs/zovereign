@@ -75,12 +75,6 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Commands {
-    /// Forward wallet commands to a separately installed zcash-wallet-cli.
-    #[command(disable_help_flag = true)]
-    Wallet {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<OsString>,
-    },
     /// Install and start the node and ztreamer; downloads begin after checks.
     #[command(visible_alias = "up")]
     Setup {
@@ -208,6 +202,23 @@ fn confirm(message: &str, cli: &Cli) -> Result<()> {
     }
     Ok(())
 }
+/// The command prefix that doctor's hints repeat, so they select this same installation.
+fn doctor_command(cli: &Cli) -> String {
+    let mut cmd = cli.config_dir.as_deref().map_or_else(
+        || "zovereign".to_owned(),
+        |p| {
+            format!(
+                "ZOVEREIGN_CONFIG_DIR={} zovereign",
+                shell::shell_arg(&p.to_string_lossy())
+            )
+        },
+    );
+    if cli.testnet {
+        cmd.push_str(" --testnet");
+    }
+    cmd
+}
+
 fn gibibytes(bytes: u64) -> String {
     const GIB: u64 = 1_073_741_824;
     {
@@ -672,25 +683,8 @@ fn run(cli: &Cli) -> Result<i32> {
     if cli.command.is_some() && (cli.health || cli.stats || cli.update) {
         bail!("Use a command or a --health/--stats/--update alias, not both");
     }
-    if cli.testnet
-        && matches!(
-            cli.command,
-            Some(Commands::Wallet { .. } | Commands::Startup { .. })
-        )
-    {
-        bail!("Use a Testnet-compatible external wallet and manage Testnet with --testnet. Wallet commands and the host startup service are Mainnet only.");
-    }
-    if let Some(Commands::Wallet { args }) = &cli.command {
-        use std::os::unix::process::CommandExt;
-        let mut wallet = std::process::Command::new("zcash-wallet-cli");
-        if cli.json {
-            wallet.arg("--json");
-        }
-        if cli.yes {
-            wallet.arg("--yes");
-        }
-        return Err(wallet.args(args).exec())
-            .context("Install zcash-wallet-cli to use wallet commands");
+    if cli.testnet && matches!(cli.command, Some(Commands::Startup { .. })) {
+        bail!("The host startup service is Mainnet only. Manage Testnet with --testnet.");
     }
     if let Some(Commands::Connect(options)) = &cli.command {
         if let Some(url) = &options.test {
@@ -850,7 +844,6 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
         release_notice(m, cli).ok();
     }
     let v = match command {
-        Commands::Wallet { .. } => unreachable!("wallet dispatched before node management"),
         Commands::Check => {
             let checks = m.preflight()?;
             print_preflight(&checks, cli, PreflightFooter::ShowNextStep)?;
@@ -1028,7 +1021,7 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
             let diagnosis = m.diagnose()?;
             print_report(&diagnosis.summary(), cli, |style| {
                 let mut text =
-                    report::doctor(&diagnosis, style, cli.detail(), cli.config_dir.as_deref());
+                    report::doctor(&diagnosis, style, cli.detail(), &doctor_command(cli));
                 progress::network(&mut text, &diagnosis.readiness, progress::Scope::Full);
                 text
             })?;

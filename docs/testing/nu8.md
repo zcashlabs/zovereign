@@ -245,7 +245,7 @@ The latter can be false.
 With an independently verified disposable public Testnet PQ address and both transaction IDs, also run the following read-only check.
 An empty result fails separately from an unsupported RPC.
 Without these inputs the report marks PQ history as untested.
-Wallet creation and signing are tracked in [wallet issue #9](https://github.com/zcashlabs/zcash-wallet-cli/issues/9).
+To test a wallet against this node, follow [Connect a wallet](../wallet.md).
 
 ```bash
 read -r -p 'Testnet PQ address (tutest1…): ' PQ

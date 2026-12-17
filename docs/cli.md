@@ -16,11 +16,13 @@ When the wallet endpoint can serve a recent compact block and the container is h
 
 ## Connect a wallet
 
-Run `zovereign connect --device local` on the node host. It checks the endpoint and, when the standalone wallet is installed, asks before changing a previously saved address. Use `--wallet-dir PATH` to select a specific profile.
+Run `zovereign connect --device local` on the node host.
+It tests the wallet service and prints the address to enter in your wallet's custom server settings.
 
-[Standalone wallet setup](https://github.com/zcashlabs/zcash-wallet-cli) · [Connect another wallet app or phone](wallet.md)
+[Connect a wallet app or phone](wallet.md)
 
-To inspect the published wallet port, run `zovereign --json connect` on the node host and read `HostPort` under `bindings`. Run wallet commands on the machine holding the keys.
+To inspect the published wallet port, run `zovereign --json connect` on the node host and read `HostPort` under `bindings`.
+Keep wallet keys on the machine that runs the wallet.
 
 Run `zovereign connect </dev/null` for a noninteractive connection report. A single plaintext loopback binding shows a copyable URL and a command to test it on the Docker host. For TLS, use the hostname on the certificate.
 

@@ -161,33 +161,18 @@ else echo '{}'; fi
         self.assertIn("status --watch", result["next"])
         self.assertFalse(self.proxy.exists())
 
-    def test_configure_separately_installed_wallet(self):
+    def test_local_connect_prints_the_endpoint_without_a_wallet_program(self):
         port = self.server()
         self.backend(port)
-        url = f"http://127.0.0.1:{port}"
-        wallet = self.root / "wallet-directory"
-        self.env["WALLET_ARGS"] = str(self.root / "wallet-args")
-        self.tool("zcash-wallet-cli", """#!/bin/sh
-printf '%s\\n' "$@" > "$WALLET_ARGS"
-exit "${WALLET_EXIT:-0}"
-""")
-        result = self.cli("--device", "local", "--wallet-dir", str(wallet), "--yes")
-        self.assertTrue(result["wallet_endpoint_saved"])
-        self.assertEqual(Path(self.env["WALLET_ARGS"]).read_text().splitlines(),
-                         ["--wallet-dir", str(wallet), "--yes", "endpoint", url])
-        self.env["WALLET_EXIT"] = "1"
-        self.cli("--device", "local", ok=False)
+        result = self.cli("--device", "local")
+        self.assertEqual(result["endpoint"], f"http://127.0.0.1:{port}")
+        self.assertIn("custom server", result["instructions"])
+        self.assertNotIn("wallet_endpoint_saved", result)
+        self.flow.cli("connect", "--device", "local", "--wallet-dir", str(self.root), ok=False)
 
-    def test_wallet_command_forwards_arguments_and_exit_status(self):
+    def test_wallet_forwarding_command_is_gone(self):
         self.env["ZOVEREIGN_DOCKER"] = "/no/docker"
-        self.tool("zcash-wallet-cli", """#!/bin/sh
-printf '%s\\n' "$@"
-exit "${WALLET_EXIT:-0}"
-""")
-        result = self.flow.cli("wallet", "--wallet-dir", "path with spaces", "balance")
-        self.assertEqual(result.stdout.splitlines(), ["--json", "--wallet-dir", "path with spaces", "balance"])
-        self.env["WALLET_EXIT"] = "13"
-        self.assertEqual(self.flow.cli("wallet", "balance", ok=False).returncode, 13)
+        self.flow.cli("wallet", "balance", ok=False)
 
     def test_private_selection_certificate_and_funnel_preconditions(self):
         self.backend(self.server())
@@ -253,7 +238,7 @@ esac
         self.assertIn("https://server.example.ts.net:18443", config)
         self.assertIn("remote_ip 100.64.1.2 fd7a:115c:a1e0::2", config)
         self.assertFalse(self.proxy.exists())
-        self.assertFalse(self.cli("--testnet", "--device", "local")["wallet_endpoint_saved"])
+        self.assertIn("Testnet wallet", self.cli("--testnet", "--device", "local")["instructions"])
 
     def test_generated_config_saved_and_removable_after_failed_start(self):
         config = self.configure_fixture()

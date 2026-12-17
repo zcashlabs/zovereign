@@ -1,21 +1,36 @@
 # Connect a wallet to your node
 
-Once `zovereign health` reports `ready: true`, choose where the wallet runs. For the standalone terminal wallet, follow its [installation and usage guide](https://github.com/zcashlabs/zcash-wallet-cli).
+Zovereign works with any wallet that can use your own server.
+Phone, desktop and terminal wallets use the wallet service on port 9067, the standard Zcash light wallet protocol.
+
+Once `zovereign health` reports **Ready**, choose where the wallet runs.
 
 ## Wallet on the node host
 
-Run `zovereign connect --device local` on the node host. It probes Ztreamer and prints the wallet endpoint, normally `http://127.0.0.1:9067`. A managed installation discovers a custom published port automatically.
+Run `zovereign connect --device local` on the node host.
+It tests the wallet service and prints its address, normally `http://127.0.0.1:9067`.
+A managed installation finds a custom published port automatically.
 
-- **Standalone terminal wallet:** Install the CLI and its helper on the computer holding your keys. Probe the printed address using `zcash-wallet-cli probe URL`. For a new wallet, use `zcash-wallet-cli init --endpoint URL` and then `zcash-wallet-cli sync`. Substitute the printed endpoint for `URL`. [Wallet installation and first use](https://github.com/zcashlabs/zcash-wallet-cli)
-- **Other wallet app:** Enter the printed endpoint in the app’s custom server settings. If it asks for separate fields, enter the host and port with TLS off for this local loopback connection. Run the app’s server test or sync to confirm.
+Enter the printed address in your wallet's custom server settings.
+If the wallet asks for separate fields, enter the host and port, with TLS off for this local loopback connection.
+Run the wallet's server test or sync to confirm.
 
 ## Wallet on another Mac or Linux computer
 
-Keep the wallet keys on the wallet computer. Use `zovereign --json connect` on the node host to find its published wallet port. Follow the SSH steps on the wallet computer, then run `zcash-wallet-cli probe` with the local end of the tunnel. [SSH setup and first sync](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/wallet.md#connect-to-a-node-on-another-computer)
+Keep the wallet keys on the wallet computer.
+On the node host, run `zovereign --json connect` and note the published wallet port (`HostPort` under `bindings`, normally `9067`).
+On the wallet computer, open an SSH tunnel to that port and leave it running:
+
+```sh
+ssh -N -L 9067:127.0.0.1:9067 USER@NODE_HOST
+```
+
+Then enter `http://127.0.0.1:9067` in the wallet's custom server settings, with TLS off.
+If the Zovereign CLI is installed on the wallet computer, `zovereign connect --test http://127.0.0.1:9067` tests the tunnel without Docker.
 
 ## Connect a phone wallet
 
-Use a wallet that supports a custom Zcash lightwallet gRPC server over TLS. Vizor offers this setting on [iPhone](https://apps.apple.com/us/app/vizor-private-zcash-wallet/id6776591245) and [Android](https://play.google.com/store/apps/details?id=com.keplr.vizor).
+Use a wallet that supports a custom Zcash light wallet server over TLS. Vizor offers this setting on [iPhone](https://apps.apple.com/us/app/vizor-private-zcash-wallet/id6776591245) and [Android](https://play.google.com/store/apps/details?id=com.keplr.vizor).
 
 1. **Connect both devices.** Install Tailscale on the node host and the phone, sign both into the same tailnet, and leave Tailscale connected on the phone. On the node host, install Caddy. In the Tailscale admin console, enable MagicDNS and HTTPS certificates. Issuing a certificate makes the node’s DNS name public in certificate transparency logs. [Tailscale downloads](https://tailscale.com/download) · [Caddy installation](https://caddyserver.com/docs/install) · [Tailscale HTTPS setup](https://tailscale.com/docs/how-to/set-up-https-certificates)
 2. **On the node host**, run `zovereign connect --device private`, select your phone, and confirm. Check that the allowed device names your phone and the host verified a compact block over trusted TLS. Copy the printed `https://…ts.net:8443` endpoint.

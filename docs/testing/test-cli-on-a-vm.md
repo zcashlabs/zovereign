@@ -2,7 +2,7 @@
 
 For the NU8 candidate, follow the [NU8 test guide](nu8.md).
 
-Choose [A for CLI workflows](#a-test-cli-workflows-with-real-docker) or [B for a real mainnet node](#b-test-a-real-mainnet-node). Both start with the [checkout and test environment](#prepare-a-clean-checkout). If your node is already healthy and you want to test the wallet itself, go directly to the [standalone wallet tests](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/testing/test-wallet.md).
+Choose [A for CLI workflows](#a-test-cli-workflows-with-real-docker) or [B for a real mainnet node](#b-test-a-real-mainnet-node). Both start with the [checkout and test environment](#prepare-a-clean-checkout). If your node is already healthy and you want to test a wallet against it, follow [Connect a wallet](../wallet.md).
 
 | Path | What you need | What a pass means |
 | --- | --- | --- |
@@ -191,7 +191,7 @@ checks the CPU instructions exposed by the hypervisor.
 
 ### 2. Install, follow sync and query the wallet endpoint
 
-The wallet on this test host will use `http://127.0.0.1:19067`. To test from a separate computer, use `19067` as the destination port of the SSH tunnel and probe its local end. [Standalone wallet tests for macOS and Linux](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/testing/test-wallet.md)
+The wallet on this test host will use `http://127.0.0.1:19067`. To test from a separate computer, use `19067` as the destination port of the SSH tunnel and probe its local end. [Connect a wallet](../wallet.md)
 
 Use `--local-image` to select the image built in step 1. Keep its unique tag
 throughout the run. The examples use host ports 19067 for gRPC

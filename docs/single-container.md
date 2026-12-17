@@ -1,14 +1,16 @@
 # Node runtime reference
 
-`zovereign up` runs the Zakura archive node and ztreamer in one Docker
-container. For first-time setup, follow the [node guide](../README.md#run-a-node-and-local-wallet)
-and the [wallet guide](wallet.md). This reference explains what happens to your
-data during startup, recovery and upgrades.
+`zovereign up` runs the Zakura archive node and ztreamer in one Docker container.
+The current runtime pairs Zakura 1.10.0 (database format 35) with Ztreamer v0.4.4.
+For first-time setup, follow the [node guide](../README.md#run-a-node-and-local-wallet) and the [wallet guide](wallet.md).
+This reference explains what happens to your data during startup, recovery and upgrades.
 
-The default `zovereign-data` volume holds the databases and download progress
-under `/data`. Keep it when replacing a container. One container can use the
-volume at a time. Port `8233` accepts Zcash peers. Wallet connections use
-`127.0.0.1:9067` on the host, and node RPC stays inside the container.
+The default `zovereign-data` volume holds the databases and download progress under `/data`.
+Keep it when replacing a container.
+One container can use the volume at a time.
+Port `8233` accepts Zcash peers.
+Wallet connections use `127.0.0.1:9067` on the host.
+Node RPC stays inside the container.
 
 ## Capacity and first startup
 
@@ -21,8 +23,8 @@ emulation. The images run the Linux services inside Docker's VM on macOS and
 Windows, rather than building native services for those operating systems.
 
 CI runs fixture and bundled-binary tests natively on both Linux architectures.
-Zakura 1.9.0 + ztreamer v0.2.0 passed full-mainnet acceptance on Linux amd64 on
-3 December 2026. Full-mainnet acceptance on ARM64 and Docker Desktop is pending.
+Full-Mainnet acceptance has run on Linux amd64; see the [test record](#trust-and-validation-boundary).
+Full-Mainnet acceptance on ARM64 and Docker Desktop is pending.
 The pinned Zakura image does not support other CPU architectures.
 
 On 14 November 2026, the published Zakura archive was about 275 GB compressed.
@@ -146,11 +148,12 @@ recursively change ownership of unrelated host files.
 
 ## Upgrading an existing archive
 
-New installations require a format-35 Mainnet archive. Existing installations
-with Zakura 1.9.0 and Ztreamer v0.2.0 can use the
-[offline copy procedure](testing/nu8.md). The original database, identity and
-index stay on their source volumes. The copy includes a separately mounted
-Ztreamer index. Switching to the candidate requires downtime.
+New installations require a format-35 Mainnet archive.
+Installations on Zakura 1.9.3 and Ztreamer v0.4.3-nu8 also use format 35, so `zovereign update` replaces them in place on the same volume.
+Older installations with Zakura 1.9.0 and Ztreamer v0.2.0 (format 32) use the [offline copy procedure](testing/nu8.md).
+The original database, identity and index stay on their source volumes.
+The copy includes a separately mounted Ztreamer index.
+Switching to the candidate requires downtime.
 
 A format-30 snapshot marker can describe a database already migrated to
 format 32. Then `/data/zakura/state/v32/mainnet/version` reports `32.0.0`,
@@ -179,6 +182,7 @@ ztreamer snapshot is additionally signed with an Ed25519 key baked into
 the need for a remote RPC backend, but does not turn imported Zakura snapshot
 history into a from-genesis independent verification.
 
+The most recent recorded full run is for the earlier runtime.
 On 3 December 2026, Zakura 1.9.0 + ztreamer v0.2.0 was built and verified on a
 clean Linux amd64 server (12 CPU threads, 31 GiB RAM, NVMe SSD) with
 `DOWNLOAD_WORKERS=8`. All 26 tests in `tests/test_stack.py` (including real
@@ -202,6 +206,7 @@ mainnet acceptance run (`tests/accept_mainnet.py --restart`) recorded:
 - Verified non-destructive reuse when a pre-existing `/data/lightwalletd`
   directory is present on the same volume.
 
+The current runtime is checked with the same script; the [NU8 test guide](testing/nu8.md) covers updating and accepting a 1.9.3 node.
 Full-mainnet acceptance on ARM64 and Docker Desktop remains pending.
 
 For the commands and pass criteria, see [mainnet acceptance on a test host](testing/test-cli-on-a-vm.md#b-test-a-real-mainnet-node).
