@@ -607,6 +607,68 @@ else:
 '''
 
 
+class AddressHistoryTests(unittest.TestCase):
+    def test_rpc_names_the_failing_method(self):
+        reply = io.BytesIO(b'{"error":{"code":-8,"message":"Response is too big"}}')
+        with patch.object(stack, "urlopen", return_value=reply):
+            with self.assertRaisesRegex(stack.StackError, "getaddressutxos failed: Response is too big"):
+                stack.rpc("getaddressutxos", [{"addresses": ["t1"]}])
+        self.assertTrue(stack.too_big(stack.StackError("Zakura RPC getaddressutxos failed: Response is too big")))
+
+    def fake_chain(self, txids=None, received=50000, busy=()):
+        def rpc(method, params=()):
+            if method == "getblockchaininfo":
+                return {"chain": "main", "pruned": False, "blocks": 1000}
+            if method == "getblock":
+                return {"tx": [f"coinbase-{params[0]}", f"payment-{params[0]}"]}
+            if method == "getrawtransaction":
+                return {"vout": [{"value": 0, "scriptPubKey": {}},
+                                 {"value": 3.125, "scriptPubKey": {"addresses": [f"t1-{params[0]}"]}}]}
+            if method == "getaddresstxids":
+                height = params[0]["start"]
+                return [f"coinbase-{height}", f"payment-{height}"] if txids is None else txids
+            if method == "getaddressbalance":
+                return {"balance": 0, "received": received}
+            if method == "getaddressutxos":
+                if params[0]["addresses"][0] in busy:
+                    raise stack.StackError("Zakura RPC getaddressutxos failed: Response is too big")
+                return []
+            raise AssertionError(method)
+        return rpc
+
+    def test_address_history_matches_each_sample_against_the_block_itself(self):
+        with patch.object(stack, "rpc", side_effect=self.fake_chain()):
+            report = stack.address_history()
+        self.assertTrue(report["ok"])
+        self.assertEqual([item["height"] for item in report["checked"]], [200, 450, 700, 950])
+        # Ordinary payments first: coinbase usually pays a busy mining pool address.
+        self.assertEqual(report["checked"][0], {"height": 200, "address": "t1-payment-200", "txid": "payment-200"})
+
+    def test_address_history_skips_addresses_too_busy_for_one_reply(self):
+        # The node refuses an oversized reply; that address proves nothing either way.
+        busy = {f"t1-payment-{height}" for height in (200, 450, 700, 950)}
+        with patch.object(stack, "rpc", side_effect=self.fake_chain(busy=busy)):
+            report = stack.address_history()
+        self.assertEqual(report["checked"][0], {"height": 200, "address": "t1-coinbase-200", "txid": "coinbase-200"})
+        everything = {f"t1-{kind}-{height}" for kind in ("payment", "coinbase") for height in range(1, 1001)}
+        with patch.object(stack, "rpc", side_effect=self.fake_chain(busy=everything)):
+            with self.assertRaisesRegex(stack.StackError, "No checkable transparent output"):
+                stack.address_history()
+
+    def test_address_history_waits_for_the_node_instead_of_failing(self):
+        with patch.object(stack, "rpc", side_effect=OSError("connection refused")):
+            with self.assertRaises(stack.RpcUnavailable):
+                stack.address_history()
+
+    def test_address_history_rejects_an_empty_or_incomplete_index(self):
+        for chain, message in ((self.fake_chain(txids=[]), "missing transaction"),
+                               (self.fake_chain(txids=["unrelated"]), "missing transaction"),
+                               (self.fake_chain(received=0), "no received funds")):
+            with self.subTest(message=message), patch.object(stack, "rpc", side_effect=chain):
+                with self.assertRaisesRegex(stack.StackError, message):
+                    stack.address_history()
+
+
 @unittest.skipUnless(shutil.which("zakurad"), "requires the real Zakura binary in the runtime image")
 class RealBinaryTests(unittest.TestCase):
     def test_wrapper_environment_does_not_break_zakura_configuration(self):

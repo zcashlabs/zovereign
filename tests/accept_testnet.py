@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from urllib.request import Request, urlopen
 
 sys.path.insert(0, "/opt/zovereign")
 import stack
@@ -19,12 +18,8 @@ def require(condition, message):
 
 
 def rpc(method, *params):
-    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-    with urlopen(Request(stack.RPC_URL, data=body.encode(), headers={"Content-Type": "application/json"}),
-                 timeout=30) as response:
-        reply = json.load(response)
-    require(not reply.get("error"), f"{method} failed: {reply.get('error')}")
-    return reply["result"]
+    # The runtime's own client, so failures read the same as in the node.
+    return stack.rpc(method, params, timeout=30)
 
 
 def raw(txid):

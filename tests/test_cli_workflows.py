@@ -300,6 +300,26 @@ class Workflows(unittest.TestCase):
         result = self.cli('update', '--local-image', '--image', 'candidate', '--yes', ok=False)
         self.assertIn('Update never downgrades', result.stdout + result.stderr)
         self.assertFalse(any(c[0] == 'stop' for c in self.state()['calls']))
+    def test_doctor_checks_transparent_address_history(self):
+        self.assertIn('Transparent history verified at 1 sampled blocks', self.human('doctor').stdout)
+        s = self.state()
+        s['address_history'] = {'ok': False, 'error': 'The address index is missing transaction aa at height 100'}
+        self.save(s)
+        doctor = self.human('doctor').stdout
+        self.assertIn('cannot serve transparent address history', doctor)
+        self.assertNotIn('missing transaction aa', doctor)
+        self.assertIn('missing transaction aa', self.human('doctor', '--verbose').stdout)
+        # The node is starting: wait for it, report no problem.
+        s['address_history'] = {'ok': False, 'pending': True, 'error': 'Zakura RPC unavailable'}
+        self.save(s)
+        self.assertIn('Waiting for the node RPC', self.human('doctor').stdout)
+        # An image without the check is too old to judge, not broken.
+        s['address_history'] = 'old-image'
+        self.save(s)
+        doctor = self.human('doctor').stdout
+        self.assertIn('runtime image is too old', doctor)
+        self.assertNotIn('cannot serve transparent address history', doctor)
+        self.assertFalse(any(c[0] in ('stop', 'create') for c in self.state()['calls']))
     def test_local_image_check_and_update_do_not_pull(self):
         self.cli('update','--check','--local-image','--image','candidate')
         self.cli('update','--local-image','--image','candidate','--yes')

@@ -51,6 +51,8 @@ pub struct ContainerChecks {
     pub free_bytes: Option<u64>,
     /// Evidence in the last 200 lines of the container logs.
     pub corruption: Option<Corruption>,
+    /// Transparent address history check, when running (`ok`, `pending`, `error`).
+    pub address_history: Option<Value>,
 }
 
 /// Installation and container observations from a single diagnostic pass.
@@ -88,6 +90,13 @@ impl Diagnosis {
             }
             if c.free_bytes.is_some_and(|free| free < LOW_DISK_BYTES) {
                 findings.push("Less than 20 GiB free: expand the data disk");
+            }
+            if c.address_history.as_ref().is_some_and(|h| {
+                h["ok"] == false && h["pending"] != true && h["unsupported"] != true
+            }) {
+                findings.push(
+                    "The node cannot serve transparent address history, which wallet servers need",
+                );
             }
             match c.corruption {
                 Some(Corruption::WalletIndex) => findings.push("ztreamer reported an index corruption error; inspect container logs before rebuilding /data/ztreamer-index"),
