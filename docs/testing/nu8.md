@@ -245,7 +245,7 @@ The latter can be false.
 With an independently verified disposable public Testnet PQ address and both transaction IDs, also run the following read-only check.
 An empty result fails separately from an unsupported RPC.
 Without these inputs the report marks PQ history as untested.
-To test a wallet against this node, follow [Connect a wallet](../wallet.md).
+To test wallet creation and sync against this node with a wallet server, see [Run a wallet server](../wallet-server.md#test-it).
 
 ```bash
 read -r -p 'Testnet PQ address (tutest1…): ' PQ

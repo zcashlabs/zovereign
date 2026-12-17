@@ -607,6 +607,87 @@ else:
 '''
 
 
+class WalletServerTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.cookies = self.root / "wallet-rpc"
+        self.cookies.mkdir()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_mode_is_off_by_default_and_validated(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(stack.wallet_rpc())
+            env = stack.zakura_environment(self.root)
+            self.assertEqual(env["ZAKURA_RPC__LISTEN_ADDR"], "127.0.0.1:8232")
+            self.assertEqual(env["ZAKURA_RPC__ENABLE_COOKIE_AUTH"], "false")
+            self.assertNotIn("--remote-rpc-cookie", stack.ztreamer_command(self.root, 32, 4))
+        for value in ("yes", "true", "2"):
+            with self.subTest(value=value), patch.dict(os.environ, {"ZOVEREIGN_WALLET_RPC": value}, clear=True):
+                with self.assertRaises(stack.StackError):
+                    stack.wallet_rpc()
+        with patch.dict(os.environ, {"ZOVEREIGN_WALLET_RPC_GROUP": "staff"}, clear=True):
+            with self.assertRaises(stack.StackError):
+                stack.wallet_rpc_group()
+
+    def test_mode_requires_the_cookie_on_every_rpc_listener_and_client(self):
+        with patch.dict(os.environ, {"ZOVEREIGN_WALLET_RPC": "1", "ZAKURA_RPC__ENABLE_COOKIE_AUTH": "false"}, clear=True):
+            env = stack.zakura_environment(self.root)
+            self.assertEqual(env["ZAKURA_RPC__LISTEN_ADDR"], "0.0.0.0:8232")
+            self.assertEqual(env["ZAKURA_RPC__ENABLE_COOKIE_AUTH"], "true")
+            self.assertEqual(env["ZAKURA_RPC__COOKIE_DIR"], str(self.root / "rpc"))
+            args = stack.ztreamer_command(self.root, 32, 4)
+            self.assertEqual(args[args.index("--remote-rpc-cookie") + 1], str(self.root / "rpc" / ".cookie"))
+
+    def test_rpc_sends_the_cookie_only_in_wallet_server_mode(self):
+        (self.root / "rpc").mkdir()
+        (self.root / "rpc" / ".cookie").write_text("__cookie__:secret\n")
+        sent = []
+
+        def answer(request, timeout):
+            sent.append(request)
+            return io.BytesIO(b'{"result":{"chain":"main","pruned":false,"blocks":1}}')
+
+        for mode, expected in (("1", "Basic X19jb29raWVfXzpzZWNyZXQ="), ("", None)):
+            with self.subTest(mode=mode), patch.dict(os.environ, {"DATA_DIR": str(self.root), "ZOVEREIGN_WALLET_RPC": mode}, clear=True), \
+                    patch.object(stack, "urlopen", side_effect=answer):
+                stack.blockchain_info()
+                self.assertEqual(sent[-1].get_header("Authorization"), expected)
+        (self.root / "rpc" / ".cookie").unlink()
+        with patch.dict(os.environ, {"DATA_DIR": str(self.root), "ZOVEREIGN_WALLET_RPC": "1"}, clear=True), \
+                patch.object(stack, "urlopen") as never:
+            # Zakura writes its cookie only once its RPC is up: report a start, not an error.
+            with self.assertRaisesRegex(stack.StackError, "Zakura RPC is starting"):
+                stack.blockchain_info()
+            never.assert_not_called()
+
+    def test_cookie_copy_is_group_readable_atomic_and_follows_rotation(self):
+        (self.root / "rpc").mkdir()
+        cookie = self.root / "rpc" / ".cookie"
+        cookie.write_text("__cookie__:first")
+        cookie.chmod(0o600)
+        (self.cookies / ".cookie").write_text("stale")
+        (self.cookies / ".cookie.tmp").write_text("partial")
+        with patch.dict(os.environ, {"DATA_DIR": str(self.root), "ZOVEREIGN_WALLET_RPC": "1"}, clear=True), \
+                patch.object(stack, "WALLET_RPC_DIR", self.cookies):
+            stack.prepare_wallet_rpc()
+            self.assertEqual(list(self.cookies.iterdir()), [])
+            self.assertTrue(stack.publish_cookie())
+            published = self.cookies / ".cookie"
+            self.assertEqual(published.read_text(), "__cookie__:first")
+            self.assertEqual(published.stat().st_mode & 0o777, 0o640)
+            self.assertFalse(stack.publish_cookie())
+            cookie.write_text("__cookie__:second")
+            self.assertTrue(stack.publish_cookie())
+            self.assertEqual(published.read_text(), "__cookie__:second")
+            self.assertEqual(sorted(path.name for path in self.cookies.iterdir()), [".cookie"])
+        with patch.object(stack, "WALLET_RPC_DIR", self.root / "missing"):
+            with self.assertRaisesRegex(stack.StackError, "cookie volume"):
+                stack.prepare_wallet_rpc()
+
+
 class AddressHistoryTests(unittest.TestCase):
     def test_rpc_names_the_failing_method(self):
         reply = io.BytesIO(b'{"error":{"code":-8,"message":"Response is too big"}}')
@@ -677,26 +758,37 @@ class RealBinaryTests(unittest.TestCase):
             config = root / "offline.toml"
             config.write_text("[network]\ninitial_mainnet_peers = []\n")
             output_path = root / "node.log"
-            with patch.dict(os.environ, {"ZAKURA_DB_MAJOR": "35", "ZAKURA_VERSION": "1.9.3", "ZAKURA_SNAPSHOT_MANIFEST": "http://example.invalid/snapshots.json"}):
-                env = stack.zakura_environment(root)
-            with output_path.open("w") as output:
-                process = subprocess.Popen(["zakurad", "--config", str(config), "start"], env=env,
-                                           stdout=output, stderr=subprocess.STDOUT)
-                try:
-                    try:
-                        process.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        pass
-                    else:
-                        self.fail(output_path.read_text())
-                finally:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-            self.assertNotIn("Configuration error", output_path.read_text())
+            for wallet_rpc in ("", "1"):
+                node = root / f"node-{wallet_rpc or 'private'}"
+                node.mkdir()
+                with self.subTest(wallet_rpc=wallet_rpc), patch.dict(os.environ, {
+                        "ZAKURA_DB_MAJOR": "35", "ZAKURA_VERSION": "1.10.0", "ZOVEREIGN_WALLET_RPC": wallet_rpc,
+                        "ZAKURA_SNAPSHOT_MANIFEST": "http://example.invalid/snapshots.json"}):
+                    env = stack.zakura_environment(node)
+                    with output_path.open("w") as output:
+                        process = subprocess.Popen(["zakurad", "--config", str(config), "start"], env=env,
+                                                   stdout=output, stderr=subprocess.STDOUT)
+                        try:
+                            try:
+                                process.wait(timeout=3)
+                            except subprocess.TimeoutExpired:
+                                pass
+                            else:
+                                self.fail(output_path.read_text())
+                            if wallet_rpc:
+                                # Cookie authentication writes Zakura's cookie where the stack reads it.
+                                deadline = time.monotonic() + 20
+                                while not stack.cookie_path(node).exists() and time.monotonic() < deadline:
+                                    time.sleep(0.2)
+                                self.assertTrue(stack.cookie_path(node).exists(), output_path.read_text())
+                        finally:
+                            process.terminate()
+                            try:
+                                process.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait()
+                    self.assertNotIn("Configuration error", output_path.read_text())
 
     @unittest.skipUnless(shutil.which("ztreamerd"), "requires packaged runtime")
     def test_real_ztreamerd_flags_and_graceful_shutdown(self):
@@ -708,8 +800,11 @@ class RealBinaryTests(unittest.TestCase):
             root.chmod(0o755)
             index_dir = root / "ztreamer-index"
             index_dir.mkdir()
+            cookie = root / ".cookie"
+            cookie.write_text("__cookie__:secret")
             if os.getuid() == 0:
                 os.chown(index_dir, 10001, 10001)
+                os.chown(cookie, 10001, 10001)
             with socket.socket() as unused_rpc, socket.socket() as grpc_sock, socket.socket() as metrics_sock:
                 unused_rpc.bind(("127.0.0.1", 0))
                 grpc_sock.bind(("127.0.0.1", 0))
@@ -727,6 +822,7 @@ class RealBinaryTests(unittest.TestCase):
                 "--grpc-max-concurrent-streams", "32",
                 "--max-concurrent-blockrange", "4",
                 "--log-format", "text",
+                "--remote-rpc-cookie", str(cookie),
             ], start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
             try:
                 time.sleep(2)

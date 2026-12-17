@@ -72,6 +72,9 @@ when only fixtures ran. CI builds, tests, and publishes on relevant main pushes.
 - Preserve persistent data. Never delete a deployment volume, run `down -v`,
   or prune volumes as ordinary cleanup. Keep unrelated work and user edits.
 - Keep mainnet archive mode and RPC on `127.0.0.1:8232` inside the container.
+  The only exception is opt-in wallet server mode (`ZOVEREIGN_WALLET_RPC=1`):
+  the RPC then requires Zakura's cookie on every listener and client, and is
+  published only on the host's loopback.
   gRPC binds host loopback by default; remote serving requires a tunnel or TLS.
 - Lock each data volume. Do not let two live nodes open the same database.
 - Pin manifest identity during resumable downloads; validate byte ranges and

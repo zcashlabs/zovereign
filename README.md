@@ -22,6 +22,7 @@ Zovereign works with any Zcash wallet that can use your own server.
 | Same computer as the node | On the node host, run `zovereign connect --device local` and enter the printed address in your wallet's custom server settings. [Local wallet setup](docs/wallet.md#wallet-on-the-node-host) |
 | Another Mac or Linux computer | Open an SSH tunnel from that computer to the node's wallet port, then use the tunnel's local address in your wallet. [Remote wallet setup](docs/wallet.md#wallet-on-another-mac-or-linux-computer) |
 | Phone | Select your phone with `zovereign connect --device private` and verify the connection in the wallet app. [Private phone setup](docs/wallet.md#connect-a-phone-wallet) |
+| Wallet server, such as zipherd | On the node host, run `zovereign connect --device server` to give it authenticated access to the node RPC. [Run a wallet server](docs/wallet-server.md) |
 
 <a id="quick-start"></a>
 <a id="set-up-a-node-and-connect-your-wallet"></a>
@@ -106,7 +107,8 @@ data reuse after a restart. [Test the CLI and node](docs/testing/test-cli-on-a-v
 
 Run `zovereign connect --device local` to test the wallet service and print its address.
 Enter that address in your wallet's custom server settings.
+For a wallet server such as zipherd, run `zovereign connect --device server` instead.
 
-[Connect a wallet app on this computer](docs/wallet.md#wallet-on-the-node-host) · [Connect a phone privately](docs/wallet.md#connect-a-phone-wallet)
+[Connect a wallet app on this computer](docs/wallet.md#wallet-on-the-node-host) · [Connect a phone privately](docs/wallet.md#connect-a-phone-wallet) · [Run a wallet server](docs/wallet-server.md)
 
 [Node commands](docs/cli.md#commands) · [Project website](https://zcashlabs.github.io/zovereign/) · [Contributing](CONTRIBUTING.md)

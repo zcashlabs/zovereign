@@ -320,6 +320,110 @@ class Workflows(unittest.TestCase):
         self.assertIn('runtime image is too old', doctor)
         self.assertNotIn('cannot serve transparent address history', doctor)
         self.assertFalse(any(c[0] in ('stop', 'create') for c in self.state()['calls']))
+    def free_port(self):
+        import socket
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            return str(probe.getsockname()[1])
+    def wallet_server_settings(self, container):
+        env = container['Config']['Env']
+        mounts = {m['Destination']: m['Name'] for m in container['Mounts']}
+        return ('ZOVEREIGN_WALLET_RPC=1' in env, container['HostConfig']['PortBindings'].get('8232/tcp'), mounts.get('/wallet-rpc'))
+    def test_wallet_server_mode_is_opt_in_journaled_and_survives_updates(self):
+        port = self.free_port()
+        off = json.loads(self.cli('connect', '--device', 'server', '--remove').stdout)
+        self.assertFalse(off['enabled'])
+        shown = self.human('connect', '--device', 'server', '--remove').stdout
+        self.assertIn('Wallet server:', shown)
+        self.assertIn('Off', shown)
+        self.assertFalse(any(c[0] in ('stop', 'create') for c in self.state()['calls']))
+        report = json.loads(self.cli('connect', '--device', 'server', '--port', port, '--yes').stdout)
+        self.assertTrue(report['enabled'], report)
+        self.assertEqual(report['node_rpc'], f'http://127.0.0.1:{port}')
+        self.assertEqual(report['cookie_volume'], 'zovereign-wallet-rpc')
+        self.assertEqual(report['group'], 65532)
+        self.assertIn(f'node_rpc = "http://127.0.0.1:{port}"', report['zipherd_toml'])
+        self.assertIn('node_rpc_cookie = "/node/.cookie"', report['zipherd_toml'])
+        # zipherd 0.3.0 panics at startup with compact_blocks set.
+        self.assertFalse(any(line.startswith('compact_blocks') for line in report['zipherd_toml']))
+        self.assertEqual(report['compact_blocks'], 'http://127.0.0.1:9067')
+        s = self.state()
+        self.assertIn(['volume', 'create', 'zovereign-wallet-rpc'], s['calls'])
+        on = s['containers']['replacement']
+        self.assertEqual(self.wallet_server_settings(on), (True, [{'HostIp': '127.0.0.1', 'HostPort': port}], 'zovereign-wallet-rpc'))
+        self.assertIn('ZOVEREIGN_WALLET_RPC_GROUP=65532', on['Config']['Env'])
+        self.assertEqual(on['HostConfig']['PortBindings']['9067/tcp'], [{'HostIp': '127.0.0.1', 'HostPort': '9067'}])
+        self.assertEqual(on['Image'], 'sha256:old')
+        # Journaled like an update: rollback restores the original container unchanged.
+        self.assertIn('lose the node RPC while it restarts', self.human('update', '--rollback', ok=False).stderr)
+        self.cli('update', '--rollback', '--yes')
+        s = self.state()
+        self.assertTrue(s['containers']['original']['State']['Running'])
+        self.assertEqual(self.wallet_server_settings(s['containers']['original']), (False, None, None))
+        # Enable again, keep it, then a runtime update preserves every setting.
+        self.cli('connect', '--device', 'server', '--port', port, '--yes')
+        self.cli('update', '--accept', '--yes')
+        shown = self.human('connect', '--device', 'server').stdout
+        self.assertIn('Node RPC', shown)
+        self.assertIn('Address history', shown)
+        self.assertIn('-v zovereign-wallet-rpc:/node:ro', shown)
+        self.assertIn('On at http://127.0.0.1:', self.human('doctor').stdout)
+        self.cli('update', '--local-image', '--image', 'candidate', '--yes')
+        s = self.state()
+        updated = next(c for c in s['containers'].values() if c['Name'] == '/zovereign')
+        self.assertEqual(updated['Image'], 'sha256:new')
+        self.assertEqual(self.wallet_server_settings(updated), (True, [{'HostIp': '127.0.0.1', 'HostPort': port}], 'zovereign-wallet-rpc'))
+        self.cli('update', '--accept', '--yes')
+        # Turning it off removes the settings but never the cookie volume.
+        removed = json.loads(self.cli('connect', '--device', 'server', '--remove', '--yes').stdout)
+        self.assertEqual(removed['cookie_volume_kept'], 'zovereign-wallet-rpc')
+        s = self.state()
+        current = next(c for c in s['containers'].values() if c['Name'] == '/zovereign')
+        self.assertEqual(self.wallet_server_settings(current), (False, None, None))
+        self.assertFalse(any(c[:2] == ['volume', 'rm'] for c in s['calls']))
+    def test_wallet_server_mode_refuses_a_node_without_address_history(self):
+        s = self.state()
+        s['address_history'] = {'ok': False, 'error': 'The address index is missing transaction aa at height 100'}
+        self.save(s)
+        result = self.cli('connect', '--device', 'server', '--port', self.free_port(), '--yes', ok=False)
+        self.assertIn('cannot serve transparent address history', result.stdout + result.stderr)
+        self.assertFalse(any(c[0] in ('stop', 'create') for c in self.state()['calls']))
+        s['address_history'] = {'ok': False, 'pending': True, 'error': 'Zakura RPC unavailable'}
+        self.save(s)
+        result = self.cli('connect', '--device', 'server', '--port', self.free_port(), '--yes', ok=False)
+        self.assertIn('not answering yet', result.stdout + result.stderr)
+        # An image from before wallet server mode would ignore its settings.
+        s['address_history'] = 'old-image'
+        self.save(s)
+        result = self.cli('connect', '--device', 'server', '--port', self.free_port(), '--yes', ok=False)
+        self.assertIn('predates wallet server mode', result.stdout + result.stderr)
+        self.assertFalse(any(c[0] in ('stop', 'create') for c in self.state()['calls']))
+
+    def test_wallet_server_mode_waits_for_a_ready_node(self):
+        s = self.state()
+        s['health_error'] = 'Zakura is catching up to the network'
+        self.save(s)
+        result = self.cli('connect', '--device', 'server', '--port', self.free_port(), '--yes', ok=False)
+        self.assertIn("reports Ready", result.stdout + result.stderr)
+        self.assertFalse(any(c[0] in ('stop', 'create') for c in self.state()['calls']))
+
+    def test_wallet_server_mode_refuses_a_volume_subpath_it_cannot_recreate(self):
+        s = self.state()
+        s['containers']['original']['HostConfig']['Mounts'] = [
+            {'Type': 'volume', 'Source': 'zovereign-data', 'Target': '/data/ztreamer-index',
+             'VolumeOptions': {'Subpath': 'ztreamer-index'}}]
+        self.save(s)
+        result = self.cli('connect', '--device', 'server', '--port', self.free_port(), '--yes', ok=False)
+        self.assertIn('volume subpath', result.stdout + result.stderr)
+        self.assertFalse(any(c[0] in ('stop', 'create') for c in self.state()['calls']))
+    def test_wallet_server_mode_refuses_an_occupied_port_before_stopping(self):
+        import socket
+        with socket.socket() as busy:
+            busy.bind(('127.0.0.1', 0))
+            busy.listen()
+            result = self.cli('connect', '--device', 'server', '--port', str(busy.getsockname()[1]), '--yes', ok=False)
+        self.assertIn('already in use', result.stdout + result.stderr)
+        self.assertFalse(any(c[0] in ('stop', 'create') for c in self.state()['calls']))
     def test_local_image_check_and_update_do_not_pull(self):
         self.cli('update','--check','--local-image','--image','candidate')
         self.cli('update','--local-image','--image','candidate','--yes')
@@ -556,6 +660,12 @@ class Workflows(unittest.TestCase):
         state.update(runtime={'phase':'syncing', 'service':'zakura'}, health_error='Zakura is catching up to the network')
         self.save(state)
         self.assertIn('zovereign status --watch', self.human('health', ok=False).stdout)
+        # In wallet server mode the node writes its RPC cookie only once it is up.
+        state.update(runtime={'phase':'unknown'}, health_error='Zakura RPC is starting: its cookie is not written yet')
+        self.save(state)
+        starting = self.human('health', ok=False).stdout
+        self.assertIn('Waiting for sync', starting)
+        self.assertNotIn('Not ready', starting)
         state.update(runtime={'phase':'syncing', 'service':'ztreamer'}, health_error='ztreamer is not serving mainnet')
         self.save(state)
         self.assertIn('zovereign doctor', self.human('health', ok=False).stdout)

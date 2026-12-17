@@ -53,6 +53,8 @@ pub struct ContainerChecks {
     pub corruption: Option<Corruption>,
     /// Transparent address history check, when running (`ok`, `pending`, `error`).
     pub address_history: Option<Value>,
+    /// Wallet server mode settings recorded on the container.
+    pub wallet_server: Value,
 }
 
 /// Installation and container observations from a single diagnostic pass.
@@ -97,6 +99,9 @@ impl Diagnosis {
                 findings.push(
                     "The node cannot serve transparent address history, which wallet servers need",
                 );
+            }
+            if c.wallet_server["incomplete"] == true {
+                findings.push("Wallet server mode is partly configured; rerun 'connect --device server' or 'connect --device server --remove'");
             }
             match c.corruption {
                 Some(Corruption::WalletIndex) => findings.push("ztreamer reported an index corruption error; inspect container logs before rebuilding /data/ztreamer-index"),

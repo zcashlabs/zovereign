@@ -19,10 +19,26 @@ When the wallet endpoint can serve a recent compact block and the container is h
 Run `zovereign connect --device local` on the node host.
 It tests the wallet service and prints the address to enter in your wallet's custom server settings.
 
-[Connect a wallet app or phone](wallet.md)
+[Connect a wallet app or phone](wallet.md) · [Run a wallet server](wallet-server.md)
 
 To inspect the published wallet port, run `zovereign --json connect` on the node host and read `HostPort` under `bindings`.
 Keep wallet keys on the machine that runs the wallet.
+
+### Wallet server mode
+
+`zovereign connect --device server` gives a wallet server on the node host, such as zipherd, authenticated access to the node's JSON-RPC.
+It checks the node's transparent address history first, then restarts the node once with these settings:
+
+- Every RPC call requires Zakura's cookie.
+- The RPC is published on `127.0.0.1:8232` (`18232` on Testnet); `--port` chooses another.
+- A copy of the cookie is kept in the `CONTAINER-wallet-rpc` volume, readable by group 65532; `--group` chooses another.
+
+The change is journaled like an update: keep it with `update --accept`, or undo it with `update --rollback`.
+Updates and rollbacks preserve the settings.
+Rerun the command to show the settings and the `zipherd.toml` lines.
+`--remove` turns the mode off and keeps the cookie volume.
+`zovereign doctor` reports the address history check and the mode.
+[Run a wallet server](wallet-server.md)
 
 Run `zovereign connect </dev/null` for a noninteractive connection report. A single plaintext loopback binding shows a copyable URL and a command to test it on the Docker host. For TLS, use the hostname on the certificate.
 
@@ -30,7 +46,7 @@ The human health report says **Ready** after the wallet probe succeeds. Scripts 
 
 ### Wallet request limits
 
-The protected runtime configures `ztreamerd` with **32 concurrent gRPC streams per connection** (`--grpc-max-concurrent-streams`, via `ZOVEREIGN_MAX_ACTIVE_RPCS`) and at most **4 concurrent `GetBlockRange` streams** (`--max-concurrent-blockrange`, via `ZOVEREIGN_MAX_BLOCK_SCANS`). When the block-range scan limit is reached, `ztreamerd` rejects the excess stream with gRPC `UNAVAILABLE`. Retry after a delay. Other requests can still use the remaining capacity while the scan slots are busy. These limits apply to simultaneous work. Zovereign does not configure a requests-per-minute quota per IP or per user. The default wallet port is local to the Docker host; the private phone setup restricts access to the selected device. The separate Zakura JSON-RPC service listens on loopback inside the container.
+The protected runtime configures `ztreamerd` with **32 concurrent gRPC streams per connection** (`--grpc-max-concurrent-streams`, via `ZOVEREIGN_MAX_ACTIVE_RPCS`) and at most **4 concurrent `GetBlockRange` streams** (`--max-concurrent-blockrange`, via `ZOVEREIGN_MAX_BLOCK_SCANS`). When the block-range scan limit is reached, `ztreamerd` rejects the excess stream with gRPC `UNAVAILABLE`. Retry after a delay. Other requests can still use the remaining capacity while the scan slots are busy. These limits apply to simultaneous work. Zovereign does not configure a requests-per-minute quota per IP or per user. The default wallet port is local to the Docker host; the private phone setup restricts access to the selected device. The separate Zakura JSON-RPC service listens on loopback inside the container, unless [wallet server mode](#wallet-server-mode) is on.
 
 Before exposing a private phone endpoint, `zovereign connect --device private` checks that the managed container runs a supported runtime image and has valid concurrency settings (`1 <= ZOVEREIGN_MAX_BLOCK_SCANS < ZOVEREIGN_MAX_ACTIVE_RPCS <= 4096`). To test reachability and compact-block service on the node host, run:
 
@@ -140,6 +156,7 @@ zovereign stats --watch
 zovereign logs --follow
 zovereign connect --device local
 zovereign connect --device private
+zovereign connect --device server  # wallet server RPC access, e.g. zipherd
 zovereign doctor
 zovereign repair --action restart
 zovereign up                       # alias for setup

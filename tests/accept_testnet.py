@@ -18,7 +18,7 @@ def require(condition, message):
 
 
 def rpc(method, *params):
-    # The runtime's own client, so failures read the same as in the node.
+    # The runtime's own client: it sends Zakura's cookie when wallet server mode is on.
     return stack.rpc(method, params, timeout=30)
 
 

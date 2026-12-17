@@ -81,8 +81,11 @@ def main():
     before = wait_healthy(args.container, args.wait)
     if before.get("RestartCount", 0):
         raise RuntimeError("Container had unexpected automatic restarts during bootstrap")
-    if before["HostConfig"]["PortBindings"].get("8232/tcp"):
-        raise RuntimeError("Node RPC is published outside the container")
+    wallet_server = "ZOVEREIGN_WALLET_RPC=1" in before["Config"]["Env"]
+    for binding in before["HostConfig"]["PortBindings"].get("8232/tcp") or []:
+        # Only wallet server mode publishes the RPC, and only on the host's loopback.
+        if not wallet_server or binding.get("HostIp") not in ("127.0.0.1", "::1"):
+            raise RuntimeError("Node RPC is published outside the container")
     report = {"checked_at": datetime.now(timezone.utc).isoformat(), "image": before["Image"],
               "container": args.container, "before_restart": probe(args.container)}
     initial_logs = docker("logs", args.container)

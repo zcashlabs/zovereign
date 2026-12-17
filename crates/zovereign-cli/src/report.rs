@@ -95,6 +95,7 @@ pub(super) fn health(
         && heights.is_some_and(|(indexed, node)| indexed < node.saturating_sub(1)))
         || detail.contains("catching up")
         || detail.contains("has not caught up")
+        || detail.contains("Zakura RPC is starting")
         || (runtime["phase"] == "syncing"
             && runtime["service"] == "zakura"
             && detail.contains("Connection refused"));
@@ -632,6 +633,28 @@ pub(super) fn doctor(d: &Diagnosis, style: Style, detail_mode: Detail, cmd: &str
             }
         }
     }
+    let w = &c.wallet_server;
+    if w["enabled"] == true {
+        Mark::Pass.row(
+            &mut out,
+            style,
+            "Wallet server",
+            format!(
+                "On at {} (cookie in volume {})",
+                w["node_rpc"].as_str().unwrap_or("?"),
+                w["cookie_volume"].as_str().unwrap_or("?")
+            ),
+        );
+    } else if w["incomplete"] == true {
+        Mark::Fail.row(&mut out, style, "Wallet server", format!("Partly configured. Run `{cmd} connect --device server` to finish, or `{cmd} connect --device server --remove` to turn it off."));
+    } else {
+        Mark::Info.row(
+            &mut out,
+            style,
+            "Wallet server",
+            format!("Off. Turn on with `{cmd} connect --device server`."),
+        );
+    }
     out
 }
 
@@ -645,6 +668,9 @@ fn loopback_binding(bindings: &[Value]) -> Option<SocketAddr> {
 pub(super) fn connect(v: &Value, style: Style) -> String {
     if v.get("runtime").is_some() {
         return format_value(v, style);
+    }
+    if v.get("cookie_volume").is_some() {
+        return wallet_server(v, style);
     }
     if let Some(endpoint) = v["endpoint"].as_str() {
         let mut out = format!("{} {endpoint}\n", style.bold("Wallet endpoint:"));
@@ -703,6 +729,100 @@ pub(super) fn connect(v: &Value, style: Style) -> String {
         return out;
     }
     format_value(v, style)
+}
+
+fn wallet_server(v: &Value, style: Style) -> String {
+    let mut out = String::new();
+    if v["enabled"] != true {
+        if v["cookie_volume_kept"].is_string() {
+            out.push_str(&Mark::Pass.heading(style, "Wallet server:", "Turning off"));
+            let _ = writeln!(out, "The node RPC is private again. The cookie volume {} is kept; remove it with `docker volume rm` once no wallet server uses it.",
+                v["cookie_volume_kept"].as_str().unwrap_or(""));
+        } else if v["incomplete"] == true {
+            out.push_str(&Mark::Fail.heading(style, "Wallet server:", "Partly configured"));
+            out.push_str("Run `zovereign connect --device server` to finish, or add `--remove` to turn it off.\n");
+        } else {
+            out.push_str(&Mark::Info.heading(style, "Wallet server:", "Off"));
+            out.push_str("Turn it on with `zovereign connect --device server`.\n");
+        }
+        if let Some(next) = v["next"].as_str() {
+            let _ = writeln!(out, "{next}");
+        }
+        return out;
+    }
+    out.push_str(&Mark::Pass.heading(
+        style,
+        "Wallet server:",
+        if v["changed"] == true {
+            "Turning on"
+        } else {
+            "On"
+        },
+    ));
+    Mark::Info.row(
+        &mut out,
+        style,
+        "Node RPC",
+        format!(
+            "{} (cookie required, this computer only)",
+            v["node_rpc"].as_str().unwrap_or("?")
+        ),
+    );
+    Mark::Info.row(
+        &mut out,
+        style,
+        "Cookie",
+        format!(
+            "Volume {}, file .cookie, readable by group {}",
+            v["cookie_volume"].as_str().unwrap_or("?"),
+            v["group"]
+        ),
+    );
+    if let Some(url) = v["compact_blocks"].as_str() {
+        Mark::Info.row(&mut out, style, "Compact blocks", url.to_owned());
+    }
+    match &v["address_history"] {
+        h if h["ok"] == true => Mark::Pass.row(&mut out, style, "Address history", "Verified"),
+        h if h["pending"] == true => Mark::Wait.row(
+            &mut out,
+            style,
+            "Address history",
+            "Waiting for the node RPC",
+        ),
+        Value::Null => {}
+        h => Mark::Fail.row(
+            &mut out,
+            style,
+            "Address history",
+            h["error"].as_str().unwrap_or("Check failed").to_owned(),
+        ),
+    }
+    if let Some(lines) = v["zipherd_toml"].as_array() {
+        let _ = writeln!(
+            out,
+            "\n{}",
+            style.bold("zipherd.toml (mount the cookie volume read-only at /node):")
+        );
+        for line in lines {
+            let _ = writeln!(out, "  {}", line.as_str().unwrap_or(""));
+        }
+        let _ = writeln!(
+            out,
+            "  Docker: -v {}:/node:ro --network host",
+            v["cookie_volume"].as_str().unwrap_or("?")
+        );
+    }
+    if v["zipherd_toml"].is_array() && v["compact_blocks"].is_string() {
+        out.push_str(if v["compact_blocks_tls"] == true {
+            "compact_blocks is left out: this node serves TLS for its public hostname, not 127.0.0.1.\n"
+        } else {
+            "compact_blocks is left out: zipherd 0.3.0 crashes when it is set. Add the Compact blocks address once zipherd fixes this, for a faster first sync.\n"
+        });
+    }
+    if let Some(next) = v["next"].as_str() {
+        let _ = writeln!(out, "\n{next}");
+    }
+    out
 }
 
 pub(super) fn update(v: &Value, style: Style) -> String {

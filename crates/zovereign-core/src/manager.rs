@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod address_history;
+pub mod wallet_server;
 
 /// The published image selected by setup unless the caller chooses another.
 pub const DEFAULT_IMAGE: &str = "ghcr.io/zcashlabs/zovereign:latest";
@@ -760,6 +761,7 @@ impl Manager {
             } else {
                 None
             },
+            wallet_server: wallet_server::state(&i),
         };
         Ok(Diagnosis {
             config,

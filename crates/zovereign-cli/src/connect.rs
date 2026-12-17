@@ -17,20 +17,28 @@ mod tailnet;
 enum Location {
     Local,
     Private,
+    /// A wallet server on this computer, such as zipherd, using the node RPC.
+    Server,
 }
 
 #[derive(Debug, Args)]
 pub(super) struct Connect {
-    /// This computer, or a private Tailscale device.
-    #[arg(long,value_enum,conflicts_with_all=["test","remove"])]
+    /// This computer, a private Tailscale device, or a wallet server on this computer.
+    #[arg(long, value_enum, conflicts_with = "test")]
     device: Option<Location>,
+    /// Loopback port for the node RPC (--device server). Default: 8232, or 18232 on Testnet.
+    #[arg(long, requires = "device")]
+    port: Option<u16>,
+    /// Group allowed to read the RPC cookie (--device server). Default: 65532, the zipherd image's group.
+    #[arg(long, requires = "device")]
+    group: Option<u32>,
     /// Exact Tailscale device DNS name, stable ID, or IP. Omit to select from your devices.
     #[arg(long, requires = "device")]
     peer: Option<String>,
     /// Test this wallet endpoint from this computer, without a Docker installation.
     #[arg(long, value_name = "URL", conflicts_with = "remove")]
     pub(super) test: Option<String>,
-    /// Stop and remove this installation's private endpoint.
+    /// Stop and remove this installation's private endpoint, or with --device server, turn off wallet server mode.
     #[arg(long)]
     remove: bool,
 }
@@ -88,6 +96,17 @@ fn interactive(cli: &Cli) -> bool {
 
 pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
     let root = m.store().root();
+    if matches!(args.device, Some(Location::Server)) {
+        return server(m, args, cli);
+    }
+    ensure!(
+        args.port.is_none() && args.group.is_none(),
+        "--port and --group apply only to --device server"
+    );
+    ensure!(
+        !args.remove || args.device.is_none(),
+        "--remove applies to the private endpoint, or to --device server"
+    );
     if args.remove {
         confirm("Remove this installation's private wallet listener?", cli)?;
         let _lock = m.store().lock()?;
@@ -104,18 +123,18 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
                 saved.address()
             );
         }
-        eprintln!("Where is your wallet?\n  1. On this computer\n  2. On my phone or another private device");
-        if choose("Choose 1 or 2:", 2)? == 0 {
-            Location::Local
-        } else {
-            Location::Private
+        eprintln!("Where is your wallet?\n  1. On this computer\n  2. On my phone or another private device\n  3. A wallet server on this computer, such as zipherd");
+        match choose("Choose 1, 2 or 3:", 3)? {
+            0 => Location::Local,
+            1 => Location::Private,
+            _ => return server(m, args, cli),
         }
     } else {
         let mut report = m.connect()?;
         if let Some(saved) = private::saved(root)? {
             report["private_endpoint"] = saved.summary();
         }
-        report["choices"] = json!(["--device local", "--device private"]);
+        report["choices"] = json!(["--device local", "--device private", "--device server"]);
         return Ok(report);
     };
     let local = matches!(location, Location::Local);
@@ -201,4 +220,64 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
     }
     result["host_test"] = host_test;
     Ok(result)
+}
+
+/// Wallet server mode: report it, turn it on, or with --remove turn it off.
+fn server(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
+    use zovereign_core::manager::wallet_server;
+    ensure!(
+        args.peer.is_none(),
+        "--peer does not apply to --device server"
+    );
+    let current = m.wallet_server()?;
+    if args.remove {
+        ensure!(
+            args.port.is_none() && args.group.is_none(),
+            "--port and --group do not apply with --remove"
+        );
+        if current["enabled"] != true && current["incomplete"] != true {
+            return Ok(current);
+        }
+        confirm("Turn off wallet server mode? The node restarts once and wallet servers lose RPC access. The cookie volume is kept.", cli)?;
+        return Ok(m.disable_wallet_server()?);
+    }
+    let mut report = if current["enabled"] == true {
+        ensure!(
+            args.port.is_none() && args.group.is_none(),
+            "Wallet server mode is already on. To change --port or --group, turn it off with --remove first"
+        );
+        let mut report = current;
+        report["address_history"] = m.address_history()?;
+        report
+    } else {
+        let port = args
+            .port
+            .unwrap_or(wallet_server::default_port(cli.network()));
+        let group = args.group.unwrap_or(wallet_server::DEFAULT_GROUP);
+        confirm(&format!("Turn on wallet server mode? The node restarts once. Its RPC will then require a cookie and be published at 127.0.0.1:{port} on this computer only. Group {group} can read the cookie."), cli)?;
+        m.enable_wallet_server(port, group)?
+    };
+    report["zipherd_toml"] = zipherd_toml(&report, cli.network());
+    Ok(report)
+}
+
+/// The zipherd.toml lines for this node, with the cookie volume mounted at /node.
+fn zipherd_toml(report: &Value, network: zovereign_core::manager::Network) -> Value {
+    let lines = vec![
+        format!(
+            "chain = \"{}\"",
+            match network {
+                zovereign_core::manager::Network::Mainnet => "main",
+                zovereign_core::manager::Network::Testnet => "test",
+            }
+        ),
+        format!(
+            "node_rpc = \"{}\"",
+            report["node_rpc"].as_str().unwrap_or("")
+        ),
+        "node_rpc_cookie = \"/node/.cookie\"".to_owned(),
+    ];
+    // compact_blocks is left out: zipherd 0.3.0 panics at startup when it is set
+    // (it opens the gRPC channel before starting its Tokio runtime).
+    json!(lines)
 }
