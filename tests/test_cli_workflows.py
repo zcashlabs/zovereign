@@ -1161,4 +1161,14 @@ class Workflows(unittest.TestCase):
         self.assertNotEqual(colored_error.returncode, 0)
         self.assertIn('\x1b[1;31mError:\x1b[0m', colored_error.stderr)
 
+    def test_short_subcommand_typo_suggests_up(self):
+        for typo in ('uo', 'ip', 'pu', 'UP'):
+            r = subprocess.run([str(BINARY), typo], env=self.env, text=True, capture_output=True)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("tip: a similar subcommand exists: 'up'", r.stderr)
+
+        unknown = subprocess.run([str(BINARY), 'xyz'], env=self.env, text=True, capture_output=True)
+        self.assertEqual(unknown.returncode, 2, unknown.stdout + unknown.stderr)
+        self.assertNotIn('similar subcommand', unknown.stderr)
+
 if __name__=='__main__':unittest.main()
