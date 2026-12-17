@@ -1,7 +1,10 @@
 # Connect a wallet to your node
 
 Zovereign works with any wallet that can use your own server.
-Phone, desktop and terminal wallets use the wallet service on port 9067, the standard Zcash light wallet protocol.
+Wallets connect in one of two ways:
+
+- **Light wallets** (phone, desktop and terminal wallets) use the wallet service on port 9067, the standard Zcash light wallet protocol.
+- **Wallet servers** (such as [zipherd](https://github.com/atmospherelabs-dev/zipher-server) for exchanges and payment services) also use the node's JSON-RPC. See [Run a wallet server](wallet-server.md).
 
 Once `zovereign health` reports **Ready**, choose where the wallet runs.
 

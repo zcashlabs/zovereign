@@ -219,6 +219,25 @@ fn doctor_command(cli: &Cli) -> String {
     cmd
 }
 
+/// What a runtime change does to the container's wallet server settings.
+#[derive(Clone, Copy)]
+enum RuntimeChange {
+    /// An update recreates the container with the same settings.
+    Update,
+    /// A rollback restores the previous container and its settings.
+    Rollback,
+}
+
+/// A prompt suffix for changes that restart a node with wallet server mode on.
+fn wallet_server_note(m: &Manager, change: RuntimeChange) -> &'static str {
+    if !m.wallet_server().is_ok_and(|w| w["enabled"] == true) {
+        return "";
+    }
+    match change {
+        RuntimeChange::Update => " Connected wallet servers lose the node RPC until it is back; their settings keep working.",
+        RuntimeChange::Rollback => " Connected wallet servers lose the node RPC while it restarts, and keep it only if the restored container had wallet server mode on.",
+    }
+}
 fn gibibytes(bytes: u64) -> String {
     const GIB: u64 = 1_073_741_824;
     {
@@ -770,7 +789,10 @@ fn update(
         (_, UpdateAction::Apply) => {
             if let Some(tag) = release.as_ref().and_then(self_update::Check::available) {
                 confirm(
-                    &format!("Update the Zovereign CLI to {tag}, then the runtime?"),
+                    &format!(
+                        "Update the Zovereign CLI to {tag}, then the runtime?{}",
+                        wallet_server_note(m, RuntimeChange::Update)
+                    ),
                     cli,
                 )?;
                 let exe = self_update::install(tag)?;
@@ -781,7 +803,7 @@ fn update(
                 }
                 return runtime_hand_off(cli, m, &exe, tag);
             }
-            confirm("Change the runtime? Services may be briefly unavailable; databases will be retained.",cli)?;
+            confirm(&format!("Change the runtime? Services may be briefly unavailable; databases will be retained.{}", wallet_server_note(m, RuntimeChange::Update)),cli)?;
             m.update(image, source)?
         }
     };
@@ -1053,7 +1075,7 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
             runtime_only,
         } => {
             if *rollback {
-                confirm("Restore the previous runtime? Services may be briefly unavailable; databases will be retained.",cli)?;
+                confirm(&format!("Restore the previous runtime? Services may be briefly unavailable; databases will be retained.{}", wallet_server_note(m, RuntimeChange::Rollback)),cli)?;
                 m.rollback()?
             } else if *accept {
                 confirm("Accept the new runtime? This removes the retained previous container, so rollback is no longer possible. Data volumes are kept.",cli)?;

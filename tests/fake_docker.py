@@ -17,6 +17,16 @@ def finish(value=None, error=None):
         raise SystemExit(1)
     if value is not None: print(json.dumps(value) if not isinstance(value, str) else value)
     raise SystemExit(0)
+def port_spec(spec):
+    """Docker's -p forms: [IP:]HOST:CONTAINER[/PROTO], with IPv6 addresses in brackets."""
+    if spec.startswith('['):
+        ip, rest = spec[1:].split(']:', 1)
+        host, port = rest.split(':', 1)
+    elif spec.count(':') == 2:
+        ip, host, port = spec.split(':')
+    else:
+        ip, (host, port) = '', spec.split(':')
+    return ip, host, port if '/' in port else port + '/tcp'
 def find(name):
     return next((c for c in s['containers'].values() if c['Id'] == name or c['Name'].lstrip('/') == name), None)
 if a[0] == 'exec' and 'stack.status(' in a[-1] and 'runtime' in s: finish(s['runtime'])
@@ -74,18 +84,29 @@ if a[0] == 'create':
     if s.get('fail_create'): finish(error='injected creation failure')
     import copy
     c = copy.deepcopy(next(iter(s['containers'].values()),s['template']))
-    c.update(Id='replacement', Name='/'+a[a.index('--name')+1], Image=a[-1])
+    # Each created container keeps its own identity, so several changes can be followed.
+    new_id, n = 'replacement', 1
+    while new_id in s['containers']:
+        n += 1
+        new_id = f'replacement-{n}'
+    c.update(Id=new_id, Name='/'+a[a.index('--name')+1], Image=a[-1])
     c['Config'] = copy.deepcopy(s['images'][a[-1]]['Config'])
-    if 'ZOVEREIGN_NETWORK=testnet' in a:
-        c['Config']['Env'].append('ZOVEREIGN_NETWORK=testnet')
+    for value in (a[n+1] for n,v in enumerate(a) if v=='-e'):
+        if value not in c['Config']['Env']:
+            c['Config']['Env'].append(value)
+    if '-p' in a:
+        c['HostConfig']['PortBindings'] = {}
+        for spec in (a[n+1] for n,v in enumerate(a) if v=='-p'):
+            ip, host, port = port_spec(spec)
+            c['HostConfig']['PortBindings'].setdefault(port, []).append({'HostIp': ip, 'HostPort': host})
     c['Mounts'] = []
     for mount in (a[n+1] for n,v in enumerate(a) if v=='--mount'):
         spec = dict(part.split('=',1) for part in mount.split(',') if '=' in part)
         c['Mounts'].append({'Type':spec['type'],'Name':spec['src'],'Destination':spec['dst'],'RW':'readonly' not in mount})
     c['State'] = {'Running':False,'Status':'created'}
     c['HostConfig']['RestartPolicy']['Name'] = 'unless-stopped'
-    s['containers']['replacement'] = c
-    finish('replacement')
+    s['containers'][new_id] = c
+    finish(new_id)
 if a[0] == 'exec':
     if a[-1] == 'health': finish('Healthy: compact block 120', error=s.get('health_error'))
     if a[-1] == 'address-history':

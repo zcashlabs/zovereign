@@ -10,7 +10,7 @@ Keep it when replacing a container.
 One container can use the volume at a time.
 Port `8233` accepts Zcash peers.
 Wallet connections use `127.0.0.1:9067` on the host.
-Node RPC stays inside the container.
+Node RPC stays inside the container, unless [wallet server mode](wallet-server.md) publishes it on the host's loopback with cookie authentication.
 
 ## Capacity and first startup
 
@@ -52,7 +52,7 @@ and builds the wallet index locally. Use the separate Testnet profile in the
 [NU8 test guide](testing/nu8.md).
 
 1. Initialize `/data` and `/data/ztreamer-index`, acquire an exclusive volume
-   lock, and drop to UID/GID `10001`. Bootstrap, Zakura, and `ztreamerd` run
+   lock, prepare the wallet server cookie folder when that mode is on, and drop to UID/GID `10001`. Bootstrap, Zakura, and `ztreamerd` run
    without root privileges. Any pre-existing `/data/lightwalletd` directory from
    an earlier image is preserved untouched on disk.
 2. Fetch the Zakura manifest and select the mainnet **archive** with the highest
@@ -72,7 +72,7 @@ and builds the wallet index locally. Use the separate Testnet profile in the
    and remove the compressed archive.
 6. Start Zakura in mainnet archive mode. Wait for a working RPC response whose
    height is within five blocks of its estimated network tip.
-7. Start `ztreamerd` in `--remote-rpc` mode against `http://127.0.0.1:8232`,
+7. Start `ztreamerd` in `--remote-rpc` mode against `http://127.0.0.1:8232` (with Zakura's cookie in wallet server mode),
    pointing at `/data/ztreamer-index`. On first startup (when the index is not
    yet sealed), `ztreamerd` downloads and verifies chunks from
    `https://snapshot.ztreamer.sh/mainnet` using its built-in Ed25519 key,
@@ -132,9 +132,11 @@ exit, not to an `unhealthy` status.
 | `DISK_RESERVE_GIB` | `20` | Free space retained during Zakura bootstrap. |
 | `RPC_READY_TIMEOUT` | `86400` | Seconds allowed for Zakura RPC startup and catch-up. |
 | `TLS_CERT`, `TLS_KEY` | unset | Paths to a readable PEM certificate and private key inside the container. Set both. |
+| `ZOVEREIGN_WALLET_RPC` | unset | `1` turns on [wallet server mode](wallet-server.md): Zakura's RPC listens on all container interfaces with cookie authentication, and a copy of the cookie is kept in `/wallet-rpc`. Set by `zovereign connect --device server`. |
+| `ZOVEREIGN_WALLET_RPC_GROUP` | `65532` | Group that can read the cookie copy in `/wallet-rpc`. |
 
 The Dockerfile pins the upstream Zakura and grpcurl images by digest and compiles
-`ztreamerd` from a checksum-verified source archive. Mainnet, loopback RPC,
+`ztreamerd` from a checksum-verified source archive. The network, the RPC listener,
 archive mode, and the database paths are set by the supervisor. The image's
 version and database-major environment values describe its bundled binaries;
 changing those values does not upgrade the binaries or convert data.

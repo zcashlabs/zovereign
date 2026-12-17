@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bootstrap and supervise a self-contained Zakura + ztreamer stack."""
 
+import base64
 import fcntl
 import hashlib
 from http.client import HTTPException
@@ -21,6 +22,10 @@ from urllib.request import Request, urlopen
 
 ZAKURA_MANIFEST = "https://zakura.valargroup.dev/mainnet/snapshots.json"
 RPC_URL = "http://127.0.0.1:8232"
+# Wallet server mode: Zakura's cookie, and the copy published for wallet servers.
+WALLET_RPC_DIR = Path("/wallet-rpc")
+COOKIE_NAME = ".cookie"
+RUNTIME_UID = 10001
 CHILDREN = set()
 VOLUME_LOCK = None
 STATUS_ROOT = None
@@ -574,8 +579,33 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes):
     log(f"{kind} bootstrap complete; compressed download removed")
 
 
+def wallet_rpc():
+    """Whether wallet server mode is on: authenticated RPC published for wallet servers."""
+    value = os.environ.get("ZOVEREIGN_WALLET_RPC", "")
+    if value not in ("", "0", "1"):
+        raise StackError("ZOVEREIGN_WALLET_RPC must be 0 or 1")
+    return value == "1"
+
+
+def wallet_rpc_group():
+    return positive_int(os.environ.get("ZOVEREIGN_WALLET_RPC_GROUP", "65532"), "ZOVEREIGN_WALLET_RPC_GROUP", minimum=0)
+
+
+def cookie_path(root=None):
+    return Path(root or os.environ.get("DATA_DIR", "/data")) / "rpc" / COOKIE_NAME
+
+
 def rpc(method, params=(), timeout=5):
     headers = {"Content-Type": "application/json"}
+    if wallet_rpc():
+        try:
+            secret = cookie_path().read_text().strip()
+        except FileNotFoundError as error:
+            # Zakura writes a new cookie once its RPC is up; until then it is just starting.
+            raise StackError("Zakura RPC is starting: its cookie is not written yet") from error
+        except OSError as error:
+            raise StackError(f"Zakura RPC cookie unavailable: {error}") from error
+        headers["Authorization"] = "Basic " + base64.b64encode(secret.encode()).decode()
     request = Request(RPC_URL, data=json.dumps({"jsonrpc": "2.0", "id": "zovereign", "method": method,
                                                 "params": list(params)}).encode(), headers=headers)
     with urlopen(request, timeout=timeout) as response:
@@ -726,6 +756,45 @@ def address_history():
     return {"ok": True, "tip": tip, "checked": checked}
 
 
+def prepare_wallet_rpc():
+    """Give the cookie volume to the runtime user and the wallet server group (as root)."""
+    if not WALLET_RPC_DIR.is_dir():
+        raise StackError(f"Wallet server mode needs the cookie volume mounted at {WALLET_RPC_DIR}")
+    group = wallet_rpc_group()
+    if os.getuid() == 0:
+        os.chown(WALLET_RPC_DIR, RUNTIME_UID, group)
+        # setgid: the published cookie inherits the wallet server group.
+        os.chmod(WALLET_RPC_DIR, 0o2750)
+    for stale in WALLET_RPC_DIR.glob(f"{COOKIE_NAME}*"):
+        stale.unlink()
+
+
+def publish_cookie():
+    """Copy Zakura's owner-only cookie for wallet servers, readable by the volume's group.
+
+    Zakura writes a new cookie at every start, so the copy follows it.
+    """
+    secret = cookie_path().read_bytes()
+    target = WALLET_RPC_DIR / COOKIE_NAME
+    try:
+        if target.read_bytes() == secret:
+            return False
+    except OSError:
+        pass
+    temporary = WALLET_RPC_DIR / f"{COOKIE_NAME}.tmp"
+    temporary.unlink(missing_ok=True)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    try:
+        os.write(fd, secret)
+        os.fchmod(fd, 0o640)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temporary, target)
+    log(f"Published the node RPC cookie for wallet servers at {target}")
+    return True
+
+
 def health():
     info = blockchain_info()
     if not near_tip(info):
@@ -753,9 +822,14 @@ def zakura_environment(root):
         "ZAKURA_NETWORK__NETWORK": network().capitalize(), "ZAKURA_NETWORK__LISTEN_ADDR": "0.0.0.0:8233",
         "ZAKURA_NETWORK__IDENTITY_DIR": str(root / "identity"),
         "ZAKURA_RPC__LISTEN_ADDR": "127.0.0.1:8232", "ZAKURA_RPC__ENABLE_COOKIE_AUTH": "false",
+        "ZAKURA_RPC__COOKIE_DIR": str(cookie_path(root).parent),
         "ZAKURA_STATE__CACHE_DIR": str(root / "zakura"), "ZAKURA_STATE__STORAGE_MODE": "archive",
         "ZAKURA_STATE__EPHEMERAL": "false", "ZAKURA_TRACING__USE_COLOR": "false",
     })
+    if wallet_rpc():
+        # Docker publishes only the container interface, and the CLI binds that to
+        # the host's loopback. Every method then requires Zakura's cookie.
+        env.update({"ZAKURA_RPC__LISTEN_ADDR": "0.0.0.0:8232", "ZAKURA_RPC__ENABLE_COOKIE_AUTH": "true"})
     return env
 
 
@@ -777,12 +851,20 @@ def ztreamer_command(root, max_rpcs, max_scans, extra_args=()):
     ]
     if tls_cert:
         args.extend(["--tls-cert", tls_cert, "--tls-key", tls_key])
+    if wallet_rpc():
+        args.extend(["--remote-rpc-cookie", str(cookie_path(root))])
     return args
 
 
 def supervise(root, max_rpcs, max_scans, extra_args=()):
     env = zakura_environment(root)
-    log("Starting Zakura; RPC is private at 127.0.0.1:8232")
+    if wallet_rpc():
+        # A cookie from an earlier start is invalid; wait for Zakura's new one.
+        cookie_path(root).parent.mkdir(mode=0o700, exist_ok=True)
+        cookie_path(root).unlink(missing_ok=True)
+        log("Starting Zakura; wallet server mode: RPC requires the cookie and is published on the host's loopback only")
+    else:
+        log("Starting Zakura; RPC is private at 127.0.0.1:8232")
     zakura = spawn(["zakurad", "start"], env=env)
     waiting_since = time.monotonic()
     last_report = 0
@@ -792,6 +874,8 @@ def supervise(root, max_rpcs, max_scans, extra_args=()):
             raise StackError(f"Zakura exited during startup ({zakura.returncode})")
         try:
             info = blockchain_info()
+            if wallet_rpc():
+                publish_cookie()
             if near_tip(info):
                 break
             sync_status = f"Zakura catch-up: height {info['blocks']}, estimated tip {info.get('estimatedheight')}"
@@ -813,6 +897,8 @@ def supervise(root, max_rpcs, max_scans, extra_args=()):
     while zakura.poll() is None and ztreamer.poll() is None:
         if time.monotonic() - last_health >= 30:
             try:
+                if wallet_rpc():
+                    publish_cookie()
                 served = health()
                 progress("ready", compact_block_height=served)
             except (OSError, ValueError, StackError) as error:
@@ -832,6 +918,9 @@ def run():
     cache.mkdir(exist_ok=True)
     index_dir = root / "ztreamer-index"
     index_dir.mkdir(exist_ok=True)
+    if wallet_rpc():
+        wallet_rpc_group()
+        prepare_wallet_rpc()
     if os.getuid() == 0:
         for path in (root, cache, index_dir):
             os.chown(path, 10001, 10001)

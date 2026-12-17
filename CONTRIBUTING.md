@@ -83,6 +83,9 @@ container to prove database reuse. It can take hours and download hundreds of
 gigabytes. Acceptance reports can contain deployment details; keep them out
 of commits unless reviewed and sanitized.
 
+To test a wallet server against a node in wallet server mode, run `tests/accept_wallet_server.py` as described in [Run a wallet server](docs/wallet-server.md#test-it).
+It creates and removes a throwaway zipherd wallet.
+
 ## Continuous integration and image publication
 
 [The container workflow](.github/workflows/container-test.yml) validates
