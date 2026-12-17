@@ -88,6 +88,14 @@ if a[0] == 'create':
     finish('replacement')
 if a[0] == 'exec':
     if a[-1] == 'health': finish('Healthy: compact block 120', error=s.get('health_error'))
+    if a[-1] == 'address-history':
+        if s.get('address_history') == 'old-image':
+            # stack.py before the address history check knows only these modes.
+            finish(error='usage: stack.py run|health|status')
+        report = s.get('address_history', {'ok': True, 'tip': 120, 'checked': [{'height': 100, 'address': 't1test', 'txid': 'aa'}]})
+        p.write_text(json.dumps(s))
+        print(json.dumps(report))
+        raise SystemExit(0 if report.get('ok') else 1)
     if 'disk_usage' in a[-1]: finish({'free_bytes':s.get('volume_free_bytes',800*1024**3),'cpu_compatible':True,'total_bytes':1024**4})
     finish({'phase':'ready','compact_block_height':120})
 if a[0] == 'logs':

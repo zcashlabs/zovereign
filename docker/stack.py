@@ -35,6 +35,10 @@ class Shutdown(BaseException):
     pass
 
 
+class RpcUnavailable(StackError):
+    """The node RPC is not answering yet, so a check cannot run."""
+
+
 def log(message):
     print(f"[zovereign] {message}", flush=True)
 
@@ -570,14 +574,22 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes):
     log(f"{kind} bootstrap complete; compressed download removed")
 
 
-def blockchain_info():
-    request = Request(RPC_URL, data=json.dumps({"jsonrpc": "2.0", "id": "zovereign", "method": "getblockchaininfo", "params": []}).encode(),
-                      headers={"Content-Type": "application/json"})
-    with urlopen(request, timeout=5) as response:
+def rpc(method, params=(), timeout=5):
+    headers = {"Content-Type": "application/json"}
+    request = Request(RPC_URL, data=json.dumps({"jsonrpc": "2.0", "id": "zovereign", "method": method,
+                                                "params": list(params)}).encode(), headers=headers)
+    with urlopen(request, timeout=timeout) as response:
         reply = json.load(response)
-    if reply.get("error") or not isinstance(reply.get("result"), dict):
+    if reply.get("error"):
+        message = reply["error"].get("message") if isinstance(reply["error"], dict) else reply["error"]
+        raise StackError(f"Zakura RPC {method} failed: {message}")
+    return reply.get("result")
+
+
+def blockchain_info():
+    info = rpc("getblockchaininfo")
+    if not isinstance(info, dict):
         raise StackError("Zakura RPC returned an error")
-    info = reply["result"]
     if info.get("chain") != network().removesuffix("net") or info.get("pruned") is not False:
         raise StackError(f"The bundled node must serve {network()} in archive mode")
     return info
@@ -644,6 +656,74 @@ def consensus(info, light):
     elif future or not upgrades:
         return state("unknown", "Upgrade metadata unavailable")
     return state("matched", "Node and wallet server agree")
+
+
+def transparent_outputs(height):
+    """Transparent addresses paid in block `height`, each with the paying txid.
+
+    Ordinary payments come first: coinbase outputs usually pay busy mining pool
+    addresses, whose full history can exceed the node's response size limit.
+    """
+    block = rpc("getblock", [str(height), 1])
+    txids = (block or {}).get("tx", [])
+    seen = set()
+    for txid in txids[1:5] + txids[:1]:
+        tx = rpc("getrawtransaction", [txid, 1])
+        for vout in (tx or {}).get("vout", []):
+            key = vout.get("scriptPubKey") or {}
+            addresses = key.get("addresses") or ([key["address"]] if key.get("address") else [])
+            if addresses and float(vout.get("value", 0)) > 0 and addresses[0] not in seen:
+                seen.add(addresses[0])
+                yield addresses[0], txid
+
+
+def too_big(error):
+    """Zakura refuses replies over its size limit; the index answered, the address is just busy."""
+    return "too big" in str(error).lower()
+
+
+def check_address(address, txid, height):
+    """Each address index method must return what block `height` shows for this address."""
+    txids = rpc("getaddresstxids", [{"addresses": [address], "start": height, "end": height}])
+    if not isinstance(txids, list) or txid not in txids:
+        raise StackError(f"The address index is missing transaction {txid} at height {height}")
+    balance = rpc("getaddressbalance", [{"addresses": [address]}])
+    if not isinstance(balance, dict) or int(balance.get("received", 0)) <= 0:
+        raise StackError(f"The address index reports no received funds for a paid address at height {height}")
+    if not isinstance(rpc("getaddressutxos", [{"addresses": [address]}]), list):
+        raise StackError("The node did not return unspent outputs from the address index")
+
+
+def address_history():
+    """Check the transparent address index against the node's own blocks.
+
+    An empty reply can also mean a missing index, so each sample must return the
+    transaction that the block itself shows paying that address.
+    """
+    try:
+        tip = int(blockchain_info()["blocks"])
+    except (OSError, ValueError, KeyError, StackError) as error:
+        raise RpcUnavailable(f"Zakura RPC unavailable: {error}") from error
+    checked = []
+    for fraction in (0.2, 0.45, 0.7, 0.95):
+        start = max(1, int(tip * fraction))
+        sample = None
+        for height in range(start, max(0, start - 50), -1):
+            for address, txid in transparent_outputs(height):
+                try:
+                    check_address(address, txid, height)
+                except StackError as error:
+                    if too_big(error):
+                        continue
+                    raise
+                sample = {"height": height, "address": address, "txid": txid}
+                break
+            if sample:
+                break
+        else:
+            raise StackError(f"No checkable transparent output found in the 50 blocks below height {start}")
+        checked.append(sample)
+    return {"ok": True, "tip": tip, "checked": checked}
 
 
 def health():
@@ -793,9 +873,19 @@ def run():
 
 def main():
     mode = sys.argv[1] if len(sys.argv) == 2 else ""
-    if mode not in ("run", "health", "status"):
-        print("usage: stack.py run|health|status", file=sys.stderr)
+    if mode not in ("run", "health", "status", "address-history"):
+        print("usage: stack.py run|health|status|address-history", file=sys.stderr)
         return 2
+    if mode == "address-history":
+        try:
+            print(json.dumps(address_history()))
+            return 0
+        except RpcUnavailable as error:
+            print(json.dumps({"ok": False, "pending": True, "error": str(error)}))
+            return 1
+        except (StackError, OSError, ValueError, KeyError, TypeError) as error:
+            print(json.dumps({"ok": False, "error": str(error)}))
+            return 1
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     try:

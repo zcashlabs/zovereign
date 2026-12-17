@@ -169,6 +169,8 @@ Mutations acquire an exclusive file lock. The CLI never removes a database
 volume. Restart repair requires confirmation and respects an intentional stop.
 `doctor` surfaces low space, OOM, pending updates, unhealthy service checks and
 recent ztreamer index corruption reports; it does not prove database integrity.
+On a running node, `doctor` also checks transparent address history, which wallet servers need for complete balances.
+It samples four blocks across the chain and requires `getaddresstxids`, `getaddressbalance` and `getaddressutxos` to agree with what each block shows.
 In human output, `health`, `doctor`, and `update` mark each observed check as passed (✅), failed (❌), pending (⚠️), or informational (ℹ️). A stopped node has no live wallet health measurement. For low disk space or an out-of-memory exit, `doctor` shows commands for the configured Docker context. Expand the affected disk or adjust the host/VM or container memory limit, then rerun the indicated check.
 
 ### Recover a confirmed Ztreamer index error

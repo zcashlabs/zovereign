@@ -592,6 +592,46 @@ pub(super) fn doctor(d: &Diagnosis, style: Style, detail_mode: Detail, cmd: &str
             format!("Docker health check failed. Run `{cmd} health --verbose`. If syncing, follow `{cmd} status --watch`. {retry}")),
         _ => Mark::Wait.row(&mut out, style, "Wallet health", format!("Follow progress with `{cmd} status --watch`.")),
     }
+    match &c.address_history {
+        None => Mark::Info.row(
+            &mut out,
+            style,
+            "Address history",
+            "No live check while stopped",
+        ),
+        Some(h) if h["ok"] == true => Mark::Pass.row(
+            &mut out,
+            style,
+            "Address history",
+            format!(
+                "Transparent history verified at {} sampled blocks",
+                h["checked"].as_array().map_or(0, Vec::len)
+            ),
+        ),
+        Some(h) if h["pending"] == true => Mark::Wait.row(
+            &mut out,
+            style,
+            "Address history",
+            format!("Waiting for the node RPC. Follow progress with `{cmd} status --watch`."),
+        ),
+        Some(h) if h["unsupported"] == true => Mark::Info.row(
+            &mut out,
+            style,
+            "Address history",
+            format!("Not checked: this runtime image is too old. Check for a newer one with `{cmd} update --check`."),
+        ),
+        Some(h) => {
+            Mark::Fail.row(&mut out, style, "Address history",
+                format!("The node cannot serve transparent address history, so wallet servers would show incomplete balances. Run `{cmd} doctor --verbose` to see the failing block."));
+            if detail_mode == Detail::Verbose {
+                let _ = writeln!(
+                    out,
+                    "    {}",
+                    h["error"].as_str().unwrap_or("unknown error")
+                );
+            }
+        }
+    }
     out
 }
 

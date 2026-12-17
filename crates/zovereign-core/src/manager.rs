@@ -9,6 +9,8 @@ use anyhow::Context;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod address_history;
+
 /// The published image selected by setup unless the caller chooses another.
 pub const DEFAULT_IMAGE: &str = "ghcr.io/zcashlabs/zovereign:latest";
 /// Minimum CPU count required by Docker for a Zovereign node.
@@ -753,6 +755,11 @@ impl Manager {
                 .map(str::to_owned),
             health: state["Health"]["Status"].as_str().map(str::to_owned),
             corruption: corruption(&logs.stdout, &logs.stderr),
+            address_history: if running {
+                Some(self.address_history_in(&config.container)?)
+            } else {
+                None
+            },
         };
         Ok(Diagnosis {
             config,
