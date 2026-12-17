@@ -83,8 +83,6 @@ container to prove database reuse. It can take hours and download hundreds of
 gigabytes. Acceptance reports can contain deployment details; keep them out
 of commits unless reviewed and sanitized.
 
-Wallet storage, payment and recovery tests are maintained in the [wallet repository](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/testing/test-wallet.md).
-
 ## Continuous integration and image publication
 
 [The container workflow](.github/workflows/container-test.yml) validates

@@ -15,20 +15,23 @@ Keep the original data volumes when migrating. A normal update refuses database 
 
 **New node?** Follow [the setup steps](#run-a-node-and-local-wallet). **Already healthy?** Choose where your wallet runs.
 
+Zovereign works with any Zcash wallet that can use your own server.
+
 | Where is your wallet? | What to do |
 | --- | --- |
-| Same computer as the node | On the node host, run `zovereign connect --device local`. Use the printed address when setting up the standalone CLI or another wallet app. [Local wallet setup](docs/wallet.md#wallet-on-the-node-host) |
-| Another Mac or Linux computer | Install the wallet on that computer, open an SSH tunnel to the node, then probe and sync from the wallet terminal. [Remote wallet setup](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/wallet.md#connect-to-a-node-on-another-computer) |
+| Same computer as the node | On the node host, run `zovereign connect --device local` and enter the printed address in your wallet's custom server settings. [Local wallet setup](docs/wallet.md#wallet-on-the-node-host) |
+| Another Mac or Linux computer | Open an SSH tunnel from that computer to the node's wallet port, then use the tunnel's local address in your wallet. [Remote wallet setup](docs/wallet.md#wallet-on-another-mac-or-linux-computer) |
 | Phone | Select your phone with `zovereign connect --device private` and verify the connection in the wallet app. [Private phone setup](docs/wallet.md#connect-a-phone-wallet) |
-
-Use disposable wallets and test funds with the standalone terminal wallet. [Install the wallet CLI](https://github.com/zcashlabs/zcash-wallet-cli) · [Test sync, payments and recovery](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/testing/test-wallet.md)
 
 <a id="quick-start"></a>
 <a id="set-up-a-node-and-connect-your-wallet"></a>
 
 ## Run a node and local wallet
 
-You can run the node on a Mac with Docker Desktop or a Linux host. The standalone wallet can run on the same computer or connect from another one. We used a bare-metal server because our test Mac lacked the required 700 GiB free on the Docker data volume. [Connect a wallet from another computer](https://github.com/zcashlabs/zcash-wallet-cli/blob/main/docs/wallet.md#connect-to-a-node-on-another-computer)
+You can run the node on a Mac with Docker Desktop or a Linux host.
+Your wallet can run on the same computer or connect from another one.
+We used a bare-metal server because our test Mac lacked the required 700 GiB free on the Docker data volume.
+[Connect a wallet from another computer](docs/wallet.md#wallet-on-another-mac-or-linux-computer)
 
 ### 1. Check your machine
 
@@ -101,7 +104,8 @@ data reuse after a restart. [Test the CLI and node](docs/testing/test-cli-on-a-v
 
 ### 4. Connect your wallet
 
-Run `zovereign connect --device local` to verify and display the wallet endpoint. If `zcash-wallet-cli` is installed on this computer, Zovereign also saves the verified address for it. Install the [standalone wallet CLI](https://github.com/zcashlabs/zcash-wallet-cli) to create, sync or restore a wallet. The existing `zovereign wallet …` spelling forwards to that executable.
+Run `zovereign connect --device local` to test the wallet service and print its address.
+Enter that address in your wallet's custom server settings.
 
 [Connect a wallet app on this computer](docs/wallet.md#wallet-on-the-node-host) · [Connect a phone privately](docs/wallet.md#connect-a-phone-wallet)
 

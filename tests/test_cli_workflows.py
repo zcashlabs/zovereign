@@ -52,6 +52,12 @@ class Workflows(unittest.TestCase):
         self.assertEqual(before, (self.root / "config/installation.json").read_bytes())
         self.assertIn("testnet", self.human("--testnet", "status").stdout)
         self.assertIn("mainnet", self.human("status").stdout)
+        state = self.state()
+        for container in state["containers"].values():
+            container["State"]["Health"] = {"Status": "starting"}
+        self.save(state)
+        # Doctor's hints must select the same profile, not the Mainnet one.
+        self.assertIn("zovereign --testnet status --watch", self.human("--testnet", "doctor").stdout)
 
     def test_network_readiness_and_stopped_cutoff(self):
         s = self.state()

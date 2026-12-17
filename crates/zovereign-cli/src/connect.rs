@@ -27,9 +27,6 @@ pub(super) struct Connect {
     /// Exact Tailscale device DNS name, stable ID, or IP. Omit to select from your devices.
     #[arg(long, requires = "device")]
     peer: Option<String>,
-    /// Local wallet profile to configure (defaults to the standard wallet directory).
-    #[arg(long, requires = "device")]
-    wallet_dir: Option<std::path::PathBuf>,
     /// Test this wallet endpoint from this computer, without a Docker installation.
     #[arg(long, value_name = "URL", conflicts_with = "remove")]
     pub(super) test: Option<String>,
@@ -126,10 +123,6 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
         !local || args.peer.is_none(),
         "--peer applies only to --device private"
     );
-    ensure!(
-        local || args.wallet_dir.is_none(),
-        "--wallet-dir applies only to --device local"
-    );
     let _lock = m.store().lock()?;
     if m.health()?["ready"] != true {
         let mut status = m.status()?;
@@ -142,47 +135,10 @@ pub(super) fn run(m: &Manager, args: &Connect, cli: &Cli) -> Result<Value> {
     if local {
         let address = format!("http://{backend}");
         let mut result = probe::test(&address, cli.network())?;
-        if cli.testnet {
-            ensure!(
-                args.wallet_dir.is_none(),
-                "Testnet cannot save an endpoint to the Mainnet wallet"
-            );
-            result["wallet_endpoint_saved"] = json!(false);
-            result["instructions"] = json!("Use this address only in a public Testnet wallet.");
-            return Ok(result);
-        }
-        let mut wallet = Command::new("zcash-wallet-cli");
-        if let Some(dir) = &args.wallet_dir {
-            wallet.arg("--wallet-dir").arg(dir);
-        }
-        if cli.yes {
-            wallet.arg("--yes");
-        }
-        if cli.json {
-            wallet.stdin(std::process::Stdio::null());
-        }
-        let saved = match wallet
-            .args(["endpoint", &address])
-            .stdout(std::process::Stdio::null())
-            .status()
-        {
-            Ok(status) => {
-                ensure!(
-                    status.success(),
-                    "Standalone wallet did not save the endpoint"
-                );
-                true
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && args.wallet_dir.is_none() => false,
-            Err(e) => {
-                return Err(e).context("Install zcash-wallet-cli to configure a wallet profile")
-            }
-        };
-        result["wallet_endpoint_saved"] = json!(saved);
-        result["instructions"] = json!(if saved {
-            "Your local wallet is configured. Run zcash-wallet-cli sync after creating or restoring an account."
+        result["instructions"] = json!(if cli.testnet {
+            "Enter this address as the custom server in a Testnet wallet on this computer."
         } else {
-            "Copy this endpoint into your wallet or pass it to zcash-wallet-cli init --endpoint."
+            "Enter this address as the custom server in your wallet on this computer."
         });
         return Ok(result);
     }

@@ -481,22 +481,8 @@ fn ago(seconds: u64) -> String {
     }
 }
 
-pub(super) fn doctor(
-    d: &Diagnosis,
-    style: Style,
-    detail_mode: Detail,
-    config_dir: Option<&std::path::Path>,
-) -> String {
+pub(super) fn doctor(d: &Diagnosis, style: Style, detail_mode: Detail, cmd: &str) -> String {
     let cfg = &d.config;
-    let cmd = config_dir.map_or_else(
-        || "zovereign".to_owned(),
-        |p| {
-            format!(
-                "ZOVEREIGN_CONFIG_DIR={} zovereign",
-                shell_arg(&p.to_string_lossy())
-            )
-        },
-    );
     let pending = cfg.pending.is_some();
     let problems = d.summary()["findings"].as_array().map_or(0, Vec::len);
     let mut out = if problems > 0
