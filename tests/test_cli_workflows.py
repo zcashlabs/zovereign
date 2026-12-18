@@ -31,6 +31,8 @@ class Workflows(unittest.TestCase):
                                 env=self.env, stdin=subprocess.DEVNULL, text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         return result
+    def flat(self, text):
+        return ' '.join(text.replace('│', ' ').split())
     def state(self):return json.loads(self.path.read_text())
     def save(self,s):self.path.write_text(json.dumps(s))
     def fresh_setup(self):
@@ -57,7 +59,7 @@ class Workflows(unittest.TestCase):
             container["State"]["Health"] = {"Status": "starting"}
         self.save(state)
         # Doctor's hints must select the same profile, not the Mainnet one.
-        self.assertIn("zovereign --testnet status --watch", self.human("--testnet", "doctor").stdout)
+        self.assertIn("zovereign --testnet status --watch", self.flat(self.human("--testnet", "doctor").stdout))
 
     def test_network_readiness_and_stopped_cutoff(self):
         s = self.state()
@@ -116,7 +118,7 @@ class Workflows(unittest.TestCase):
         self.assertTrue(report["halt_logged"])
         self.assertEqual(report["support"], "exceeded")
         self.assertIsNone(report["height"])
-        self.assertNotIn("repair --action restart", self.human("doctor").stdout)
+        self.assertNotIn("repair --action restart", self.flat(self.human("doctor").stdout))
         self.assertNotIn("zovereign start", self.human("health", ok=False).stdout)
         self.assertIn("migrate --help", self.human("status").stdout)
 
@@ -635,7 +637,7 @@ class Workflows(unittest.TestCase):
         state['containers']['original']['State'].update(OOMKilled=True, Error='port is already allocated', Health={'Status':'unhealthy'})
         self.save(state)
         report = self.human('doctor').stdout
-        collapsed = ' '.join(report.replace('│', ' ').split())
+        collapsed = self.flat(report)
         for evidence in ['✗ Memory', '.HostConfig.Memory', 'zovereign check', '✗ Data volume',
                          'docker --context fake-vm exec zovereign df -h /data', '2.00 GiB free',
                          '✗ Wallet index', 'zovereign repair --action rebuild-index', '✗ Wallet health',
@@ -646,15 +648,15 @@ class Workflows(unittest.TestCase):
         state.update(log_stderr='Zakura RocksDB CORRUPTION', volume_free_bytes=800*1024**3)
         state['containers']['original']['State'].update(OOMKilled=False, Error='')
         self.save(state)
-        self.assertNotIn('repair --action rebuild-index', self.human('doctor').stdout)
+        self.assertNotIn('repair --action rebuild-index', self.flat(self.human('doctor').stdout))
         state.update(log_stderr='')
         self.save(state)
-        self.assertIn('zovereign repair --action restart', self.human('doctor').stdout)
+        self.assertIn('zovereign repair --action restart', self.flat(self.human('doctor').stdout))
         self.cli('stop')
         stopped = self.human('doctor').stdout
         self.assertIn('No live check while stopped', stopped)
         self.assertNotIn('✓  Data volume', stopped)
-        self.assertNotIn('repair --action restart', stopped)
+        self.assertNotIn('repair --action restart', self.flat(stopped))
 
     def test_health_distinguishes_sync_and_probe_failure(self):
         state = self.state()
