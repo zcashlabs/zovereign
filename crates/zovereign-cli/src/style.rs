@@ -104,6 +104,18 @@ impl Style {
     pub(crate) fn accent(self, text: impl Display) -> String {
         self.paint("1;36", text)
     }
+
+    pub(crate) fn border(self, text: impl Display) -> String {
+        self.paint("2", text)
+    }
+
+    pub(crate) fn brand(self, text: impl Display) -> String {
+        self.paint("1;36", text)
+    }
+
+    pub(crate) fn bar_track(self, text: impl Display) -> String {
+        self.paint("2", text)
+    }
 }
 
 fn resolve_style(choice: ColorChoice, terminal: TerminalKind) -> Style {
