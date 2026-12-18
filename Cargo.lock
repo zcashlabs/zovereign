@@ -1021,6 +1021,7 @@ dependencies = [
  "anyhow",
  "clap",
  "http",
+ "libc",
  "prost",
  "serde",
  "serde_json",

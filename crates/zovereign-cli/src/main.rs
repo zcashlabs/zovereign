@@ -9,11 +9,10 @@ use clap::{
 use serde_json::{json, Value};
 use std::{
     ffi::OsString,
-    fmt::Write as _,
     io::{self, IsTerminal, Write},
     path::PathBuf,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zovereign_core::{
     config::atomic_json,
@@ -27,8 +26,10 @@ use zovereign_core::{
 mod connect;
 mod self_update;
 mod style;
+mod tui;
 
 use style::{ColorChoice, Style};
+use tui::{permille, LiveScreen, Panel, ScreenMode, SigintGuard, Tone};
 
 mod report;
 
@@ -94,6 +95,9 @@ enum Commands {
         grpc_port: u16,
         #[arg(long, default_value_t = DEFAULT_P2P_PORT)]
         p2p_port: u16,
+        /// Start the node in the background and return immediately instead of staying attached.
+        #[arg(short = 'd', long)]
+        detach: bool,
     },
     /// Check or migrate an existing Mainnet format-32 installation onto a new volume.
     Migrate {
@@ -256,139 +260,178 @@ enum PreflightFooter {
 }
 
 fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String {
-    let mut out = String::new();
     let ready = v["ready"] == true;
-    let verdict = if ready {
-        format!("✅ {}", style.ok_bold("Ready"))
+    let testnet = v["network"].as_str() == Some("testnet");
+    let badge = if ready {
+        Tone::Ok.badge(style, "Ready")
     } else {
-        format!("❌ {}", style.fail_bold("Not ready"))
+        Tone::Fail.badge(style, "Not ready")
     };
-    let _ = writeln!(out, "{} {verdict}", style.bold("Preflight check:"));
-    let _ = writeln!(out);
+    let title = if testnet {
+        "Preflight Check · Public Testnet"
+    } else {
+        "Preflight Check"
+    };
+    let mut panel = Panel::new(title, Some(badge), style).label_width(12);
+    panel.blank();
 
     let os = v["os"].as_str().unwrap_or("unknown");
     let arch = v["architecture"].as_str().unwrap_or("unknown");
     let os_ok = os == "linux";
     let arch_ok = SUPPORTED_ARCHITECTURES.contains(&arch);
-    let docker_label = style.bold("Docker");
     match (os_ok, arch_ok) {
         (true, true) => {
-            let _ = writeln!(out, "  ✅ {docker_label}     {os} ({arch})");
+            panel.row(Tone::Ok, "Docker", &format!("{os} ({arch})"));
         }
         (false, false) => {
-            let _ = writeln!(
-                out,
-                "  ❌ {docker_label}     {os} ({arch}) - {}",
-                style.fail("Docker must run Linux containers; unsupported CPU architecture")
+            panel.row_toned(
+                Tone::Fail,
+                "Docker",
+                &format!("{os} ({arch}) - Docker must run Linux containers; unsupported CPU architecture"),
+                Tone::Fail,
             );
         }
         (false, true) => {
-            let _ = writeln!(
-                out,
-                "  ❌ {docker_label}     {os} ({arch}) - {}",
-                style.fail("Docker must run Linux containers")
+            panel.row_toned(
+                Tone::Fail,
+                "Docker",
+                &format!("{os} ({arch}) - Docker must run Linux containers"),
+                Tone::Fail,
             );
         }
         (true, false) => {
-            let _ = writeln!(
-                out,
-                "  ❌ {docker_label}     {os} ({arch}) - {}",
-                style.fail(format!("Unsupported Docker CPU architecture: {arch}"))
+            panel.row_toned(
+                Tone::Fail,
+                "Docker",
+                &format!("{os} ({arch}) - Unsupported Docker CPU architecture: {arch}"),
+                Tone::Fail,
             );
         }
     }
 
-    let cpus_label = style.bold("CPUs");
-    let min_cpus = style.dim(format!("(min {MIN_CPUS})"));
+    let min_cpus = format!("(min {MIN_CPUS})");
     match v["cpus"].as_u64() {
         Some(cpus) if cpus >= MIN_CPUS => {
-            let _ = writeln!(out, "  ✅ {cpus_label}       {cpus} available {min_cpus}");
+            panel.row_with_meta(Tone::Ok, "CPUs", &format!("{cpus} available"), &min_cpus);
         }
         Some(cpus) => {
-            let _ = writeln!(
-                out,
-                "  ❌ {cpus_label}       {cpus} available {min_cpus} - {}",
-                style.fail(format!("Allocate at least {MIN_CPUS} CPUs to Docker"))
+            panel.row_toned(
+                Tone::Fail,
+                "CPUs",
+                &format!(
+                    "{cpus} available {min_cpus} - Allocate at least {MIN_CPUS} CPUs to Docker"
+                ),
+                Tone::Fail,
             );
         }
         None => {
-            let _ = writeln!(
-                out,
-                "  ❌ {cpus_label}       unknown {min_cpus} - {}",
-                style.fail(format!("Allocate at least {MIN_CPUS} CPUs to Docker"))
+            panel.row_toned(
+                Tone::Fail,
+                "CPUs",
+                &format!("unknown {min_cpus} - Allocate at least {MIN_CPUS} CPUs to Docker"),
+                Tone::Fail,
             );
         }
     }
 
-    let mem_label = style.bold("Memory");
-    let min_mem = style.dim(format!("(min {MIN_MEMORY_GIB} GiB)"));
+    let min_mem = format!("(min {MIN_MEMORY_GIB} GiB)");
     match v["memory_bytes"].as_u64() {
         Some(bytes) if bytes >= MIN_MEMORY_BYTES => {
-            let _ = writeln!(
-                out,
-                "  ✅ {mem_label}     {} GiB available {min_mem}",
-                gibibytes(bytes)
+            panel.row_with_meta(
+                Tone::Ok,
+                "Memory",
+                &format!("{} GiB available", gibibytes(bytes)),
+                &min_mem,
             );
         }
         Some(bytes) => {
-            let _ = writeln!(
-                out,
-                "  ❌ {mem_label}     {} GiB available {min_mem} - {}",
-                gibibytes(bytes),
-                style.fail(memory_fix(Host::current()))
+            panel.row_toned(
+                Tone::Fail,
+                "Memory",
+                &format!(
+                    "{} GiB available {min_mem} - {}",
+                    gibibytes(bytes),
+                    memory_fix(Host::current())
+                ),
+                Tone::Fail,
             );
         }
         None => {
-            let _ = writeln!(
-                out,
-                "  ❌ {mem_label}     unknown {min_mem} - {}",
-                style.fail(memory_fix(Host::current()))
+            panel.row_toned(
+                Tone::Fail,
+                "Memory",
+                &format!("unknown {min_mem} - {}", memory_fix(Host::current())),
+                Tone::Fail,
             );
         }
     }
 
-    let storage_label = style.bold("Storage");
     let minimum = v["minimum_disk_gib"]
         .as_u64()
         .unwrap_or(MIN_FREE_STORAGE_GIB);
-    let min_storage = style.dim(format!("(min {minimum} GiB)"));
+    let min_storage = format!("(min {minimum} GiB)");
+    let ssd_note = if testnet {
+        ""
+    } else {
+        "; 1 TB SSD recommended"
+    };
     match v["storage_free_bytes"].as_u64() {
         Some(free_bytes) => {
-            let summary = match v["storage_total_bytes"].as_u64() {
+            let meets = free_bytes >= minimum * 1024_u64.pow(3);
+            let tone = if meets { Tone::Ok } else { Tone::Fail };
+            match v["storage_total_bytes"].as_u64().filter(|t| *t > 0) {
                 Some(total_bytes) => {
-                    format!(
-                        "{} GiB free of {} GiB",
+                    let free_pct = permille(free_bytes, total_bytes);
+                    let summary = format!(
+                        "{} GiB free of {} GiB {min_storage}",
                         gibibytes(free_bytes),
                         gibibytes(total_bytes)
-                    )
+                    );
+                    let detail = if meets {
+                        summary
+                    } else {
+                        format!(
+                            "{summary} - Free up space on the Docker data volume (at least {minimum} GiB free required{ssd_note})"
+                        )
+                    };
+                    panel.bar_row(
+                        tone,
+                        "Storage",
+                        free_pct,
+                        &format!("{} free", tui::format_percent(free_pct)),
+                        Some(&detail),
+                    );
                 }
-                None => format!("{} GiB free", gibibytes(free_bytes)),
-            };
-            if free_bytes >= minimum * 1024_u64.pow(3) {
-                let _ = writeln!(out, "  ✅ {storage_label}    {summary} {min_storage}");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "  ❌ {storage_label}    {summary} {min_storage} - {}",
-                    style.fail(format!(
-                        "Free up space on the Docker data volume (at least {minimum} GiB free required; 1 TB SSD recommended)"
-                    ))
-                );
+                None => {
+                    let summary = format!("{} GiB free", gibibytes(free_bytes));
+                    if meets {
+                        panel.row_with_meta(Tone::Ok, "Storage", &summary, &min_storage);
+                    } else {
+                        panel.row_toned(
+                            Tone::Fail,
+                            "Storage",
+                            &format!(
+                                "{summary} {min_storage} - Free up space on the Docker data volume (at least {minimum} GiB free required{ssd_note})"
+                            ),
+                            Tone::Fail,
+                        );
+                    }
+                }
             }
         }
         None => {
-            let _ = writeln!(
-                out,
-                "  ℹ️  {storage_label}    {}",
-                style.dim(format!(
-                    "Checked on the data volume during setup (min {minimum} GiB free; 1 TB SSD recommended)"
-                ))
+            panel.row_toned(
+                Tone::Info,
+                "Storage",
+                &format!(
+                    "Checked on the data volume during setup (min {minimum} GiB free{ssd_note})"
+                ),
+                Tone::Muted,
             );
         }
     }
 
     if let Some(issues) = v["issues"].as_array() {
-        let issue_label = style.bold("Issue");
         for issue in issues.iter().filter_map(Value::as_str) {
             let covered = issue == "Docker must run Linux containers"
                 || issue.starts_with("Unsupported Docker CPU architecture:")
@@ -396,44 +439,47 @@ fn format_preflight(v: &Value, footer: PreflightFooter, style: Style) -> String 
                 || issue.starts_with("Allocate 16 GiB RAM to Docker")
                 || issue.starts_with("Free up space on the Docker data volume");
             if !covered {
-                let _ = writeln!(out, "  ❌ {issue_label}      {}", style.fail(issue));
+                panel.row_toned(Tone::Fail, "Issue", issue, Tone::Fail);
             }
         }
     }
 
     if let Some(warnings) = v["warnings"].as_array() {
-        let warning_label = style.bold("Warning");
         for warning in warnings.iter().filter_map(Value::as_str) {
-            let _ = writeln!(out, "  ⚠️  {warning_label}    {}", style.warn(warning));
+            panel.row_toned(Tone::Warn, "Warning", warning, Tone::Warn);
         }
     }
 
     if matches!(arch, "x86_64" | "amd64") {
-        let _ = writeln!(
-            out,
-            "  ℹ️  {}  {}",
-            style.bold("CPU flags"),
-            style.dim("BMI2 and ADX verified inside Docker during setup")
+        panel.row_toned(
+            Tone::Info,
+            "CPU flags",
+            "BMI2 and ADX verified inside Docker during setup",
+            Tone::Muted,
         );
     }
 
+    panel.blank();
+
+    let prefix = if testnet {
+        "zovereign --testnet"
+    } else {
+        "zovereign"
+    };
     if !ready {
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "Fix the failed checks above, then rerun {}.",
-            style.accent("'zovereign check'")
-        );
+        panel.footer(format!(
+            "  Fix the failed checks above, then rerun {}.",
+            style.accent(format!("'{prefix} check'"))
+        ));
     } else if footer == PreflightFooter::ShowNextStep {
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "{} run {} to install and start the node.",
+        panel.footer(format!(
+            "  {} run {} to install and start the node.",
             style.bold("Next:"),
-            style.accent("'zovereign up'")
-        );
+            style.accent(format!("'{prefix} up'"))
+        ));
     }
-    out
+
+    panel.render()
 }
 
 /// The machine running the CLI, for setup hints that differ by operating system.
@@ -468,14 +514,7 @@ fn print_preflight(v: &Value, cli: &Cli, footer: PreflightFooter) -> Result<()> 
         writeln!(output, "{v}")?;
     } else {
         let style = Style::for_stdout(cli.color);
-        let mut text = format_preflight(v, footer, style);
-        if cli.testnet {
-            text = format!(
-                "Public Testnet\n{}",
-                text.replace("'zovereign ", "'zovereign --testnet ")
-                    .replace("; 1 TB SSD recommended", "")
-            );
-        }
+        let text = format_preflight(v, footer, style);
         output.write_all(text.as_bytes())?;
     }
     Ok(())
@@ -571,22 +610,210 @@ fn style_object_value(key: &str, value: &Value, style: Style) -> String {
 }
 
 fn format_value(v: &Value, style: Style) -> String {
+    format_action_card("Result", v, style, None)
+}
+
+fn format_action_card(title: &str, v: &Value, style: Style, footer_note: Option<&str>) -> String {
     if v.get("runtime").is_some() {
         return progress::status(v, style, progress::ReadyHint::Show, style::Detail::Summary);
     }
-    let mut out = String::new();
-    if let Some(object) = v.as_object() {
-        for (key, value) in object {
-            if !value.is_null() {
-                let label = style.bold(key.replace('_', " "));
-                let rendered = style_object_value(key, value, style);
-                let _ = writeln!(out, "{label}: {rendered}");
-            }
-        }
+    let Some(object) = v.as_object() else {
+        return format!("{v}\n");
+    };
+    let badge = if object.get("stopped") == Some(&Value::Bool(true)) {
+        Some(Tone::Info.badge(style, "Stopped"))
+    } else if object.get("running") == Some(&Value::Bool(true))
+        || object.get("installed") == Some(&Value::Bool(true))
+        || object.get("adopted") == Some(&Value::Bool(true))
+        || object.get("restarted") == Some(&Value::Bool(true))
+        || object.get("ready") == Some(&Value::Bool(true))
+    {
+        Some(Tone::Ok.badge(style, "Done"))
+    } else if object.get("ready") == Some(&Value::Bool(false))
+        || object.get("can_migrate") == Some(&Value::Bool(false))
+    {
+        Some(Tone::Fail.badge(style, "Blocked"))
     } else {
-        let _ = writeln!(out, "{v}");
+        None
+    };
+
+    let mut panel = Panel::new(title, badge, style).label_width(16);
+    panel.blank();
+    for (key, value) in object {
+        if value.is_null() {
+            continue;
+        }
+        let label = key.replace('_', " ");
+        let rendered = style_object_value(key, value, style);
+        let tone = match value {
+            Value::Bool(true) => Tone::Ok,
+            Value::Bool(false)
+                if matches!(
+                    key.as_str(),
+                    "ready" | "healthy" | "compatible" | "can_migrate"
+                ) =>
+            {
+                Tone::Fail
+            }
+            _ => Tone::Info,
+        };
+        if rendered.contains('\x1b') {
+            let padded = format!("{label:<16}");
+            panel.line(format!(
+                "{}  {}  {rendered}",
+                tone.styled_icon(style),
+                style.bold(&padded),
+            ));
+        } else {
+            panel.row(tone, &label, &rendered);
+        }
     }
-    out
+    panel.blank();
+    if let Some(note) = footer_note {
+        panel.footer(format!("  {note}"));
+    }
+    panel.render()
+}
+
+fn rewrite_testnet(text: String, network: Network) -> String {
+    if network != Network::Testnet {
+        return text;
+    }
+    let updated = text
+        .replace("'zovereign ", "'zovereign --testnet ")
+        .replace("`zovereign ", "`zovereign --testnet ")
+        .replace("--testnet --testnet ", "--testnet ");
+    if updated.contains("Public Testnet") {
+        updated
+    } else {
+        format!("Public Testnet\n{updated}")
+    }
+}
+
+fn watch_status_live(cli: &Cli, m: &Manager, detach_context: &str) -> Result<i32> {
+    let _sigint = SigintGuard::install();
+    let interactive = io::stdout().is_terminal();
+    let style = Style::for_stdout(cli.color);
+    let mut screen = LiveScreen::new(if interactive {
+        ScreenMode::Interactive
+    } else {
+        ScreenMode::Stream
+    });
+    let started = Instant::now();
+    let poll_every = Duration::from_secs(2);
+    let frame_step = Duration::from_millis(120);
+    let mut tick = 0usize;
+    let mut hint = progress::ReadyHint::Show;
+    let footer_hint = if detach_context == "up" {
+        "Press Ctrl+C to detach (node continues running in Docker)"
+    } else {
+        "Press Ctrl+C to stop watching (node continues running in Docker)"
+    };
+
+    loop {
+        let status = m.status()?;
+        let poll_start = Instant::now();
+        loop {
+            let rendered = rewrite_testnet(
+                progress::status_live(
+                    &status,
+                    style,
+                    hint,
+                    cli.detail(),
+                    Some(progress::LiveMeta {
+                        tick,
+                        elapsed: started.elapsed(),
+                        footer_hint,
+                    }),
+                ),
+                cli.network(),
+            );
+            screen.draw(&rendered)?;
+            if progress::wallet_ready(&status) {
+                hint = progress::ReadyHint::AlreadyShown;
+            }
+            if tui::is_interrupted() {
+                let cmd = if cli.testnet {
+                    "zovereign --testnet"
+                } else {
+                    "zovereign"
+                };
+                let closing = if detach_context == "up" {
+                    format!(
+                        "{} Node continues running in Docker. Resume with {} or stop with {}.",
+                        style.ok_bold("Detached."),
+                        style.accent(format!("'{cmd} status --watch'")),
+                        style.accent(format!("'{cmd} stop'")),
+                    )
+                } else {
+                    format!(
+                        "{} Node continues running in Docker.",
+                        style.dim("Stopped watching.")
+                    )
+                };
+                screen.finish(Some(&closing))?;
+                return Ok(0);
+            }
+            if !interactive {
+                thread::sleep(Duration::from_secs(5));
+                break;
+            }
+            if poll_start.elapsed() >= poll_every {
+                break;
+            }
+            thread::sleep(frame_step);
+            tick = tick.wrapping_add(1);
+        }
+    }
+}
+
+fn watch_stats_live(cli: &Cli, m: &Manager) -> Result<i32> {
+    let _sigint = SigintGuard::install();
+    let interactive = io::stdout().is_terminal();
+    let style = Style::for_stdout(cli.color);
+    let mut screen = LiveScreen::new(if interactive {
+        ScreenMode::Interactive
+    } else {
+        ScreenMode::Stream
+    });
+    let started = Instant::now();
+    let poll_every = Duration::from_secs(3);
+    let frame_step = Duration::from_millis(120);
+    let mut tick = 0usize;
+    let footer_hint = "Press Ctrl+C to stop watching";
+
+    loop {
+        let stats = m.stats()?;
+        let poll_start = Instant::now();
+        loop {
+            let rendered = rewrite_testnet(
+                report::stats_live(
+                    &stats,
+                    style,
+                    Some(progress::LiveMeta {
+                        tick,
+                        elapsed: started.elapsed(),
+                        footer_hint,
+                    }),
+                ),
+                cli.network(),
+            );
+            screen.draw(&rendered)?;
+            if tui::is_interrupted() {
+                screen.finish(Some(&style.dim("Stopped watching.")))?;
+                return Ok(0);
+            }
+            if !interactive {
+                thread::sleep(poll_every);
+                break;
+            }
+            if poll_start.elapsed() >= poll_every {
+                break;
+            }
+            thread::sleep(frame_step);
+            tick = tick.wrapping_add(1);
+        }
+    }
 }
 
 fn print_value(v: &Value, cli: &Cli) -> Result<()> {
@@ -598,15 +825,7 @@ fn print_report(v: &Value, cli: &Cli, render: impl FnOnce(Style) -> String) -> R
     if cli.json {
         writeln!(output, "{v}")?;
     } else {
-        let mut text = render(Style::for_stdout(cli.color));
-        if cli.testnet {
-            text = format!(
-                "Public Testnet\n{}",
-                text.replace("'zovereign ", "'zovereign --testnet ")
-                    .replace("`zovereign ", "`zovereign --testnet ")
-                    .replace("--testnet --testnet ", "--testnet ")
-            );
-        }
+        let text = rewrite_testnet(render(Style::for_stdout(cli.color)), cli.network());
         output.write_all(text.as_bytes())?;
     }
     Ok(())
@@ -749,6 +968,7 @@ fn run(cli: &Cli) -> Result<i32> {
                         volume: DEFAULT_VOLUME.into(),
                         grpc_port: DEFAULT_GRPC_PORT,
                         p2p_port: DEFAULT_P2P_PORT,
+                        detach: false,
                     }
                 }
             }
@@ -915,6 +1135,7 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
             volume,
             grpc_port,
             p2p_port,
+            detach,
         } => {
             let container = if cli.testnet && container == DEFAULT_CONTAINER {
                 "zovereign-testnet"
@@ -939,7 +1160,7 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
             if m.store().load()?.is_some() {
                 bail!("Installation already configured; use start or status");
             }
-            if m.docker().inspect("container", container)?.is_some() {
+            let result = if m.docker().inspect("container", container)?.is_some() {
                 confirm(
                     "An existing container was found. Adopt it with its data and settings?",
                     cli,
@@ -961,6 +1182,14 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
                     },
                     cli,
                 )?;
+                if !cli.json {
+                    let style = Style::for_stderr(cli.color);
+                    eprintln!(
+                        "{} Preparing image and starting container {}...",
+                        style.accent("▸"),
+                        style.bold(container)
+                    );
+                }
                 m.setup(
                     image,
                     if *local_image {
@@ -973,7 +1202,22 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
                     grpc,
                     p2p,
                 )?
+            };
+            if !cli.json && !*detach && io::stdout().is_terminal() {
+                return watch_status_live(cli, m, "up");
             }
+            if !cli.json && *detach {
+                print_report(&result, cli, |style| {
+                    format_action_card(
+                        "Started (Detached)",
+                        &result,
+                        style,
+                        Some("Running in detached mode. Follow progress with `zovereign status --watch`."),
+                    )
+                })?;
+                return Ok(0);
+            }
+            result
         }
         Commands::Adopt { container } => {
             let container = if cli.testnet && container == DEFAULT_CONTAINER {
@@ -993,17 +1237,14 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
         Commands::Start => m.start()?,
         Commands::Stop => m.stop()?,
         Commands::Status { watch } => {
-            let mut hint = progress::ReadyHint::Show;
+            if *watch && !cli.json {
+                return watch_status_live(cli, m, "status");
+            }
             loop {
                 let v = m.status()?;
                 print_report(&v, cli, |style| {
-                    progress::status(&v, style, hint, cli.detail())
+                    progress::status(&v, style, progress::ReadyHint::Show, cli.detail())
                 })?;
-                hint = if progress::wallet_ready(&v) {
-                    progress::ReadyHint::AlreadyShown
-                } else {
-                    progress::ReadyHint::Show
-                };
                 if !watch {
                     return Ok(0);
                 }
@@ -1016,20 +1257,23 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
                 let status = (v["ready"] == false && v["reason"].is_null())
                     .then(|| m.status().ok())
                     .flatten();
-                let mut text = report::health(&v, status.as_ref(), style, cli.detail());
-                progress::network(&mut text, &v["readiness"], progress::Scope::Full);
-                text
+                report::health(&v, status.as_ref(), style, cli.detail())
             })?;
             return Ok(if v["ready"] == true { 0 } else { 1 });
         }
-        Commands::Stats { watch } => loop {
-            let stats = m.stats()?;
-            print_report(&stats, cli, |style| report::stats(&stats, style))?;
-            if !watch {
-                return Ok(0);
+        Commands::Stats { watch } => {
+            if *watch && !cli.json {
+                return watch_stats_live(cli, m);
             }
-            thread::sleep(Duration::from_secs(3));
-        },
+            loop {
+                let stats = m.stats()?;
+                print_report(&stats, cli, |style| report::stats(&stats, style))?;
+                if !watch {
+                    return Ok(0);
+                }
+                thread::sleep(Duration::from_secs(3));
+            }
+        }
         Commands::Logs { follow, tail } => {
             m.logs(
                 if *follow {
@@ -1045,10 +1289,7 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
         Commands::Doctor => {
             let diagnosis = m.diagnose()?;
             print_report(&diagnosis.summary(), cli, |style| {
-                let mut text =
-                    report::doctor(&diagnosis, style, cli.detail(), &doctor_command(cli));
-                progress::network(&mut text, &diagnosis.readiness, progress::Scope::Full);
-                text
+                report::doctor(&diagnosis, style, cli.detail(), &doctor_command(cli))
             })?;
             return Ok(0);
         }
@@ -1185,6 +1426,12 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
     print_report(&v, cli, |style| match command {
         Commands::Connect(_) => report::connect(&v, style),
         Commands::Update { .. } => report::update(&v, style),
+        Commands::Start => format_action_card("Start", &v, style, None),
+        Commands::Stop => format_action_card("Stop", &v, style, None),
+        Commands::Adopt { .. } => format_action_card("Adopt", &v, style, None),
+        Commands::Repair { .. } => format_action_card("Repair", &v, style, None),
+        Commands::Startup { .. } => format_action_card("Startup", &v, style, None),
+        Commands::Setup { .. } => format_action_card("Setup", &v, style, None),
         _ => format_value(&v, style),
     })?;
     Ok(0)
@@ -1319,9 +1566,9 @@ fn main() {
 mod tests {
     use super::{
         edit_distance_at_most_one, format_preflight, format_value, memory_fix, parse_cli_from,
-        progress, Commands, Host, PreflightFooter, Style,
+        progress, Cli, Commands, Host, PreflightFooter, Style,
     };
-    use clap::error::ErrorKind;
+    use clap::{error::ErrorKind, Parser};
     use serde_json::json;
 
     #[test]
@@ -1341,20 +1588,19 @@ mod tests {
         });
 
         let rendered = format_preflight(&report, PreflightFooter::ShowNextStep, Style::Plain);
-        assert_eq!(
-            rendered,
-            "\
-Preflight check: ✅ Ready
-
-  ✅ Docker     linux (x86_64)
-  ✅ CPUs       12 available (min 4)
-  ✅ Memory     31.24 GiB available (min 15 GiB)
-  ✅ Storage    862.00 GiB free of 922.00 GiB (min 700 GiB)
-  ℹ️  CPU flags  BMI2 and ADX verified inside Docker during setup
-
-Next: run 'zovereign up' to install and start the node.
-"
+        assert!(rendered.contains("◆ Zovereign · Preflight Check"));
+        assert!(rendered.contains("✓ Ready"));
+        assert!(rendered.contains("✓  Docker        linux (x86_64)"));
+        assert!(rendered.contains("✓  CPUs          12 available"));
+        assert!(rendered.contains("(min 4)"));
+        assert!(rendered.contains("✓  Memory        31.24 GiB available"));
+        assert!(rendered.contains("(min 15 GiB)"));
+        assert!(rendered.contains("✓  Storage"));
+        assert!(rendered.contains("862.00 GiB free of 922.00 GiB (min 700 GiB)"));
+        assert!(
+            rendered.contains("•  CPU flags     BMI2 and ADX verified inside Docker during setup")
         );
+        assert!(rendered.contains("Next: run 'zovereign up' to install and start the node."));
     }
 
     #[test]
@@ -1374,17 +1620,14 @@ Next: run 'zovereign up' to install and start the node.
         });
 
         let rendered = format_preflight(&report, PreflightFooter::OmitNextStep, Style::Plain);
-        assert_eq!(
-            rendered,
-            "\
-Preflight check: ✅ Ready
-
-  ✅ Docker     linux (aarch64)
-  ✅ CPUs       4 available (min 4)
-  ✅ Memory     16.00 GiB available (min 15 GiB)
-  ℹ️  Storage    Checked on the data volume during setup (min 700 GiB free; 1 TB SSD recommended)
-"
-        );
+        assert!(rendered.contains("✓ Ready"));
+        assert!(rendered.contains("✓  Docker        linux (aarch64)"));
+        assert!(rendered.contains("✓  CPUs          4 available"));
+        assert!(rendered.contains("✓  Memory        16.00 GiB available"));
+        assert!(rendered.contains("•  Storage"));
+        assert!(rendered.contains("Checked on the data volume during setup"));
+        assert!(!rendered.contains("CPU flags"));
+        assert!(!rendered.contains("Next: run 'zovereign up'"));
     }
 
     #[test]
@@ -1425,23 +1668,19 @@ Preflight check: ✅ Ready
         });
 
         let rendered = format_preflight(&report, PreflightFooter::ShowNextStep, Style::Plain);
-        assert!(rendered.starts_with("Preflight check: ❌ Not ready\n\n"));
-        assert!(rendered.contains("  ❌ Docker     windows (riscv64) - Docker must run Linux containers; unsupported CPU architecture\n"));
-        assert!(rendered.contains(
-            "  ❌ CPUs       2 available (min 4) - Allocate at least 4 CPUs to Docker\n"
-        ));
-        assert!(rendered.contains(&format!(
-            "  ❌ Memory     8.00 GiB available (min 15 GiB) - {}\n",
-            memory_fix(Host::current())
-        )));
-        assert!(rendered.contains("  ❌ Storage    420.00 GiB free of 500.00 GiB (min 700 GiB) - Free up space on the Docker data volume (at least 700 GiB free required; 1 TB SSD recommended)\n"));
-        assert!(rendered.contains("  ❌ Issue      Custom extra issue\n"));
-        assert!(rendered.contains(
-            "  ⚠️  Warning    The vfs storage driver can use substantial extra disk space\n"
-        ));
-        assert!(
-            rendered.ends_with("\nFix the failed checks above, then rerun 'zovereign check'.\n")
-        );
+        assert!(rendered.contains("✗ Not ready"));
+        assert!(rendered.contains("✗  Docker"));
+        assert!(rendered.contains("windows (riscv64)"));
+        assert!(rendered.contains("✗  CPUs"));
+        assert!(rendered.contains("2 available (min 4)"));
+        assert!(rendered.contains("✗  Memory"));
+        assert!(rendered.contains("8.00 GiB available"));
+        assert!(rendered.contains("✗  Storage"));
+        assert!(rendered.contains("420.00 GiB free of 500.00 GiB"));
+        assert!(rendered.contains("✗  Issue         Custom extra issue"));
+        assert!(rendered.contains("▲  Warning"));
+        assert!(rendered.contains("The vfs storage driver"));
+        assert!(rendered.contains("Fix the failed checks above, then rerun 'zovereign check'."));
         assert!(!rendered.contains("engine id"));
         assert!(!rendered.contains("issues: []"));
     }
@@ -1462,12 +1701,10 @@ Preflight check: ✅ Ready
 
         let colored_ready =
             format_preflight(&ready_report, PreflightFooter::ShowNextStep, Style::Ansi);
-        assert!(colored_ready.contains("\x1b[1mPreflight check:\x1b[0m ✅ \x1b[1;32mReady\x1b[0m"));
-        assert!(colored_ready.contains("  ✅ \x1b[1mDocker\x1b[0m"));
-        assert!(
-            colored_ready.contains("  ✅ \x1b[1mStorage\x1b[0m    862.00 GiB free of 922.00 GiB")
-        );
-        assert!(colored_ready.contains("  ℹ️  \x1b[1mCPU flags\x1b[0m"));
+        assert!(colored_ready.contains("\x1b[1;32mReady\x1b[0m"));
+        assert!(colored_ready.contains("\x1b[1mDocker      \x1b[0m"));
+        assert!(colored_ready.contains("862.00 GiB free of 922.00 GiB"));
+        assert!(colored_ready.contains("\x1b[1mCPU flags   \x1b[0m"));
         assert!(colored_ready.contains("\x1b[1;36m'zovereign up'\x1b[0m"));
 
         let failing_report = json!({
@@ -1486,10 +1723,10 @@ Preflight check: ✅ Ready
 
         let colored_fail =
             format_preflight(&failing_report, PreflightFooter::ShowNextStep, Style::Ansi);
-        assert!(colored_fail.contains("❌ \x1b[1;31mNot ready\x1b[0m"));
-        assert!(colored_fail.contains("  ❌ \x1b[1mCPUs\x1b[0m"));
-        assert!(colored_fail.contains("  ❌ \x1b[1mStorage\x1b[0m    100.00 GiB free"));
-        assert!(colored_fail.contains("  ⚠️  \x1b[1mWarning\x1b[0m"));
+        assert!(colored_fail.contains("\x1b[1;31mNot ready\x1b[0m"));
+        assert!(colored_fail.contains("\x1b[1mCPUs        \x1b[0m"));
+        assert!(colored_fail.contains("100.00 GiB free"));
+        assert!(colored_fail.contains("\x1b[1mWarning     \x1b[0m"));
         assert!(colored_fail.contains("\x1b[1;36m'zovereign check'\x1b[0m"));
     }
 
@@ -1510,15 +1747,12 @@ Preflight check: ✅ Ready
             progress::ReadyHint::Show,
             super::style::Detail::Summary,
         );
-        assert_eq!(
-            plain_status,
-            "\
-Zovereign: Ready (running)
-Zakura: 3634648 of about 3634650 blocks (2 behind)
-Health: healthy; container: zovereign
-Ready. Run `zovereign connect` to connect your wallet.
-"
-        );
+        assert!(plain_status.contains("✓ Ready"));
+        assert!(plain_status.contains("3634648 of about 3634650 blocks (2 behind)"));
+        assert!(plain_status.contains("zovereign (running)"));
+        assert!(plain_status.contains("Health: healthy"));
+        assert!(plain_status.contains("Ready. Run `zovereign connect` to connect your wallet."));
+
         let repeated = progress::status(
             &status,
             Style::Plain,
@@ -1532,15 +1766,34 @@ Ready. Run `zovereign connect` to connect your wallet.
             progress::ReadyHint::Show,
             super::style::Detail::Summary,
         );
-        assert!(colored_status
-            .contains("\x1b[1mZovereign:\x1b[0m \x1b[1;32mReady\x1b[0m (\x1b[32mrunning\x1b[0m)"));
-        assert!(colored_status.contains("\x1b[1mHealth\x1b[0m: \x1b[1;32mhealthy\x1b[0m"));
+        assert!(colored_status.contains("\x1b[1;32mReady\x1b[0m"));
+        assert!(colored_status.contains("\x1b[32mrunning\x1b[0m"));
+        assert!(colored_status.contains("\x1b[1;32mhealthy\x1b[0m"));
 
         let health = json!({"ready": true, "available": false, "status": "ok"});
         let colored_health = format_value(&health, Style::Ansi);
-        assert!(colored_health.contains("\x1b[1mready\x1b[0m: \x1b[1;32mtrue\x1b[0m"));
-        assert!(colored_health.contains("\x1b[1mavailable\x1b[0m: \x1b[2mfalse\x1b[0m"));
-        assert!(colored_health.contains("\x1b[1mstatus\x1b[0m: \x1b[1;32mok\x1b[0m"));
+        assert!(colored_health.contains("\x1b[1;32mtrue\x1b[0m"));
+        assert!(colored_health.contains("\x1b[2mfalse\x1b[0m"));
+        assert!(colored_health.contains("\x1b[1;32mok\x1b[0m"));
+    }
+
+    #[test]
+    fn up_supports_short_and_long_detach_flags() {
+        let detached = Cli::parse_from(["zovereign", "up", "-d"]);
+        assert!(matches!(
+            detached.command,
+            Some(Commands::Setup { detach: true, .. })
+        ));
+        let detached_long = Cli::parse_from(["zovereign", "setup", "--detach"]);
+        assert!(matches!(
+            detached_long.command,
+            Some(Commands::Setup { detach: true, .. })
+        ));
+        let foreground = Cli::parse_from(["zovereign", "up"]);
+        assert!(matches!(
+            foreground.command,
+            Some(Commands::Setup { detach: false, .. })
+        ));
     }
 
     #[test]

@@ -334,7 +334,7 @@ class Workflows(unittest.TestCase):
         off = json.loads(self.cli('connect', '--device', 'server', '--remove').stdout)
         self.assertFalse(off['enabled'])
         shown = self.human('connect', '--device', 'server', '--remove').stdout
-        self.assertIn('Wallet server:', shown)
+        self.assertIn('Wallet Server', shown)
         self.assertIn('Off', shown)
         self.assertFalse(any(c[0] in ('stop', 'create') for c in self.state()['calls']))
         report = json.loads(self.cli('connect', '--device', 'server', '--port', port, '--yes').stdout)
@@ -543,8 +543,8 @@ class Workflows(unittest.TestCase):
                             'storage': {'used_bytes': 400 * gib, 'free_bytes': 488 * gib, 'total_bytes': 900 * gib}}
         self.save(state)
         home = self.human().stdout
-        for expected in ['Zovereign: ✅ Ready', 'Zakura           500 of about 501 blocks',
-                         'Disk             400 GiB used, 488 GiB free of 900 GiB',
+        for expected in ['✓ Ready', '500 of about 501 blocks',
+                         '400 GiB used, 488 GiB free of 900 GiB',
                          'Wallet endpoint  127.0.0.1:9067', 'Update           Not checked yet',
                          'Next: Run `zovereign connect`']:
             self.assertIn(expected, home)
@@ -570,7 +570,7 @@ class Workflows(unittest.TestCase):
         self.assertIn('zovereign health', json.loads(self.cli().stdout)['overview']['next'])
         self.cli('stop')
         home = self.human().stdout
-        self.assertIn('Zovereign: ℹ️ Stopped', home)
+        self.assertIn('• Stopped', home)
         self.assertIn('Next: Run `zovereign start`', home)
 
     def test_daily_human_reports(self):
@@ -578,7 +578,7 @@ class Workflows(unittest.TestCase):
         self.assertIn('no problems found', self.human('doctor').stdout)
         self.assertIn('2MB / 3MB', self.human('stats').stdout)
         output = self.human('connect').stdout
-        self.assertEqual(output.splitlines()[0], 'Wallet endpoint: http://127.0.0.1:9067')
+        self.assertIn('Wallet endpoint  http://127.0.0.1:9067', output)
         self.assertIn('Unverified', output)
         self.assertIn('zovereign connect --test http://127.0.0.1:9067', output)
         check = ['update', '--local-image', '--image', 'candidate']
@@ -602,7 +602,7 @@ class Workflows(unittest.TestCase):
                 self.save(state)
                 output = self.human('connect').stdout
                 if endpoint:
-                    self.assertEqual(output.splitlines()[0], 'Wallet endpoint: ' + endpoint)
+                    self.assertIn('Wallet endpoint  ' + endpoint, output)
                 else:
                     self.assertNotIn('http://', output)
                     for host in hosts:
@@ -626,22 +626,23 @@ class Workflows(unittest.TestCase):
         self.assertNotIn('zovereign status --watch', self.human('health', ok=False).stdout)
 
     def test_checklists_show_observations_and_copyable_recovery(self):
-        self.assertIn('✅ Wallet endpoint', self.human('health').stdout)
-        self.assertIn('✅ Data volume', self.human('doctor').stdout)
-        self.assertIn('✅ Compatibility', self.human('update','--check','--local-image','--image','candidate').stdout)
+        self.assertIn('✓  Wallet endpoint', self.human('health').stdout)
+        self.assertIn('✓  Data volume', self.human('doctor').stdout)
+        self.assertIn('✓  Compatibility', self.human('update','--check','--local-image','--image','candidate').stdout)
         state = self.state()
         state.update(volume_free_bytes=2*1024**3, log_stderr='ztreamerd: MDB_PAGE_NOTFOUND')
         state['containers']['original']['HostConfig']['Memory'] = 1024**3
         state['containers']['original']['State'].update(OOMKilled=True, Error='port is already allocated', Health={'Status':'unhealthy'})
         self.save(state)
         report = self.human('doctor').stdout
-        for evidence in ['❌ Memory', '.HostConfig.Memory', 'zovereign check', '❌ Data volume',
+        collapsed = ' '.join(report.replace('│', ' ').split())
+        for evidence in ['✗ Memory', '.HostConfig.Memory', 'zovereign check', '✗ Data volume',
                          'docker --context fake-vm exec zovereign df -h /data', '2.00 GiB free',
-                         '❌ Wallet index', 'zovereign repair --action rebuild-index', '❌ Wallet health',
+                         '✗ Wallet index', 'zovereign repair --action rebuild-index', '✗ Wallet health',
                          'zovereign health --verbose', 'docker --context fake-vm ps --format',
                          'docker --context fake-vm update --memory', 'ZOVEREIGN_CONFIG_DIR=']:
-            self.assertIn(evidence, report)
-        self.assertNotIn('repair --action restart', report)
+            self.assertIn(evidence, collapsed)
+        self.assertNotIn('repair --action restart', collapsed)
         state.update(log_stderr='Zakura RocksDB CORRUPTION', volume_free_bytes=800*1024**3)
         state['containers']['original']['State'].update(OOMKilled=False, Error='')
         self.save(state)
@@ -652,7 +653,7 @@ class Workflows(unittest.TestCase):
         self.cli('stop')
         stopped = self.human('doctor').stdout
         self.assertIn('No live check while stopped', stopped)
-        self.assertNotIn('✅ Data volume', stopped)
+        self.assertNotIn('✓  Data volume', stopped)
         self.assertNotIn('repair --action restart', stopped)
 
     def test_health_distinguishes_sync_and_probe_failure(self):
@@ -965,7 +966,7 @@ class Workflows(unittest.TestCase):
 
         human = self.human('--testnet', 'check').stdout
         self.assertIn('Public Testnet', human)
-        self.assertIn('ℹ️  Storage    Checked on the data volume during setup (min 60 GiB free)\n', human)
+        self.assertIn('•  Storage       Checked on the data volume during setup (min 60 GiB free)', human)
         self.assertNotIn('Warning', human)
         self.assertNotIn('1 TB SSD', human)
 
@@ -985,12 +986,15 @@ class Workflows(unittest.TestCase):
             env=self.env, text=True, capture_output=True,
         )
         self.assertEqual(human.returncode, 0, human.stdout + human.stderr)
-        self.assertIn('Preflight check: ✅ Ready', human.stdout)
-        self.assertIn('✅ Docker     linux (x86_64)', human.stdout)
-        self.assertIn('✅ CPUs       12 available (min 4)', human.stdout)
-        self.assertIn('✅ Memory     31.24 GiB available (min 15 GiB)', human.stdout)
-        self.assertIn('ℹ️  Storage', human.stdout)
-        self.assertIn('ℹ️  CPU flags', human.stdout)
+        self.assertIn('Preflight Check', human.stdout)
+        self.assertIn('✓ Ready', human.stdout)
+        self.assertIn('✓  Docker        linux (x86_64)', human.stdout)
+        self.assertIn('✓  CPUs          12 available', human.stdout)
+        self.assertIn('(min 4)', human.stdout)
+        self.assertIn('✓  Memory        31.24 GiB available', human.stdout)
+        self.assertIn('(min 15 GiB)', human.stdout)
+        self.assertIn('•  Storage', human.stdout)
+        self.assertIn('•  CPU flags', human.stdout)
         self.assertIn("Next: run 'zovereign up'", human.stdout)
         self.assertNotIn('engine id', human.stdout)
         self.assertNotIn('issues: []', human.stdout)
@@ -1005,10 +1009,10 @@ class Workflows(unittest.TestCase):
             env=self.env, text=True, capture_output=True,
         )
         self.assertEqual(failing.returncode, 1, failing.stdout + failing.stderr)
-        self.assertIn('Preflight check: ❌ Not ready', failing.stdout)
-        self.assertIn('❌ CPUs       2 available (min 4)', failing.stdout)
-        self.assertIn('❌ Memory     8.00 GiB available (min 15 GiB)', failing.stdout)
-        self.assertIn('⚠️  Warning    The vfs storage driver', failing.stdout)
+        self.assertIn('✗ Not ready', failing.stdout)
+        self.assertIn('✗  CPUs          2 available (min 4)', failing.stdout)
+        self.assertIn('✗  Memory        8.00 GiB available (min 15 GiB)', failing.stdout)
+        self.assertIn('▲  Warning       The vfs storage driver', failing.stdout)
         self.assertIn("Fix the failed checks above, then rerun 'zovereign check'.", failing.stdout)
 
         state = self.state()
@@ -1020,7 +1024,7 @@ class Workflows(unittest.TestCase):
             env=self.env, text=True, capture_output=True,
         )
         self.assertEqual(setup_run.returncode, 0, setup_run.stdout + setup_run.stderr)
-        self.assertIn('Preflight check: ✅ Ready', setup_run.stdout)
+        self.assertIn('✓ Ready', setup_run.stdout)
         self.assertNotIn("Next: run 'zovereign up'", setup_run.stdout)
 
     def test_first_sync_stages_and_wallet_readiness(self):
@@ -1072,8 +1076,8 @@ class Workflows(unittest.TestCase):
             [str(BINARY), '--config-dir', str(self.root / 'config'), 'check'],
             env=self.env, text=True, capture_output=True,
         )
-        expected_icon = '✅' if meets_storage else '❌'
-        self.assertIn(f'{expected_icon} Storage', human_run.stdout)
+        expected_icon = '✓' if meets_storage else '✗'
+        self.assertIn(f'{expected_icon}  Storage', human_run.stdout)
         self.assertIn('GiB free of ', human_run.stdout)
 
         # Docker Desktop VMs and remote SSH engines must not measure the local host disk.
@@ -1113,9 +1117,9 @@ class Workflows(unittest.TestCase):
             env=base_env, text=True, capture_output=True,
         )
         self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
-        self.assertIn('✅ \x1b[1;32mReady\x1b[0m', forced.stdout)
-        self.assertIn('✅ \x1b[1mDocker\x1b[0m', forced.stdout)
-        self.assertIn('ℹ️  \x1b[1mStorage\x1b[0m', forced.stdout)
+        self.assertIn('\x1b[1;32mReady\x1b[0m', forced.stdout)
+        self.assertIn('\x1b[1mDocker      \x1b[0m', forced.stdout)
+        self.assertIn('\x1b[1mStorage     \x1b[0m', forced.stdout)
 
         env_forced = subprocess.run(
             [str(BINARY), '--config-dir', str(self.root / 'config'), 'check'],
@@ -1170,5 +1174,71 @@ class Workflows(unittest.TestCase):
         unknown = subprocess.run([str(BINARY), 'xyz'], env=self.env, text=True, capture_output=True)
         self.assertEqual(unknown.returncode, 2, unknown.stdout + unknown.stderr)
         self.assertNotIn('similar subcommand', unknown.stderr)
+
+    def test_up_detach_returns_immediately_and_foreground_pty_detaches_cleanly(self):
+        self.fresh_setup()
+        detached = self.human('up', '-d', '--local-image', '--image', 'candidate', '--yes')
+        self.assertIn('Started (Detached)', detached.stdout)
+        self.assertIn('Running in detached mode', detached.stdout)
+        self.assertTrue(self.state()['containers']['replacement']['State']['Running'])
+
+        if os.name != 'posix':
+            return
+        import pty
+        import select
+        import signal
+        import time
+
+        self.fresh_setup()
+        state = self.state()
+        state['runtime'] = {
+            'phase': 'downloading',
+            'completed_bytes': 150 * 1024**3,
+            'total_bytes': 300 * 1024**3,
+            'bytes_per_second': 48 * 1024**2,
+            'eta_seconds': 3200,
+        }
+        self.save(state)
+
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            [str(BINARY), '--config-dir', str(self.root / 'config'),
+             'up', '--local-image', '--image', 'candidate', '--yes'],
+            env=self.env, stdin=slave, stdout=slave, stderr=slave,
+            close_fds=True, start_new_session=True,
+        )
+        os.close(slave)
+        output = b''
+        sent_ctrl_c = False
+        deadline = time.time() + 10
+        try:
+            while time.time() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.2)
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output += chunk
+                    if not sent_ctrl_c and b'Press Ctrl+C to detach' in output:
+                        proc.send_signal(signal.SIGINT)
+                        sent_ctrl_c = True
+                if proc.poll() is not None:
+                    break
+            proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+        text = output.decode('utf-8', errors='replace')
+        self.assertTrue(sent_ctrl_c, text)
+        self.assertEqual(proc.returncode, 0, text)
+        self.assertIn('50.0%', text)
+        self.assertIn('Detached.', text)
+        self.assertIn('\x1b[?25h', text)
+        self.assertTrue(self.state()['containers']['replacement']['State']['Running'])
 
 if __name__=='__main__':unittest.main()
