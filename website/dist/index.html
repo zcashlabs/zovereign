@@ -54,9 +54,9 @@
         <a class="btn btn-ghost" href="#inside">How it works</a>
       </div>
       <dl class="spec-plate" aria-label="Bundled versions and architectures">
-        <div><dt>Node</dt><dd>Zakura 1.9.0</dd></div>
-        <div><dt>Mode</dt><dd>Archive · DB 32</dd></div>
-        <div><dt>Wallet server</dt><dd>ztreamer v0.2.0</dd></div>
+        <div><dt>Node</dt><dd>Zakura 1.10.0</dd></div>
+        <div><dt>Mode</dt><dd>Archive · DB 35</dd></div>
+        <div><dt>Wallet server</dt><dd>ztreamer v0.4.4</dd></div>
         <div><dt>Architectures</dt><dd>amd64 / arm64</dd></div>
       </dl>
     </div>
@@ -117,12 +117,12 @@
 zovereign up
 zovereign status --watch</code></pre>
         </div>
-        <p>When the status shows <code>ready</code>, press Ctrl+C and run <code>zovereign health</code>.</p>
+        <p>When the status shows <code>Ready</code>, press Ctrl+C and run <code>zovereign health</code>.</p>
         <p class="docs-cta"><a class="btn btn-gold" href="https://github.com/zcashlabs/zovereign/blob/main/README.md#run-a-node-and-local-wallet">Open the node setup guide <span aria-hidden="true">→</span></a></p>
       </div>
       <div class="panel" id="panel-wallet" role="tabpanel" aria-labelledby="tab-wallet">
         <h3 class="panel-h">Use your wallet</h3>
-        <p>When <code>zovereign health</code> reports <code>ready: true</code>, print your node’s wallet address and enter it in your wallet’s custom server settings. Any Zcash wallet that accepts a custom server works. For a wallet server such as zipherd, use <code>--device server</code> instead.</p>
+        <p>When <code>zovereign health</code> reports <code>Ready</code>, print your node’s wallet address and enter it in your wallet’s custom server settings. Any Zcash wallet that accepts a custom server works. For a wallet server such as zipherd, use <code>--device server</code> instead.</p>
         <div class="code">
           <div class="code-bar"><span class="code-name">wallet</span><button class="copy" type="button" data-copy="cmd-wallet" hidden><span class="copy-label">Copy</span></button></div>
 <pre id="cmd-wallet"><code>zovereign connect --device local</code></pre>
@@ -185,7 +185,7 @@ zovereign status --watch</code></pre>
         <li class="ok"><b>macOS</b> — Docker Desktop on Intel and Apple Silicon Macs. Apple Silicon uses the native ARM64 image.</li>
         <li class="ok"><b>Windows</b> — Docker Desktop with WSL 2 and Linux containers.</li>
       </ul>
-      <p class="compat-note">Give Docker the resources listed above. Both architectures are tested in CI; full mainnet acceptance has been verified on Linux AMD64 (3 December 2026). ARM64 and Docker Desktop full setup is still pending.</p>
+      <p class="compat-note">Give Docker the resources listed above. Both architectures are tested in CI; Mainnet NU8 (Zakura 1.10.0 + ztreamer v0.4.4) and private TLS were verified on Linux AMD64 on 18 December 2026 (timed benchmark above is from 3 December 2026). ARM64 and Docker Desktop full setup is still pending.</p>
     </div>
   </div>
 </section>
@@ -220,8 +220,8 @@ zovereign status --watch</code></pre>
 
           <g class="bp-part" data-part="zakura">
             <rect x="228" y="150" width="244" height="190" rx="8" class="bp-box"/>
-            <text x="250" y="182" class="bp-t">Zakura 1.9.0</text>
-            <text x="250" y="204" class="bp-s">mainnet · archive · DB 32</text>
+            <text x="250" y="182" class="bp-t">Zakura 1.10.0</text>
+            <text x="250" y="204" class="bp-s">mainnet · archive · DB 35</text>
             <g class="bp-chain"><rect x="250" y="240" width="34" height="34" rx="3"/><rect x="298" y="240" width="34" height="34" rx="3"/><rect x="346" y="240" width="34" height="34" rx="3"/><rect x="394" y="240" width="34" height="34" rx="3" class="hot"/><path d="M284 257h14M332 257h14M380 257h14"/></g>
             <text x="250" y="312" class="bp-s">restored + live blocks</text>
             <circle cx="228" cy="150" r="14" class="bp-num"/><text x="228" y="155" class="bp-numt">2</text>
@@ -236,7 +236,7 @@ zovereign status --watch</code></pre>
 
           <g class="bp-part" data-part="ztreamer">
             <rect x="524" y="150" width="208" height="190" rx="8" class="bp-box"/>
-            <text x="546" y="182" class="bp-t">ztreamer v0.2.0</text>
+            <text x="546" y="182" class="bp-t">ztreamer v0.4.4</text>
             <text x="546" y="204" class="bp-s">compact-block index</text>
             <g class="bp-cards"><rect x="546" y="226" width="44" height="28" rx="3"/><rect x="598" y="226" width="44" height="28" rx="3"/><rect x="650" y="226" width="44" height="28" rx="3"/><rect x="546" y="262" width="44" height="28" rx="3"/><rect x="598" y="262" width="44" height="28" rx="3"/><rect x="650" y="262" width="44" height="28" rx="3" class="hot"/></g>
             <text x="546" y="320" class="bp-s">health: real GetBlock</text>
@@ -279,7 +279,7 @@ zovereign status --watch</code></pre>
       <ol class="legend" aria-label="Parts of the container">
         <li data-part="sup"><span class="lg-n">1</span><div><h3>Supervisor</h3><p>Tini handles PID 1 while a Python supervisor downloads, verifies, restores, drops privileges, and runs both daemons as a pair: if either exits, its peer is stopped and Docker restarts the whole stack.</p></div></li>
         <li data-part="zakura"><span class="lg-n">2</span><div><h3>Zakura archive node</h3><p>Full mainnet history in archive mode, restored from a snapshot instead of rebuilt from the network, then kept current from peers.</p></div></li>
-        <li data-part="rpc"><span class="lg-n">3</span><div><h3>Private RPC</h3><p>Node RPC listens on <code>127.0.0.1:8232</code> inside the container. It is never published to the host. No credentials to generate, rotate or leak.</p></div></li>
+        <li data-part="rpc"><span class="lg-n">3</span><div><h3>Private RPC</h3><p>Node RPC listens on <code>127.0.0.1:8232</code> inside the container by default. For wallet servers such as zipherd, opt-in <code>zovereign connect --device server</code> publishes it on host loopback only with Zakura cookie authentication.</p></div></li>
         <li data-part="ztreamer"><span class="lg-n">4</span><div><h3>ztreamer</h3><p>Imports an Ed25519-signed compact-block snapshot attested against your local node, then indexes live blocks in LMDB. The health probe makes it serve a real block before Docker calls the stack healthy.</p></div></li>
         <li data-part="vol"><span class="lg-n">5</span><div><h3>One named volume</h3><p><code>zovereign-data</code> holds both databases and any unfinished downloads. It outlives the container, so updates mean replace the box, keep the data.</p></div></li>
         <li data-part="p2p"><span class="lg-n">6</span><div><h3>Peer port 8233</h3><p>The one port meant for the internet: the node’s connection to other Zcash peers.</p></div></li>
@@ -310,7 +310,7 @@ zovereign status --watch</code></pre>
       </details>
       <details>
         <summary>Do I need a separate full node, RPC provider or credentials?</summary>
-        <p>No. Zakura is bundled, its RPC listens on loopback inside the container, and ztreamer connects to it there. There is no Docker socket, no registry login and no credentials file to manage.</p>
+        <p>No. Zakura is bundled, its RPC listens on loopback inside the container, and ztreamer connects to it there. There is no Docker socket, no registry login and no credentials file to manage unless you opt in to wallet server mode (<code>zovereign connect --device server</code>).</p>
       </details>
       <details>
         <summary>What happens if one of the daemons crashes?</summary>
@@ -358,7 +358,7 @@ zovereign status --watch</code></pre>
   <div class="wrap footer-grid">
     <div class="foot-brand">
       <p class="brand-word">Zovereign</p>
-      <p>Self-hosted Zcash infrastructure in one Docker image: Zakura 1.9.0 archive node and ztreamer v0.2.0, restored from published mainnet snapshots.</p>
+      <p>Self-hosted Zcash infrastructure in one Docker image: Zakura 1.10.0 archive node and ztreamer v0.4.4, restored from published mainnet snapshots.</p>
     </div>
     <nav aria-label="Project">
       <h2 class="foot-h">Project</h2>

@@ -58,7 +58,7 @@ docker run --rm --entrypoint python3 \
   zovereign:test /tests/test_stack.py
 ```
 
-These 26 tests use tiny local HTTP snapshots and temporary databases. They
+These 39 tests use tiny local HTTP snapshots and temporary databases. They
 exercise retries, resumption, checksum and compatibility rejection, unsafe
 archives, disk exhaustion, process supervision, and application health. They
 also run the bundled Zakura and ztreamerd binaries briefly to catch
@@ -140,7 +140,8 @@ They are not native macOS or Windows images. Other CPU architectures are not
 supported by the pinned Zakura image. CI does not download mainnet snapshots:
 ARM64 and Docker Desktop still need full-mainnet acceptance
 before claiming those environments have completed a real restore (Linux amd64
-passed on 3 December 2026).
+passed on 3 December 2026 for Zakura 1.9.0 + ztreamer v0.2.0, and NU8 Mainnet
++ private TLS passed on 18 December 2026 for Zakura 1.10.0 + ztreamer v0.4.4).
 
 ### Versioned GitHub releases
 

@@ -128,7 +128,7 @@ exit, not to an `unhealthy` status.
 | `DOWNLOAD_CHUNK_MIB` | `256` | Size of each retryable HTTP range for Zakura bootstrap. |
 | `ZOVEREIGN_MAX_ACTIVE_RPCS` | `32` | Maximum concurrent HTTP/2 gRPC streams per connection (`ztreamerd --grpc-max-concurrent-streams`). Maximum 4096. |
 | `ZOVEREIGN_MAX_BLOCK_SCANS` | `4` | Maximum concurrent `GetBlockRange` streams (`ztreamerd --max-concurrent-blockrange`). Must be at least 1 and strictly below `ZOVEREIGN_MAX_ACTIVE_RPCS`. |
-| `DOWNLOAD_WORKERS` | `3` | Parallel range requests, from 1 to 8. Completed ranges commit in order; uncommitted ranges are discarded on shutdown. |
+| `DOWNLOAD_WORKERS` | `3` | Parallel range requests, from 1 to 8 (`8` speeds up initial bootstrap on fast gigabit/bare-metal links). Completed ranges commit in order; uncommitted ranges are discarded on shutdown. |
 | `DISK_RESERVE_GIB` | `20` | Free space retained during Zakura bootstrap. |
 | `RPC_READY_TIMEOUT` | `86400` | Seconds allowed for Zakura RPC startup and catch-up. |
 | `TLS_CERT`, `TLS_KEY` | unset | Paths to a readable PEM certificate and private key inside the container. Set both. |
@@ -184,10 +184,26 @@ ztreamer snapshot is additionally signed with an Ed25519 key baked into
 the need for a remote RPC backend, but does not turn imported Zakura snapshot
 history into a from-genesis independent verification.
 
-The most recent recorded full run is for the earlier runtime.
+The current runtime (**Zakura 1.10.0 / format 35 + Ztreamer v0.4.4**) was
+verified on a clean bare-metal Linux amd64 server on **17–18 December 2026**:
+
+- Passed all Rust workspace tests, 39 tests in `tests/test_stack.py`,
+  `tests/test_cli_progress.py`, `tests/test_cli_workflows.py`,
+  `tests/test_cli_connect.py` (with real Caddy), `tests/test_cli_docker.py`,
+  and `tests/test_migration_docker.py`.
+- Restored the format-35 Mainnet archive, synced past NU8 activation
+  (`3,685,000`), and served live compact blocks (`3,687,087+`) with matched
+  consensus (`last supported block 3728739`, `PQ address lookup: yes`).
+- Passed `ztreamerd` SIGTERM crash recovery with a single automatic restart
+  reusing `/data/zakura` and `/data/ztreamer-index` without re-downloading.
+- Verified `zovereign connect --device private` over Tailscale + Caddy with
+  Vizor on iPhone, and confirmed `zovereign connect --remove` closed access
+  immediately.
+
+The most recent timed benchmark breakdown is from the earlier runtime.
 On 3 December 2026, Zakura 1.9.0 + ztreamer v0.2.0 was built and verified on a
 clean Linux amd64 server (12 CPU threads, 31 GiB RAM, NVMe SSD) with
-`DOWNLOAD_WORKERS=8`. All 26 tests in `tests/test_stack.py` (including real
+`DOWNLOAD_WORKERS=8`. All 26 tests then in `tests/test_stack.py` (including real
 `zakurad` and `ztreamerd` binary checks), 6 tests in `tests/test_cli_progress.py`,
 and 11 real-Docker CLI tests in `tests/test_cli_docker.py` passed. The full
 mainnet acceptance run (`tests/accept_mainnet.py --restart`) recorded:

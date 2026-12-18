@@ -46,83 +46,24 @@ To undo it instead, run `zovereign update --rollback`.
 Run `zovereign connect --device server` again at any time to show the settings and recheck the address history.
 `zovereign doctor` also shows both.
 
-## Run zipherd with Docker
+## Connect a wallet server (for example, zipherd)
 
-The steps below use the Mainnet defaults.
-On Testnet, add `--testnet` to the `zovereign` commands and use the volume name the command prints, such as `zovereign-testnet-wallet-rpc`.
+`zovereign connect --device server` prints the RPC endpoint, cookie volume, and a ready-to-paste `zipherd.toml` snippet (for Mainnet; on Testnet, add `--testnet` and use the printed volume name such as `zovereign-testnet-wallet-rpc`):
 
-1. Build the zipherd image from its release.
-   The `ghcr.io/atmospherelabs-dev/zipherd` image named in zipherd's README is not public yet, so build the same image from the release binary with zipherd's own Dockerfile.
-   On an ARM64 host, use `aarch64` and `arm64` in place of `x86_64` and `amd64`.
+```toml
+chain = "main"
+node_rpc = "http://127.0.0.1:8232"
+node_rpc_cookie = "/node/.cookie"
+```
 
-   ```sh
-   mkdir -p ~/zipherd-image/ctx/dist/amd64 && cd ~/zipherd-image
-   base=https://github.com/atmospherelabs-dev/zipher-server
-   curl -fsSLO "$base/releases/download/v0.3.0/zipherd-0.3.0-x86_64-linux-gnu.tar.gz"
-   curl -fsSLO "$base/releases/download/v0.3.0/SHA256SUMS"
-   grep ' zipherd-0.3.0-x86_64-linux-gnu.tar.gz$' SHA256SUMS | sha256sum -c -
-   tar -xzf zipherd-0.3.0-x86_64-linux-gnu.tar.gz --strip-components=1 \
-     -C ctx/dist/amd64 zipherd-0.3.0-x86_64-linux-gnu/zipherd
-   curl -fsSL "$base/raw/v0.3.0/contrib/docker/Dockerfile" -o Dockerfile
-   docker build -f Dockerfile -t zipherd:0.3.0 ctx
-   ```
+When running [zipherd](https://github.com/atmospherelabs-dev/zipher-server) (or another wallet server) in Docker on the node host, pass two flags so it can reach Zovereign's loopback RPC and rotated cookie:
 
-   Continue only if `sha256sum` prints `OK`.
+- `--network host` — reaches `127.0.0.1:8232` and keeps the wallet server's own RPC on host loopback.
+- `-v zovereign-wallet-rpc:/node:ro` — mounts the read-only cookie volume at `/node` (readable by group `65532` by default, or the `--group` you chose).
 
-2. Create zipherd's data folder, owned by the zipherd image's user:
+A binary installed directly on the host cannot read the cookie volume because Docker stores volumes in a root-only directory; run the wallet server in Docker or adjust `--group` for a containerised service. Follow [zipherd's documentation](https://github.com/atmospherelabs-dev/zipher-server) for building, initializing, running, and backing up zipherd itself.
 
-   ```sh
-   sudo install -d -m 0700 -o 65532 -g 65532 /srv/zipherd
-   ```
-
-3. Write `zipherd.toml` before creating the wallet, because `zipherd init` already asks the node for its height.
-   Copy the lines that `zovereign connect --device server` prints, for example:
-
-   ```toml
-   chain = "main"
-   node_rpc = "http://127.0.0.1:8232"
-   node_rpc_cookie = "/node/.cookie"
-   ```
-
-   Save them as `/srv/zipherd/zipherd.toml`, then restrict the file:
-
-   ```sh
-   sudo chown 65532:65532 /srv/zipherd/zipherd.toml
-   sudo chmod 600 /srv/zipherd/zipherd.toml
-   ```
-
-4. Create the wallet.
-   It asks for a wallet passphrase and shows the 24-word recovery phrase once.
-
-   ```sh
-   docker run --rm -it --network host \
-     -v /srv/zipherd:/data -v zovereign-wallet-rpc:/node:ro \
-     zipherd:0.3.0 init
-   ```
-
-5. Start zipherd:
-
-   ```sh
-   docker run -d --name zipherd --restart unless-stopped --stop-timeout 120 --network host \
-     -v /srv/zipherd:/data -v zovereign-wallet-rpc:/node:ro \
-     zipherd:0.3.0
-   docker logs -f zipherd
-   ```
-
-The cookie volume is mounted read-only at `/node`.
-`--network host` lets zipherd reach the node on `127.0.0.1`, and keeps zipherd's own RPC on the host's loopback.
-Follow [zipherd's documentation](https://github.com/atmospherelabs-dev/zipher-server) for its RPC, sending and backups.
-
-A zipherd installed directly on the host cannot read the cookie, because Docker keeps volumes in a folder only root can open.
-Run zipherd with Docker as shown.
-
-zipherd's `compact_blocks` setting makes first syncs much faster, but zipherd 0.3.0 crashes at startup when it is set.
-The command therefore leaves it out, and shows the address on its own line.
-Add `compact_blocks = "ADDRESS"` once a zipherd release fixes this.
-If your node serves TLS for a public hostname, leave it out regardless, because that certificate does not match `127.0.0.1`.
-
-This setup was built and tested on Linux.
-On Docker Desktop, host networking must be turned on in its settings, and the setup has not been tested there.
+Note: `zovereign connect --device server` omits `compact_blocks` from the printed snippet (and prints the compact-block address separately) because zipherd 0.3.0 crashes on startup when it is set. If your node serves TLS for a public hostname, leave `compact_blocks` unset regardless because that certificate does not match `127.0.0.1`. This mode was tested on Linux; Docker Desktop requires host networking enabled in its settings and has not been tested there.
 
 ## Updates, rollbacks and restarts
 
