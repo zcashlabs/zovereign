@@ -99,8 +99,9 @@ when only fixtures ran. CI builds, tests, and publishes on relevant main pushes.
 
 Keep README's clean-checkout commands, Compose defaults, supported platform,
 resource requirements, and config documentation aligned. Linux amd64 and arm64
-have native CI builds and fixture/real-binary coverage. Full mainnet acceptance on Zakura 1.9.0 + ztreamer v0.2.0 has passed on Linux
-amd64 (2026-12-03); do not imply ARM64 or Docker Desktop has passed full
+have native CI builds and fixture/real-binary coverage. Mainnet verification on Linux
+amd64 passed for Zakura 1.9.0 + ztreamer v0.2.0 (2026-12-03) and for Zakura 1.10.0 +
+ztreamer v0.4.4 NU8 + private TLS (2026-12-18); do not imply ARM64 or Docker Desktop has passed full
 acceptance. Keep automatic native architecture selection in public
 commands and Compose; do not force amd64 by default.
 Pin upstream versions and digests together. Document database compatibility

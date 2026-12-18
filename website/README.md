@@ -45,9 +45,11 @@ canonical and Open Graph URLs in `index.html`.
 ## Editing guidelines
 
 - Keep claims consistent with `README.md` and `docs/single-container.md`.
-  Measured results (byte counts, block count, test count, timings) are dated
+  Measured timings and byte counts in the performance breakdown are dated
   evidence from 3 December 2026 (Zakura 1.9.0 + ztreamer v0.2.0 on Linux AMD64).
-  Present them as dated evidence, not live metrics or guarantees.
+  Mainnet NU8 (Zakura 1.10.0 + ztreamer v0.4.4) and private TLS were verified
+  on Linux AMD64 on 18 December 2026. Present both as dated evidence, not live
+  metrics or guarantees.
 - Describe the published image as Linux AMD64/ARM64. macOS and Windows use
   Docker Desktop's Linux containers; Apple Silicon uses the native ARM64 image.
   Keep architecture selection automatic in commands. Both architectures have

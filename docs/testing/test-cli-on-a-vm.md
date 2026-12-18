@@ -23,10 +23,11 @@ for the reboot and failure-recovery exercises.
 | Linux or Mac workstation managing a remote VM | Stay in the workstation shell and select an existing named Docker context for the remote engine (for example, an SSH context). Build the CLI on the workstation. | CPU, RAM, volume space and published ports on the remote VM. |
 
 Docker selects the native Linux image for amd64 (x86_64) or arm64 (aarch64).
-The repository has CI coverage on both engine architectures and records a full
-Mainnet restore on Linux amd64 for Zakura 1.9.0 + ztreamer v0.2.0
-(2026-12-03). Full Mainnet acceptance on arm64 and Docker Desktop is still
-pending. [Repository platform coverage](../single-container.md#capacity-and-first-startup)
+The repository has CI coverage on both engine architectures and records Mainnet
+verification on Linux amd64 for Zakura 1.9.0 + ztreamer v0.2.0 (2026-12-03) and
+for Zakura 1.10.0 + ztreamer v0.4.4 NU8 + private TLS (2026-12-18). Full
+Mainnet acceptance on arm64 and Docker Desktop is still pending.
+[Repository platform coverage](../single-container.md#capacity-and-first-startup)
 
 On the CLI host, use Bash (type `bash` if your login shell is different),
 Git, a C linker/build tools, Python 3.9+, jq, curl, Rust 1.89+ with Cargo,
