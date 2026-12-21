@@ -44,14 +44,22 @@ def archive(entries):
 
 @contextmanager
 def publisher():
-    state = {"files": {}, "requests": [], "truncate_once": False, "fail": False, "wrong_range": False, "ignore_range": False}
+    state = {"files": {}, "requests": [], "truncate_once": False, "fail": False, "wrong_range": False,
+             "ignore_range": False, "fail_ranges": set(), "hold_range": None, "hold_entered": threading.Event(),
+             "hold_release": threading.Event()}
+    request_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            state["requests"].append((self.path, self.headers.get("Range")))
-            if state["fail"]:
+            byte_range = self.headers.get("Range")
+            with request_lock:
+                state["requests"].append((self.path, byte_range))
+            if state["fail"] or byte_range in state["fail_ranges"]:
                 self.send_error(503)
                 return
+            if byte_range and byte_range == state["hold_range"]:
+                state["hold_entered"].set()
+                state["hold_release"].wait(timeout=10)
             value = state["files"].get(self.path)
             if value is None:
                 self.send_error(404)
@@ -412,7 +420,93 @@ class BootstrapTests(unittest.TestCase):
             stack.download(item, source, 1024, 0, workers=3)
             self.assertEqual(source.read_bytes(), server["files"]["/node.tar.zst"])
             self.assertEqual(list(source.parent.glob(source.name + ".range-*")), [])
+            self.assertEqual(list(source.parent.glob(source.name + ".headers-*")), [])
+            self.assertFalse(stack.ranges_metadata_path(source).exists())
             self.assertEqual(len(stack.CHILDREN), 0)
+
+    def test_work_stealing_completes_later_ranges_while_early_range_is_slow(self):
+        with publisher() as server:
+            fixtures(server)
+            item = stack.choose_snapshot("zakura", server["url"] + "/node.json")
+            source = self.root / "bootstrap/zakura.tar.zst.part"
+            server["hold_range"] = "bytes=0-1023"
+
+            def release_once_later_ranges_finish():
+                self.assertTrue(server["hold_entered"].wait(timeout=5))
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    requested = {rng for path, rng in server["requests"] if path == "/node.tar.zst"}
+                    # With workers=2, a FIFO queue could never advance past bytes=1024-2047 while
+                    # bytes=0-1023 is held; work-stealing pulls subsequent ranges immediately.
+                    if {"bytes=1024-2047", "bytes=2048-3071", "bytes=3072-4095"}.issubset(requested):
+                        server["hold_release"].set()
+                        return
+                    time.sleep(0.02)
+                server["hold_release"].set()
+                self.fail(f"Sibling worker stalled on head-of-line range: {server['requests']}")
+
+            watcher = threading.Thread(target=release_once_later_ranges_finish, daemon=True)
+            watcher.start()
+            stack.download(item, source, 1024, 0, workers=2)
+            watcher.join(timeout=5)
+            self.assertEqual(source.read_bytes(), server["files"]["/node.tar.zst"])
+            self.assertFalse(stack.ranges_metadata_path(source).exists())
+            self.assertEqual(len(stack.CHILDREN), 0)
+
+    def test_interrupted_out_of_order_ranges_persist_and_resume_only_gaps(self):
+        real_sleep = time.sleep
+        with publisher() as server, patch.object(stack.time, "sleep", side_effect=lambda _: real_sleep(0.01)):
+            fixtures(server)
+            item = stack.choose_snapshot("zakura", server["url"] + "/node.json")
+            source = self.root / "bootstrap/zakura.tar.zst.part"
+            meta = stack.ranges_metadata_path(source)
+            # Fail the first and fourth chunks while letting the remaining three chunks succeed out of order.
+            server["fail_ranges"] = {"bytes=0-2047", "bytes=6144-8191"}
+            with self.assertRaises(stack.StackError):
+                stack.download(item, source, 2048, 0, workers=5)
+            self.assertTrue(meta.is_file())
+            saved = json.loads(meta.read_text())
+            self.assertEqual(saved["intervals"], [[2048, 6144], [8192, len(server["files"]["/node.tar.zst"])]])
+
+            # Resume: only the two missing gaps may be requested over HTTP.
+            server["fail_ranges"].clear()
+            server["requests"].clear()
+            stack.download(item, source, 2048, 0, workers=5)
+            resumed_ranges = {rng for path, rng in server["requests"] if path == "/node.tar.zst"}
+            self.assertEqual(resumed_ranges, {"bytes=0-2047", "bytes=6144-8191"})
+            self.assertEqual(source.read_bytes(), server["files"]["/node.tar.zst"])
+            self.assertFalse(meta.exists())
+
+    def test_crash_mid_pwrite_re_downloads_uncheckpointed_bytes_on_resume(self):
+        with publisher() as server:
+            fixtures(server)
+            item = stack.choose_snapshot("zakura", server["url"] + "/node.json")
+            source = self.root / "bootstrap/zakura.tar.zst.part"
+            meta = stack.ranges_metadata_path(source)
+            expected = server["files"]["/node.tar.zst"]
+            # Simulate SIGKILL/power-loss after [0, 2048) committed while an out-of-order worker
+            # had extended the file to 6,000 bytes with unverified partial bytes.
+            source.write_bytes(expected[:2048] + b"\xff" * 3952)
+            stack.write_json(meta, {"size": len(expected), "intervals": [[0, 2048]]})
+            server["requests"].clear()
+
+            stack.download(item, source, 2048, 0, workers=4)
+
+            self.assertNotIn(("/node.tar.zst", "bytes=0-2047"), server["requests"])
+            self.assertEqual(source.read_bytes(), expected)
+            self.assertFalse(meta.exists())
+
+    def test_download_worker_bounds_and_default_eight_workers(self):
+        with publisher() as server:
+            fixtures(server)
+            item = stack.choose_snapshot("zakura", server["url"] + "/node.json")
+            source = self.root / "bootstrap/zakura.tar.zst.part"
+            for bad in (0, -1, 17):
+                with self.subTest(workers=bad), self.assertRaisesRegex(stack.StackError, "DOWNLOAD_WORKERS"):
+                    stack.download(item, source, 2048, 0, workers=bad)
+            stack.download(item, source, 2048, 0, workers=16)
+            self.assertEqual(source.read_bytes(), server["files"]["/node.tar.zst"])
+            self.assertEqual(stack.DEFAULT_DOWNLOAD_WORKERS, 8)
 
     def test_incorrect_ranges_never_append_to_cached_archive(self):
         with publisher() as server, patch.object(stack.time, "sleep"):

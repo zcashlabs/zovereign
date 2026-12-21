@@ -61,10 +61,11 @@ and builds the wallet index locally. Use the separate Testnet profile in the
    archive is used instead. Fail before downloading if no compatible archive is
    listed. Check the selected entry's height, checksum, URL, and size before use.
 3. Pin the selected manifest in `/data/bootstrap/zakura.json`. Download using
-   256 MiB HTTP ranges with three parallel connections and retries, checking
-   returned range offsets and sizes. Ranges commit to the archive in order.
-   Completed bytes persist in a `.part` file. Restarting continues that same
-   snapshot, even if the publisher's `latest` entry has changed.
+   256 MiB HTTP ranges with eight parallel connections by default and retries,
+   checking returned range offsets and sizes before writing directly into the
+   `.part` archive. Completed byte intervals (including out-of-order ranges)
+   persist across restarts so resuming continues that same snapshot without
+   re-downloading finished ranges, even if the publisher's `latest` entry has changed.
 4. Verify the entire compressed archive's SHA-256, then extract into a staging
    directory. Accept only regular files and directories under `state/`; reject
    traversal, links, and special files. Require the expected mainnet database.
@@ -128,7 +129,7 @@ exit, not to an `unhealthy` status.
 | `DOWNLOAD_CHUNK_MIB` | `256` | Size of each retryable HTTP range for Zakura bootstrap. |
 | `ZOVEREIGN_MAX_ACTIVE_RPCS` | `32` | Maximum concurrent HTTP/2 gRPC streams per connection (`ztreamerd --grpc-max-concurrent-streams`). Maximum 4096. |
 | `ZOVEREIGN_MAX_BLOCK_SCANS` | `4` | Maximum concurrent `GetBlockRange` streams (`ztreamerd --max-concurrent-blockrange`). Must be at least 1 and strictly below `ZOVEREIGN_MAX_ACTIVE_RPCS`. |
-| `DOWNLOAD_WORKERS` | `3` | Parallel range requests, from 1 to 8 (`8` speeds up initial bootstrap on fast gigabit/bare-metal links). Completed ranges commit in order; uncommitted ranges are discarded on shutdown. |
+| `DOWNLOAD_WORKERS` | `8` | Parallel range requests, from 1 to 16. Completed ranges (including out-of-order ranges) persist across restarts; only unfinished in-flight ranges retry. |
 | `DISK_RESERVE_GIB` | `20` | Free space retained during Zakura bootstrap. |
 | `RPC_READY_TIMEOUT` | `86400` | Seconds allowed for Zakura RPC startup and catch-up. |
 | `TLS_CERT`, `TLS_KEY` | unset | Paths to a readable PEM certificate and private key inside the container. Set both. |
