@@ -30,12 +30,16 @@ The pinned Zakura image does not support other CPU architectures.
 On 14 November 2026, the published Zakura archive was about 275 GB compressed.
 Initial bootstrap downloads and extracts the Zakura archive first; during
 extraction, the compressed archive and restored database coexist, and the
-compressed archive is deleted after installation. Once Zakura is ready,
-`ztreamerd` populates its LMDB compact-block index in `/data/ztreamer-index` by
-importing its signed mainnet snapshot from `https://snapshot.ztreamer.sh/mainnet`
-(or indexing directly from local Zakura if replication is disabled). Allow
-substantial free space for extraction, RocksDB maintenance, LMDB indexing, and
-chain growth.
+compressed archive is deleted after installation. While Zakura extracts and
+catches up to the network tip (whenever disk headroom above `DISK_RESERVE_GIB`
+permits), the supervisor pre-stages Ztreamer's signed snapshot files from
+`https://snapshot.ztreamer.sh/mainnet` into `/data/bootstrap/ztreamer-cache` and
+serves them over a read-through loopback HTTP cache once Zakura is ready.
+`ztreamerd` populates its LMDB compact-block index in `/data/ztreamer-index`
+with unchanged Ed25519 signature, BLAKE3 blob-digest, and local-RPC attestation
+checks, and `/data/bootstrap/ztreamer-cache` is removed as soon as the stack is
+ready. Allow substantial free space for extraction, RocksDB maintenance, LMDB
+indexing, and chain growth.
 
 The entrypoint keeps a 20 GiB free-space reserve by default. It checks available
 space before downloading and before extracting the Zakura archive. These checks
@@ -79,12 +83,18 @@ and builds the wallet index locally. Use the separate Testnet profile in the
    height is within five blocks of its estimated network tip.
 7. Start `ztreamerd` in `--remote-rpc` mode against `http://127.0.0.1:8232` (with Zakura's cookie in wallet server mode),
    pointing at `/data/ztreamer-index`. On first startup (when the index is not
-   yet sealed), `ztreamerd` downloads and verifies chunks from
-   `https://snapshot.ztreamer.sh/mainnet` using its built-in Ed25519 key,
+   yet initialized and replication uses an HTTP(S) snapshot URL rather than a
+   `host:port` gRPC peer), `ztreamerd` reads pre-staged blobs from the local
+   read-through loopback cache (streaming any uncached tail blobs transparently
+   from `https://snapshot.ztreamer.sh/mainnet` or `ZTREAMER_REPLICATE_FROM`),
+   verifies `latest.json` and the manifest `.sig` with its built-in Ed25519 key
+   (or `ZTREAMER_SNAPSHOT_KEY`), verifies BLAKE3 digests on every range blob,
    attests and samples the imported state against your local Zakura RPC, seals
-   the index, and catches up any remaining live blocks. On restart it checks the
-   published manifest. If the sealed index already covers it, ztreamer skips
-   the import and catches up from Zakura.
+   the index, and catches up any remaining live blocks. Once the health probe
+   confirms compact blocks are served near tip, the loopback cache shuts down
+   and `/data/bootstrap/ztreamer-cache` is deleted. On restart `ztreamerd`
+   checks the published manifest directly; if the sealed index already covers
+   it, ztreamer skips the import and catches up from Zakura.
 8. Keep both processes supervised. If either exits, stop its peer and exit with
    an error so Docker's restart policy can restart the complete stack.
 
