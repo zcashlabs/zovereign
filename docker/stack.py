@@ -834,26 +834,56 @@ def extract(kind, archive, destination, reserve_bytes):
     if kind != "zakura":
         raise StackError(f"Unsupported snapshot kind: {kind}")
     allowed = "state"
-    process = spawn(["zstd", "--decompress", "--stdout", str(archive)], stdout=subprocess.PIPE)
-    try:
-        with tarfile.open(fileobj=process.stdout, mode="r|") as contents:
-            for member in contents:
-                name = PurePosixPath(member.name)
-                if name.is_absolute() or ".." in name.parts or (name.parts and name.parts[0] != allowed):
-                    raise StackError(f"Unexpected archive path: {member.name}")
-                if not (member.isdir() or member.isfile()):
-                    raise StackError(f"Links and special files are not allowed: {member.name}")
-                if member.isfile() and shutil.disk_usage(destination).free < member.size + reserve_bytes:
-                    raise StackError("Insufficient free disk to extract snapshot; downloaded archive retained")
-                contents.extract(member, path=destination, filter="data")
-        # Drain any tar padding so zstd can validate the entire compressed frame.
-        while process.stdout.read(1024 * 1024):
-            pass
-        if process.wait() != 0:
-            raise StackError("Zstandard archive decompression failed")
-    finally:
-        process.stdout.close()
-        stop(process, grace=5)
+    extractor = shutil.which("zovereign-extract")
+    if extractor:
+        decompressor = spawn(["zstd", "--decompress", "--stdout", str(archive)], stdout=subprocess.PIPE)
+        helper = None
+        try:
+            helper = spawn(
+                [extractor, str(destination), allowed, str(reserve_bytes)],
+                stdin=decompressor.stdout,
+                stderr=subprocess.PIPE,
+            )
+            decompressor.stdout.close()
+            _, stderr = helper.communicate()
+            if helper.returncode != 0:
+                detail = stderr.decode("utf-8", errors="replace").strip()
+                if detail.startswith(("Truncated tar", "Unexpected end of tar")):
+                    try:
+                        if decompressor.wait(timeout=2) > 0:
+                            raise StackError("Zstandard archive decompression failed")
+                    except subprocess.TimeoutExpired:
+                        pass
+                raise StackError(detail or f"zovereign-extract exited with status {helper.returncode}")
+            if decompressor.wait() != 0:
+                raise StackError("Zstandard archive decompression failed")
+        finally:
+            if not decompressor.stdout.closed:
+                decompressor.stdout.close()
+            if helper is not None:
+                stop(helper, grace=5)
+            stop(decompressor, grace=5)
+    else:
+        process = spawn(["zstd", "--decompress", "--stdout", str(archive)], stdout=subprocess.PIPE)
+        try:
+            with tarfile.open(fileobj=process.stdout, mode="r|") as contents:
+                for member in contents:
+                    name = PurePosixPath(member.name)
+                    if name.is_absolute() or ".." in name.parts or (name.parts and name.parts[0] != allowed):
+                        raise StackError(f"Unexpected archive path: {member.name}")
+                    if not (member.isdir() or member.isfile()):
+                        raise StackError(f"Links and special files are not allowed: {member.name}")
+                    if member.isfile() and shutil.disk_usage(destination).free < member.size + reserve_bytes:
+                        raise StackError("Insufficient free disk to extract snapshot; downloaded archive retained")
+                    contents.extract(member, path=destination, filter="data")
+            # Drain any tar padding so zstd can validate the entire compressed frame.
+            while process.stdout.read(1024 * 1024):
+                pass
+            if process.wait() != 0:
+                raise StackError("Zstandard archive decompression failed")
+        finally:
+            process.stdout.close()
+            stop(process, grace=5)
     if not valid_database(kind, destination):
         raise StackError(f"Archive does not contain the expected {kind} mainnet database")
 

@@ -14,6 +14,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
     cargo build --locked --profile "${ZTREAMER_PROFILE}" --package ztreamerd \
     && install -D "target/${ZTREAMER_PROFILE}/ztreamerd" /out/usr/local/bin/ztreamerd
+COPY docker/extract.rs /tmp/extract.rs
+RUN rustc --edition=2021 -D warnings -C opt-level=3 -C strip=symbols \
+        /tmp/extract.rs -o /out/usr/local/bin/zovereign-extract \
+    && rm /tmp/extract.rs
 
 FROM fullstorydev/grpcurl:v1.9.3@sha256:085e183ca334eb4e81ca81ee12cbb2b2737505d1d77f5e33dabc5d066593d998 AS grpcurl
 FROM zakuracore/zakura:1.10.0@sha256:984265446e90b9b8a12ad9f4834161314a0b29cfd185660a2ec55ad5abd29b31
@@ -23,9 +27,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 zstd tini ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=ztreamer /out/usr/local/bin/ztreamerd /usr/local/bin/ztreamerd
+COPY --from=ztreamer /out/usr/local/bin/zovereign-extract /usr/local/bin/zovereign-extract
 COPY --from=grpcurl /bin/grpcurl /usr/local/bin/grpcurl
 COPY docker/stack.py /opt/zovereign/stack.py
-RUN zakurad --version && ztreamerd --version && grpcurl --version
+RUN zakurad --version && ztreamerd --version && zovereign-extract --version && grpcurl --version
 
 ENV DATA_DIR=/data \
     ZAKURA_VERSION=1.10.0 \

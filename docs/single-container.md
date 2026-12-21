@@ -68,9 +68,11 @@ and builds the wallet index locally. Use the separate Testnet profile in the
    re-downloading finished ranges, even if the publisher's `latest` entry has changed.
 4. Complete SHA-256 verification of the entire compressed archive (computed
    incrementally alongside range downloads and resumed intervals before
-   extraction starts), then extract into a staging directory. Accept only
-   regular files and directories under `state/`; reject traversal, links, and
-   special files. Require the expected mainnet database.
+   extraction starts), then stream decompression through the bundled
+   `zovereign-extract` native helper into a staging directory. Accept only
+   regular files and directories under `state/` (including >8 GiB PAX/GNU
+   archive entries); reject traversal, links, and special files. Require the
+   expected mainnet database.
 5. Write provenance to `.bootstrap.json`, rename staging to `/data/zakura`,
    and remove the compressed archive.
 6. Start Zakura in mainnet archive mode. Wait for a working RPC response whose
