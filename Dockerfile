@@ -36,7 +36,7 @@ WORKDIR /opt/zovereign
 VOLUME ["/data"]
 EXPOSE 8233 9067
 STOPSIGNAL SIGTERM
-HEALTHCHECK --interval=30s --timeout=30s --start-period=24h --retries=3 \
+HEALTHCHECK --interval=15s --timeout=30s --start-period=24h --retries=3 \
     CMD ["python3", "/opt/zovereign/stack.py", "health"]
 ENTRYPOINT ["/usr/bin/tini", "--", "python3", "/opt/zovereign/stack.py"]
 CMD ["run"]
