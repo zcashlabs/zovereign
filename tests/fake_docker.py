@@ -61,7 +61,11 @@ if a[0] == 'pull':
         s['images'][a[1]] = copy.deepcopy(image)
         s['images'][image['Id']] = copy.deepcopy(image)
     finish('pulled')
-if a[:2] == ['volume','inspect']: finish([{"Name":a[2]}])
+if a[:2] == ['volume','inspect']:
+    vol = {'Name': a[2], 'Driver': s.get('volume_driver', 'local')}
+    if 'volume_mountpoint' in s:
+        vol['Mountpoint'] = s['volume_mountpoint']
+    finish([vol])
 if a[0] == 'ps' and '-aq' in a: finish('')
 if a[0] == 'run' and a[-1] in ('copy','check'):
     if a[-1]=='copy' and s.get('copy_error'): finish(error='injected copy interruption')

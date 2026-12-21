@@ -143,8 +143,10 @@ to inspect space or supply an explicitly verified format-32 base template.
 On an interactive terminal, `zovereign up` (or `setup`) stays attached in the
 foreground showing live snapshot, restore, and sync progress until you press
 `Ctrl+C` (which detaches while keeping the node running in Docker). Pass
-`-d` / `--detach` to return immediately in the background. You can always
-reattach to live progress with `zovereign status --watch`.
+`-d` / `--detach` to return immediately in the background, or
+`--download-workers <1..16>` to override the runtime image's default (`8`)
+parallel snapshot range connections. You can always reattach to live progress
+with `zovereign status --watch`.
 If your runtime image predates structured status, use `logs` and `health` to
 follow startup. Build the image from the same checkout to test detailed progress.
 
@@ -165,6 +167,7 @@ zovereign doctor
 zovereign repair --action restart
 zovereign up                       # alias for setup (stays attached on TTY)
 zovereign up -d                    # start in detached/background mode
+zovereign up --download-workers 12 # tune parallel snapshot range connections (1..=16)
 zovereign update --search          # alias for --check: CLI and runtime
 zovereign update                   # CLI, then runtime; also --update
 zovereign update --cli-only
