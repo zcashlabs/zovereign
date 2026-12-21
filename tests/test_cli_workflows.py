@@ -226,8 +226,31 @@ class Workflows(unittest.TestCase):
     def test_setup_creates_a_managed_installation(self):
         self.fresh_setup()
         self.cli('setup','--image','candidate','--yes')
+        create_default = next(c for c in self.state()['calls'] if c[0] == 'create')
+        self.assertFalse(any(arg.startswith('DOWNLOAD_WORKERS=') for arg in create_default))
         self.assertTrue(self.state()['containers']['replacement']['State']['Running'])
         self.assertTrue((self.root/'config/installation.json').exists())
+
+    def test_up_download_workers_bounds_and_update_preservation(self):
+        for invalid in ('0', '17', 'abc'):
+            self.fresh_setup()
+            bad = self.cli('up', '--image', 'candidate', '--download-workers', invalid, '--yes', ok=False)
+            self.assertEqual(bad.returncode, 2)
+            self.assertEqual(self.state()['calls'], [])
+        self.fresh_setup()
+        self.cli('up', '--image', 'candidate', '--local-image', '--download-workers', '12', '--yes')
+        create_custom = next(c for c in self.state()['calls'] if c[0] == 'create')
+        self.assertIn('DOWNLOAD_WORKERS=12', create_custom)
+        # Updating to another compatible image must preserve the configured worker count.
+        state = self.state()
+        newer = copy.deepcopy(IMAGE)
+        newer['Id'] = 'sha256:newer'
+        state['images']['newer'] = state['images']['sha256:newer'] = newer
+        state['calls'] = []
+        self.save(state)
+        self.cli('update', '--local-image', '--image', 'newer', '--yes')
+        recreate = next(c for c in self.state()['calls'] if c[0] == 'create')
+        self.assertIn('DOWNLOAD_WORKERS=12', recreate)
     def test_failed_start_keeps_recoverable_installation(self):
         self.fresh_setup();s=self.state();s['fail_start']=True;self.save(s)
         self.cli('setup','--image','candidate','--yes',ok=False)
@@ -1100,6 +1123,50 @@ class Workflows(unittest.TestCase):
                 deferred = json.loads(self.cli('check').stdout)
                 self.assertIsNone(deferred['storage_free_bytes'])
                 self.assertTrue(deferred['ready'])
+
+    @unittest.skipUnless(os.uname().sysname == 'Linux', 'local volume mountpoint fast-path runs on Linux')
+    def test_setup_fast_paths_empty_local_linux_volume_and_falls_back_when_nonempty(self):
+        fake_bin = self.root / 'fake-bin'
+        fake_bin.mkdir()
+        df_tool = fake_bin / 'df'
+        df_tool.write_text(
+            '#!/bin/sh\n'
+            'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n"\n'
+            'printf "/dev/nvme0n1 966439704 62575384 903864320 7%% /var/lib/docker\\n"\n'
+        )
+        df_tool.chmod(0o755)
+        mountpoint = self.root / 'vol-data'
+        mountpoint.mkdir()
+        env = {**self.env, 'PATH': f"{fake_bin}:{self.env.get('PATH', '')}"}
+
+        def run_up():
+            self.fresh_setup()
+            state = self.state()
+            state.update(
+                arch='aarch64',
+                cpus=8,
+                memory=32 * 1024**3,
+                docker_root_dir=str(self.root),
+                operating_system='Ubuntu 24.04 LTS',
+                kernel_version='6.8.0-generic',
+                volume_mountpoint=str(mountpoint),
+            )
+            self.save(state)
+            res = subprocess.run(
+                [str(BINARY), '--config-dir', str(self.root / 'config'), '--json',
+                 'up', '--image', 'candidate', '--local-image', '--yes'],
+                env=env, text=True, capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # Fresh empty local volume skips the throwaway `docker run --rm` capacity container.
+        run_up()
+        self.assertFalse(any(c[0] == 'run' for c in self.state()['calls']), self.state()['calls'])
+
+        # Pre-existing files in the volume must fall back to container-based `stack.check_volume`.
+        (mountpoint / '.network.json').write_text('{"network":"mainnet"}')
+        run_up()
+        self.assertTrue(any(c[0] == 'run' for c in self.state()['calls']), self.state()['calls'])
 
     def test_color_controls_and_json_stay_clean(self):
         base_env = {k: v for k, v in self.env.items() if k not in ('NO_COLOR', 'CLICOLOR', 'CLICOLOR_FORCE')}

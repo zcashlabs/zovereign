@@ -17,8 +17,8 @@ use std::{
 use zovereign_core::{
     config::atomic_json,
     manager::{
-        epoch, ImageSource, LogMode, Network, DEFAULT_IMAGE, MIN_CPUS, MIN_FREE_STORAGE_GIB,
-        MIN_MEMORY_BYTES, MIN_MEMORY_GIB, SUPPORTED_ARCHITECTURES,
+        epoch, ImageSource, LogMode, Network, SetupOptions, DEFAULT_IMAGE, MAX_DOWNLOAD_WORKERS,
+        MIN_CPUS, MIN_FREE_STORAGE_GIB, MIN_MEMORY_BYTES, MIN_MEMORY_GIB, SUPPORTED_ARCHITECTURES,
     },
     startup, Manager, StateStore,
 };
@@ -95,6 +95,13 @@ enum Commands {
         grpc_port: u16,
         #[arg(long, default_value_t = DEFAULT_P2P_PORT)]
         p2p_port: u16,
+        /// Parallel HTTP range connections for snapshot download (1..=16; image default: 8).
+        #[arg(
+            long,
+            value_name = "COUNT",
+            value_parser = clap::value_parser!(u8).range(1..=i64::from(MAX_DOWNLOAD_WORKERS))
+        )]
+        download_workers: Option<u8>,
         /// Start the node in the background and return immediately instead of staying attached.
         #[arg(short = 'd', long)]
         detach: bool,
@@ -968,6 +975,7 @@ fn run(cli: &Cli) -> Result<i32> {
                         volume: DEFAULT_VOLUME.into(),
                         grpc_port: DEFAULT_GRPC_PORT,
                         p2p_port: DEFAULT_P2P_PORT,
+                        download_workers: None,
                         detach: false,
                     }
                 }
@@ -1135,6 +1143,7 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
             volume,
             grpc_port,
             p2p_port,
+            download_workers,
             detach,
         } => {
             let container = if cli.testnet && container == DEFAULT_CONTAINER {
@@ -1190,18 +1199,19 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
                         style.bold(container)
                     );
                 }
-                m.setup(
+                m.setup_with_options(&SetupOptions {
                     image,
-                    if *local_image {
+                    source: if *local_image {
                         ImageSource::Local
                     } else {
                         ImageSource::Registry
                     },
                     container,
                     volume,
-                    grpc,
-                    p2p,
-                )?
+                    grpc_port: grpc,
+                    p2p_port: p2p,
+                    download_workers: *download_workers,
+                })?
             };
             if !cli.json && !*detach && io::stdout().is_terminal() {
                 return watch_status_live(cli, m, "up");

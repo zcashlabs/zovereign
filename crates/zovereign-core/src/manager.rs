@@ -30,6 +30,8 @@ pub const MIN_FREE_STORAGE_BYTES: u64 = MIN_FREE_STORAGE_GIB * 1024_u64.pow(3);
 pub const TESTNET_MIN_FREE_STORAGE_GIB: u64 = 60;
 /// Supported Docker CPU architectures for the combined runtime image.
 pub const SUPPORTED_ARCHITECTURES: &[&str] = &["x86_64", "amd64", "aarch64", "arm64"];
+/// Maximum parallel HTTP range connections accepted by the snapshot downloader.
+pub const MAX_DOWNLOAD_WORKERS: u8 = 16;
 // Keep this approved runtime contract aligned with the root Dockerfile.
 const SUPPORTED_ZAKURA_VERSION: &str = "1.10.0";
 const SUPPORTED_DATABASE_MAJOR: &str = "35";
@@ -48,6 +50,25 @@ pub struct WalletLimits {
     pub max_active_rpcs: u16,
     /// Maximum concurrent `GetBlockRange` streams server-wide (`--max-concurrent-blockrange`).
     pub max_block_scans: u16,
+}
+
+/// Parameters for creating and starting a new managed node installation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetupOptions<'a> {
+    /// Runtime container image reference.
+    pub image: &'a str,
+    /// Whether to pull the image from its registry or require a local cached image.
+    pub source: ImageSource,
+    /// Name of the managed Docker container to create.
+    pub container: &'a str,
+    /// Name of the persistent Docker volume mounted at `/data`.
+    pub volume: &'a str,
+    /// Host loopback port published to container gRPC port `9067`.
+    pub grpc_port: u16,
+    /// Host port published to container Zcash P2P port `8233`.
+    pub p2p_port: u16,
+    /// Optional override for parallel snapshot range connections (`1..=16`).
+    pub download_workers: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -284,11 +305,44 @@ impl Manager {
         grpc_port: u16,
         p2p_port: u16,
     ) -> Result<Value> {
+        self.setup_with_options(&SetupOptions {
+            image,
+            source,
+            container,
+            volume,
+            grpc_port,
+            p2p_port,
+            download_workers: None,
+        })
+    }
+
+    /// Create and start the runtime with explicit setup options, including optional
+    /// snapshot download concurrency overrides.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid option bounds, failed checks, conflicting installations
+    /// or Docker and state-write failures. Existing volumes are retained.
+    pub fn setup_with_options(&self, options: &SetupOptions<'_>) -> Result<Value> {
+        let &SetupOptions {
+            image,
+            source,
+            container,
+            volume,
+            grpc_port,
+            p2p_port,
+            download_workers,
+        } = options;
         let _lock = self.store.lock()?;
         valid_name(container)?;
         valid_name(volume)?;
         if grpc_port == 0 || p2p_port == 0 || grpc_port == p2p_port {
             bail!("Use two distinct, nonzero ports");
+        }
+        if let Some(workers) = download_workers {
+            if !(1..=MAX_DOWNLOAD_WORKERS).contains(&workers) {
+                bail!("DOWNLOAD_WORKERS must be between 1 and {MAX_DOWNLOAD_WORKERS}");
+            }
         }
         if self.store.load()?.is_some() {
             bail!("Installation already configured; use start, status, or update");
@@ -322,24 +376,29 @@ impl Manager {
         let image_id = text(&image_info["Id"])?;
         d.run(&s(&["volume", "create", volume]))?;
 
-        let volume_check = format!(
-            "import stack,pathlib;stack.check_volume(pathlib.Path('/data'));{CAPACITY_SCRIPT}"
-        );
-        let capacity = d.json(&s(&[
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "--mount",
-            &format!("type=volume,src={volume},dst=/data,readonly,volume-nocopy"),
-            "-e",
-            &format!("ZOVEREIGN_NETWORK={}", self.network()),
-            "--entrypoint",
-            "python3",
-            &image_id,
-            "-c",
-            &volume_check,
-        ]))?;
+        let capacity = match self.local_fresh_volume_capacity(&report, &d, volume) {
+            Some(local) => local,
+            None => {
+                let volume_check = format!(
+                    "import stack,pathlib;stack.check_volume(pathlib.Path('/data'));{CAPACITY_SCRIPT}"
+                );
+                d.json(&s(&[
+                    "run",
+                    "--rm",
+                    "--network",
+                    "none",
+                    "--mount",
+                    &format!("type=volume,src={volume},dst=/data,readonly,volume-nocopy"),
+                    "-e",
+                    &format!("ZOVEREIGN_NETWORK={}", self.network()),
+                    "--entrypoint",
+                    "python3",
+                    &image_id,
+                    "-c",
+                    &volume_check,
+                ]))?
+            }
+        };
         if capacity["cpu_compatible"] != true {
             bail!("The Docker VM's x86 CPU needs BMI2 and ADX; choose a supported CPU or portable runtime build");
         }
@@ -389,6 +448,9 @@ impl Manager {
         if self.network == Network::Testnet {
             args.extend(s(&["-e", "ZOVEREIGN_NETWORK=testnet"]));
         }
+        if let Some(workers) = download_workers {
+            args.extend(s(&["-e", &format!("DOWNLOAD_WORKERS={workers}")]));
+        }
         args.push(image_id);
         d.run(&args)?;
         // Persist before start: an interrupted start is resumable through `start`.
@@ -406,6 +468,23 @@ impl Manager {
         Ok(
             json!({"installed":true,"capacity":capacity,"next":"Run 'zovereign status --watch' to follow snapshot restoration and synchronization."}),
         )
+    }
+
+    fn local_fresh_volume_capacity(
+        &self,
+        preflight_report: &Value,
+        docker: &Docker,
+        volume: &str,
+    ) -> Option<Value> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        // `preflight` only populates `storage_free_bytes` on a non-VM local `unix://` Linux engine.
+        preflight_report["storage_free_bytes"].as_u64()?;
+        let arch = preflight_report["architecture"].as_str()?;
+        let volume_info = docker.inspect("volume", volume).ok()??;
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+        local_volume_capacity_from(arch, &volume_info, &cpuinfo, query_path_disk_space)
     }
     /// Record an existing combined runtime without changing its settings or data.
     ///
@@ -1772,6 +1851,116 @@ Filesystem       1024-blocks      Used Available Capacity Mounted on
             "5.15.0-112-generic"
         ));
     }
+
+    #[test]
+    fn local_volume_fast_path_checks_empty_mountpoint_and_x86_cpu_flags() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "zovereign-vol-fastpath-{}-{}-{seq}",
+            std::process::id(),
+            epoch()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mount = dir.0.to_str().unwrap();
+        let space = DiskSpace {
+            free_bytes: 850 * 1024_u64.pow(3),
+            total_bytes: 1024_u64.pow(4),
+        };
+        let vol = json!({"Name": "zovereign-data", "Driver": "local", "Mountpoint": mount, "Options": null});
+
+        // Empty local volume on x86_64 with bmi2 + adx succeeds.
+        let ok_x86 =
+            local_volume_capacity_from("x86_64", &vol, "flags : fpu bmi2 avx2 adx\n", |_| {
+                Some(space)
+            })
+            .unwrap();
+        assert_eq!(ok_x86["free_bytes"], space.free_bytes);
+        assert_eq!(ok_x86["total_bytes"], space.total_bytes);
+        assert_eq!(ok_x86["cpu_compatible"], true);
+
+        // Missing adx on x86_64 reports cpu_compatible = false without needing a container.
+        let missing_adx =
+            local_volume_capacity_from("x86_64", &vol, "flags : fpu bmi2 avx2\n", |_| Some(space))
+                .unwrap();
+        assert_eq!(missing_adx["cpu_compatible"], false);
+
+        // ARM64 needs neither x86 flag.
+        let ok_arm =
+            local_volume_capacity_from("aarch64", &vol, "Features : fp asimd\n", |_| Some(space))
+                .unwrap();
+        assert_eq!(ok_arm["cpu_compatible"], true);
+
+        // Custom volume drivers or options fall back to the container probe.
+        let custom_driver = json!({"Name": "zovereign-data", "Driver": "nfs", "Mountpoint": mount, "Options": null});
+        assert!(
+            local_volume_capacity_from("x86_64", &custom_driver, "bmi2 adx", |_| Some(space))
+                .is_none()
+        );
+        let custom_opts = json!({"Name": "zovereign-data", "Driver": "local", "Mountpoint": mount, "Options": {"type": "none"}});
+        assert!(
+            local_volume_capacity_from("x86_64", &custom_opts, "bmi2 adx", |_| Some(space))
+                .is_none()
+        );
+
+        // A non-empty volume must return None so container-based `stack.check_volume` runs.
+        std::fs::write(dir.0.join(".network.json"), r#"{"network":"mainnet"}"#).unwrap();
+        assert!(local_volume_capacity_from("x86_64", &vol, "bmi2 adx", |_| Some(space)).is_none());
+    }
+}
+
+fn x86_cpuinfo_has_bmi2_and_adx(arch: &str, cpuinfo: &str) -> bool {
+    if !matches!(arch, "x86_64" | "amd64") {
+        return true;
+    }
+    let mut has_bmi2 = false;
+    let mut has_adx = false;
+    for token in cpuinfo.split_whitespace() {
+        if token == "bmi2" {
+            has_bmi2 = true;
+        } else if token == "adx" {
+            has_adx = true;
+        }
+        if has_bmi2 && has_adx {
+            return true;
+        }
+    }
+    false
+}
+
+fn local_volume_capacity_from(
+    arch: &str,
+    volume_info: &Value,
+    cpuinfo: &str,
+    query_space: impl FnOnce(&std::path::Path) -> Option<DiskSpace>,
+) -> Option<Value> {
+    if volume_info["Driver"].as_str() != Some("local") {
+        return None;
+    }
+    if !volume_info["Options"].is_null() && volume_info["Options"] != json!({}) {
+        return None;
+    }
+    let mountpoint = volume_info["Mountpoint"]
+        .as_str()
+        .filter(|path| path.starts_with('/'))?;
+    let mount_path = std::path::Path::new(mountpoint);
+    let mut entries = std::fs::read_dir(mount_path).ok()?;
+    // Non-empty volumes must run `stack.check_volume` inside the container.
+    if entries.next().is_some() {
+        return None;
+    }
+    let space = query_space(mount_path)?;
+    Some(json!({
+        "free_bytes": space.free_bytes,
+        "total_bytes": space.total_bytes,
+        "cpu_compatible": x86_cpuinfo_has_bmi2_and_adx(arch, cpuinfo),
+    }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

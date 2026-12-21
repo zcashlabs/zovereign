@@ -12,4 +12,4 @@ mod readiness;
 pub mod startup;
 pub use config::{Config, StateStore};
 pub use docker::Docker;
-pub use manager::{Manager, WalletLimits};
+pub use manager::{Manager, SetupOptions, WalletLimits};
