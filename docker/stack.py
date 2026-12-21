@@ -2,6 +2,7 @@
 """Bootstrap and supervise a self-contained Zakura + ztreamer stack."""
 
 import base64
+from collections import deque
 import fcntl
 import hashlib
 from http.client import HTTPException
@@ -15,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
@@ -32,7 +34,15 @@ ZAKURA_LOG_INTERVAL = 30
 INITIAL_HEALTH_DELAY = 1
 STARTUP_HEALTH_INTERVAL = 2
 STEADY_HEALTH_INTERVAL = 30
+DEFAULT_DOWNLOAD_WORKERS = 8
+MAX_DOWNLOAD_WORKERS = 16
+DOWNLOAD_BUFFER_BYTES = 1024 * 1024
+MAX_PRE_HEADER_BYTES = 4 * 1024 * 1024
+CHECKPOINT_BYTES = 2 * 1024**3
+PROGRESS_UPDATE_INTERVAL = 1.0
 CHILDREN = set()
+CHILDREN_LOCK = threading.Lock()
+LOG_LOCK = threading.Lock()
 VOLUME_LOCK = None
 STATUS_ROOT = None
 PROGRESS = {}
@@ -51,7 +61,9 @@ class RpcUnavailable(StackError):
 
 
 def log(message):
-    print(f"[zovereign] {message}", flush=True)
+    with LOG_LOCK:
+        sys.stdout.write(f"[zovereign] {message}\n")
+        sys.stdout.flush()
 
 
 def positive_int(value, name, minimum=1):
@@ -110,7 +122,8 @@ def ztreamer_options():
 
 def spawn(args, **kwargs):
     process = subprocess.Popen(args, start_new_session=True, **kwargs)
-    CHILDREN.add(process)
+    with CHILDREN_LOCK:
+        CHILDREN.add(process)
     return process
 
 
@@ -128,9 +141,13 @@ def stop(process, grace=90):
         try:
             process.wait(timeout=grace)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             process.wait()
-    CHILDREN.discard(process)
+    with CHILDREN_LOCK:
+        CHILDREN.discard(process)
 
 
 def command(args, capture=False, timeout=None, **kwargs):
@@ -303,101 +320,297 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
-    """Append verified HTTP ranges; retain complete ranges across restarts."""
-    size = int(item["size"])
-    offset = archive.stat().st_size if archive.exists() else 0
-    if offset > size:
+def ranges_metadata_path(archive):
+    base = archive.name.removesuffix(".part").removesuffix(".tar.zst")
+    return archive.with_name(f"{base}.ranges.json")
+
+
+def merge_intervals(intervals):
+    merged = []
+    for start, end in sorted(intervals):
+        if start >= end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def load_completed_intervals(archive, size):
+    meta = ranges_metadata_path(archive)
+    actual_size = archive.stat().st_size if archive.exists() else 0
+    if actual_size > size:
         raise StackError(f"Cached archive is larger than its manifest: {archive}")
-    if shutil.disk_usage(archive.parent).free < size - offset + reserve_bytes:
+    if meta.exists():
+        saved = json.loads(meta.read_text())
+        if not isinstance(saved, dict) or saved.get("size") != size or not isinstance(saved.get("intervals"), list):
+            raise StackError(f"Corrupt range progress metadata: {meta}")
+        raw = []
+        for pair in saved["intervals"]:
+            if (not isinstance(pair, list) or len(pair) != 2
+                    or not all(isinstance(v, int) and not isinstance(v, bool) for v in pair)):
+                raise StackError(f"Invalid interval in range metadata: {meta}")
+            start, end = pair
+            if start < 0 or end > size or start >= end:
+                raise StackError(f"Out-of-bounds interval in range metadata: {meta}")
+            if start < actual_size:
+                raw.append([start, min(end, actual_size)])
+        return merge_intervals(raw)
+    return [[0, actual_size]] if actual_size > 0 else []
+
+
+def missing_chunks(size, completed, chunk_bytes):
+    chunks = []
+    cursor = 0
+    for start, end in completed:
+        while cursor < start:
+            chunk_end = min(cursor + chunk_bytes, start)
+            chunks.append((cursor, chunk_end - 1))
+            cursor = chunk_end
+        cursor = max(cursor, end)
+    while cursor < size:
+        chunk_end = min(cursor + chunk_bytes, size)
+        chunks.append((cursor, chunk_end - 1))
+        cursor = chunk_end
+    return chunks
+
+
+def persist_intervals(archive_fd, meta_path, size, completed, truncate=False):
+    high_water = completed[-1][1] if completed else 0
+    if archive_fd is not None:
+        if truncate and os.fstat(archive_fd).st_size > high_water:
+            os.ftruncate(archive_fd, high_water)
+        os.fsync(archive_fd)
+    if truncate and (not completed or (len(completed) == 1 and completed[0][0] == 0)):
+        meta_path.unlink(missing_ok=True)
+    else:
+        write_json(meta_path, {"size": size, "intervals": completed})
+
+
+def validate_range_headers(response_headers, start, end, size):
+    ranges = re.findall(r"^content-range:\s*bytes (\d+)-(\d+)/(\d+)\s*$", response_headers.lower(), re.M)
+    full_response = start == 0 and end + 1 == size and not ranges
+    if not full_response and (not ranges or tuple(map(int, ranges[-1])) != (start, end, size)):
+        raise StackError("Publisher returned an incorrect HTTP byte range or size")
+
+
+def pwrite_all(fd, data, offset):
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        written += os.pwrite(fd, view[written:], offset + written)
+
+
+def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
+    """Write verified HTTP ranges directly via pwrite; retain completed ranges across restarts."""
+    size = int(item["size"])
+    meta_path = ranges_metadata_path(archive)
+    completed = load_completed_intervals(archive, size)
+    committed_bytes = sum(end - start for start, end in completed)
+    if shutil.disk_usage(archive.parent).free < size - committed_bytes + reserve_bytes:
         raise StackError("Insufficient free disk for the archive and reserve; use a larger data volume")
     workers = positive_int(workers, "DOWNLOAD_WORKERS")
-    if workers > 8:
-        raise StackError("DOWNLOAD_WORKERS must not exceed 8")
-    for stale in archive.parent.glob(archive.name + ".range-*"):
-        stale.unlink()
-    pending = []
-    jobs = []
-    initial_offset = offset
-    started_at = time.monotonic()
-    next_offset = offset
+    if workers > MAX_DOWNLOAD_WORKERS:
+        raise StackError(f"DOWNLOAD_WORKERS must not exceed {MAX_DOWNLOAD_WORKERS}")
+    for pattern in (".range-*", ".headers-*"):
+        for stale in archive.parent.glob(archive.name + pattern):
+            stale.unlink(missing_ok=True)
+    todo = deque(missing_chunks(size, completed, chunk_bytes))
+    service = archive.name.split(".")[0]
+    progress("downloading", service, completed_bytes=committed_bytes, total_bytes=size)
+    log(f"Downloading {archive.name}: {committed_bytes:,}/{size:,} bytes (resuming stored progress; {workers} connections)")
+    if todo:
+        initial_committed = committed_bytes
+        inflight_bytes = 0
+        bytes_since_checkpoint = 0
+        last_progress_at = 0.0
+        started_at = time.monotonic()
+        state_lock = threading.Lock()
+        stop_event = threading.Event()
+        active_processes = {}
+        first_error = None
+        threads = []
+        pool_size = min(workers, len(todo))
+        header_files = [archive.with_name(f"{archive.name}.headers-{idx}") for idx in range(pool_size)]
+        archive_fd = os.open(archive, os.O_RDWR | os.O_CREAT, 0o644)
+        # Record verified intervals before any out-of-order pwrite extends the file length.
+        write_json(meta_path, {"size": size, "intervals": completed})
 
-    def enqueue():
-        nonlocal next_offset
-        if next_offset >= size:
-            return
-        end = min(next_offset + chunk_bytes, size) - 1
-        chunk = archive.with_name(f"{archive.name}.range-{next_offset}")
-        headers = chunk.with_name(chunk.name + ".headers")
-        args = [
-            "curl", "--fail", "--location", "--silent", "--show-error", "--http1.1",
-            "--proto", "=http,https", "--proto-redir", "=http,https",
-            "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60",
-            "--max-filesize", str(end - next_offset + 1),
-            "--range", f"{next_offset}-{end}", "--dump-header", str(headers),
-            "--output", str(chunk), item["url"],
-        ]
-        job = {"start": next_offset, "end": end, "chunk": chunk, "headers": headers, "args": args}
-        jobs.append(job)
-        job["process"] = spawn(args)
-        pending.append(job)
-        next_offset = end + 1
+        def publish_progress(force=False):
+            nonlocal last_progress_at
+            now = time.monotonic()
+            if not force and now - last_progress_at < PROGRESS_UPDATE_INTERVAL:
+                return
+            done = min(size, committed_bytes + inflight_bytes)
+            estimate = download_estimate(done - initial_committed, size - done, now - started_at)
+            progress("downloading", service, completed_bytes=done, total_bytes=size, **estimate)
+            last_progress_at = now
 
-    progress("downloading", archive.name.split(".")[0], completed_bytes=offset, total_bytes=size)
-    log(f"Downloading {archive.name}: {offset:,}/{size:,} bytes (resuming stored progress; {workers} connections)")
-    try:
-        for _ in range(workers):
-            enqueue()
-        with archive.open("ab") as output:
-            while pending:
-                job = pending.pop(0)
-                end, chunk, headers = job["end"], job["chunk"], job["headers"]
-                expected = end - offset + 1
+        def add_inflight(delta):
+            nonlocal inflight_bytes
+            if delta == 0:
+                return
+            with state_lock:
+                inflight_bytes = max(0, inflight_bytes + delta)
+                publish_progress(force=False)
+
+        def worker(worker_id):
+            nonlocal committed_bytes, inflight_bytes, bytes_since_checkpoint, completed, first_error
+            headers = header_files[worker_id]
+            while not stop_event.is_set():
+                with state_lock:
+                    if not todo:
+                        return
+                    start, end = todo.popleft()
+                expected = end - start + 1
+                args = [
+                    "curl", "--fail", "--location", "--silent", "--show-error",
+                    "--proto", "=http,https", "--proto-redir", "=http,https",
+                    "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60",
+                    "--max-filesize", str(expected),
+                    "--range", f"{start}-{end}", "--dump-header", str(headers),
+                    item["url"],
+                ]
                 for attempt in range(1, 6):
+                    if stop_event.is_set():
+                        return
+                    headers.unlink(missing_ok=True)
+                    written = 0
+                    headers_checked = False
+                    pre_header_chunks = []
+                    pre_header_bytes = 0
+                    process = None
                     try:
-                        process = job["process"]
+                        process = spawn(args, stdout=subprocess.PIPE)
+                        with state_lock:
+                            active_processes[worker_id] = process
+                        if stop_event.is_set():
+                            stop(process, grace=5)
+                            return
+                        while True:
+                            if stop_event.is_set():
+                                raise StackError("Download interrupted")
+                            buf = process.stdout.read(DOWNLOAD_BUFFER_BYTES)
+                            if not buf:
+                                break
+                            if written + pre_header_bytes + len(buf) > expected:
+                                raise StackError("Publisher returned an incorrect HTTP byte range or size")
+                            if not headers_checked:
+                                raw_headers = headers.read_text(errors="replace") if headers.is_file() else ""
+                                if "\n\n" in raw_headers.replace("\r\n", "\n"):
+                                    validate_range_headers(raw_headers, start, end, size)
+                                    headers_checked = True
+                                    for pending_buf in pre_header_chunks:
+                                        pwrite_all(archive_fd, pending_buf, start + written)
+                                        written += len(pending_buf)
+                                        add_inflight(len(pending_buf))
+                                    pre_header_chunks.clear()
+                                    pre_header_bytes = 0
+                                else:
+                                    pre_header_chunks.append(buf)
+                                    pre_header_bytes += len(buf)
+                                    if pre_header_bytes > MAX_PRE_HEADER_BYTES:
+                                        raise StackError("Timed out waiting for HTTP response headers")
+                                    continue
+                            pwrite_all(archive_fd, buf, start + written)
+                            written += len(buf)
+                            add_inflight(len(buf))
                         result = process.wait()
-                        CHILDREN.discard(process)
+                        with CHILDREN_LOCK:
+                            CHILDREN.discard(process)
+                        if stop_event.is_set():
+                            add_inflight(-written)
+                            return
                         if result != 0:
                             raise StackError(f"curl exited with status {result}")
-                        response_headers = headers.read_text().lower()
-                        ranges = re.findall(r"^content-range:\s*bytes (\d+)-(\d+)/(\d+)\s*$", response_headers, re.M)
-                        full_response = offset == 0 and end + 1 == size and not ranges
-                        if (not full_response and (not ranges or tuple(map(int, ranges[-1])) != (offset, end, size))) or chunk.stat().st_size != expected:
+                        raw_headers = headers.read_text(errors="replace") if headers.is_file() else ""
+                        validate_range_headers(raw_headers, start, end, size)
+                        for pending_buf in pre_header_chunks:
+                            pwrite_all(archive_fd, pending_buf, start + written)
+                            written += len(pending_buf)
+                            add_inflight(len(pending_buf))
+                        if written != expected:
                             raise StackError("Publisher returned an incorrect HTTP byte range or size")
+                        checkpoint_snapshot = None
+                        with state_lock:
+                            inflight_bytes = max(0, inflight_bytes - written)
+                            completed = merge_intervals(completed + [[start, end + 1]])
+                            committed_bytes = sum(hi - lo for lo, hi in completed)
+                            bytes_since_checkpoint += expected
+                            publish_progress(force=True)
+                            done_now = committed_bytes
+                            if bytes_since_checkpoint >= CHECKPOINT_BYTES:
+                                bytes_since_checkpoint = 0
+                                checkpoint_snapshot = [ list(pair) for pair in completed ]
+                        log(f"{archive.name}: {done_now:,}/{size:,} bytes ({done_now * 100 // size}%)")
+                        if checkpoint_snapshot is not None:
+                            persist_intervals(archive_fd, meta_path, size, checkpoint_snapshot, truncate=False)
                         break
-                    except StackError:
+                    except BaseException as error:
+                        add_inflight(-written)
+                        if not isinstance(error, StackError):
+                            with state_lock:
+                                if first_error is None:
+                                    first_error = error
+                                stop_event.set()
+                                siblings = list(active_processes.values())
+                            for sibling in siblings:
+                                stop(sibling, grace=5)
+                            return
+                        if stop_event.is_set():
+                            return
                         if attempt == 5:
-                            raise
-                        log(f"Retrying range {offset}-{end}, attempt {attempt + 1}/5")
+                            with state_lock:
+                                if first_error is None:
+                                    first_error = error
+                                stop_event.set()
+                                siblings = list(active_processes.values())
+                            for sibling in siblings:
+                                stop(sibling, grace=5)
+                            return
+                        log(f"Retrying range {start}-{end}, attempt {attempt + 1}/5")
                         time.sleep(min(attempt * 2, 10))
-                        job["process"] = spawn(job["args"])
-                try:
-                    with chunk.open("rb") as source:
-                        shutil.copyfileobj(source, output, length=1024 * 1024)
-                    output.flush()
-                    os.fsync(output.fileno())
-                except BaseException:
-                    output.truncate(offset)
-                    raise
-                offset = end + 1
-                estimate = download_estimate(offset - initial_offset, size - offset, time.monotonic() - started_at)
-                progress("downloading", archive.name.split(".")[0], completed_bytes=offset, total_bytes=size, **estimate)
-                log(f"{archive.name}: {offset:,}/{size:,} bytes ({offset * 100 // size}%)")
-                chunk.unlink(missing_ok=True)
-                headers.unlink(missing_ok=True)
-                jobs.remove(job)
-                enqueue()
-    finally:
-        for job in jobs:
-            if "process" in job:
-                stop(job["process"], grace=5)
-            job["chunk"].unlink(missing_ok=True)
-            job["headers"].unlink(missing_ok=True)
-    progress("verifying", archive.name.split(".")[0], total_bytes=size)
+                    finally:
+                        with state_lock:
+                            active_processes.pop(worker_id, None)
+                        if process is not None:
+                            if process.stdout is not None:
+                                process.stdout.close()
+                            stop(process, grace=5)
+                        headers.unlink(missing_ok=True)
+
+        try:
+            for idx in range(pool_size):
+                thread = threading.Thread(target=worker, args=(idx,), daemon=True)
+                threads.append(thread)
+                thread.start()
+            for thread in threads:
+                while thread.is_alive():
+                    thread.join(timeout=0.1)
+            if first_error is not None:
+                raise first_error
+        finally:
+            stop_event.set()
+            with state_lock:
+                running_procs = list(active_processes.values())
+            for proc in running_procs:
+                stop(proc, grace=5)
+            for thread in threads:
+                thread.join(timeout=5)
+            for hdr in header_files:
+                hdr.unlink(missing_ok=True)
+            try:
+                persist_intervals(archive_fd, meta_path, size, completed, truncate=True)
+            finally:
+                os.close(archive_fd)
+    else:
+        meta_path.unlink(missing_ok=True)
+    progress("verifying", service, total_bytes=size)
     log(f"Verifying SHA-256 of {archive.name}")
     if sha256(archive) != item["sha256"].lower():
-        archive.unlink()
+        archive.unlink(missing_ok=True)
+        meta_path.unlink(missing_ok=True)
         raise StackError("Snapshot checksum mismatch; discarded the corrupt archive")
 
 
@@ -546,10 +759,12 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes):
     archive = cache / f"{kind}.tar.zst.part"
     descriptor = cache / f"{kind}.json"
     staging = cache / f"{kind}.restore"
+    ranges_meta = ranges_metadata_path(archive)
     if marker.is_file():
         validate_installed_database(kind, target, json.loads(marker.read_text()))
         archive.unlink(missing_ok=True)
         descriptor.unlink(missing_ok=True)
+        ranges_meta.unlink(missing_ok=True)
         log(f"Reusing existing {kind} database; no snapshot download")
         return
     if target.exists():
@@ -562,11 +777,11 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes):
         if item.get("manifest_url") != manifest_url:
             raise StackError(f"{kind} has an unfinished download from another manifest; clear its bootstrap cache to switch")
     else:
-        if archive.exists():
+        if archive.exists() or ranges_meta.exists():
             raise StackError(f"{archive} has no pinned manifest; refusing to mix snapshots")
         item = choose_snapshot(kind, manifest_url)
         write_json(descriptor, item)
-    workers = positive_int(os.environ.get("DOWNLOAD_WORKERS", "3"), "DOWNLOAD_WORKERS")
+    workers = positive_int(os.environ.get("DOWNLOAD_WORKERS", str(DEFAULT_DOWNLOAD_WORKERS)), "DOWNLOAD_WORKERS")
     download(item, archive, chunk_bytes, reserve_bytes, workers=workers)
     if staging.exists():
         shutil.rmtree(staging)
@@ -582,6 +797,7 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes):
             shutil.rmtree(staging)
     archive.unlink()
     descriptor.unlink()
+    ranges_meta.unlink(missing_ok=True)
     log(f"{kind} bootstrap complete; compressed download removed")
 
 
@@ -1014,10 +1230,15 @@ def main():
         # Signal both services together before waiting for their database flushes.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        for process in list(CHILDREN):
+        with CHILDREN_LOCK:
+            active_children = list(CHILDREN)
+        for process in active_children:
             if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-        for process in list(CHILDREN):
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        for process in active_children:
             stop(process)
 
 
