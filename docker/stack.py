@@ -5,7 +5,8 @@ import base64
 from collections import deque
 import fcntl
 import hashlib
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
@@ -13,16 +14,25 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tarfile
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.error import HTTPError
+from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
 
 ZAKURA_MANIFEST = "https://zakura.valargroup.dev/mainnet/snapshots.json"
+ZTREAMER_SNAPSHOT = "https://snapshot.ztreamer.sh/mainnet"
+ZTREAMER_CACHE_DIR = "ztreamer-cache"
+ZTREAMER_PRESTAGE_WORKERS = 8
+ZTREAMER_EXTRACT_HEADROOM_FACTOR = 1.6
+ZTREAMER_DISK_PROBE_BYTES = 64 * 1024 * 1024
+ZTREAMER_MANIFEST_RE = re.compile(r"^manifests/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z\.json$")
+ZTREAMER_RANGE_RE = re.compile(r"^ranges/[0-9]+-[0-9a-f]{8}\.bin$")
 RPC_URL = "http://127.0.0.1:8232"
 # Wallet server mode: Zakura's cookie, and the copy published for wallet servers.
 WALLET_RPC_DIR = Path("/wallet-rpc")
@@ -205,6 +215,17 @@ def status(root):
         index_height = ztreamer_index_height()
         if index_height is not None:
             result["wallet_server_height"] = index_height
+    if result.get("phase") != "ready":
+        prestage_meta = root / "bootstrap" / ZTREAMER_CACHE_DIR / ".progress.json"
+        if prestage_meta.is_file():
+            try:
+                prestage_info = json.loads(prestage_meta.read_text())
+                if isinstance(prestage_info.get("cached_bytes"), int):
+                    result["ztreamer_cached_bytes"] = prestage_info["cached_bytes"]
+                if isinstance(prestage_info.get("total_bytes"), int) and prestage_info["total_bytes"] > 0:
+                    result["ztreamer_total_bytes"] = prestage_info["total_bytes"]
+            except (OSError, ValueError):
+                pass
     disk = shutil.disk_usage(root)
     result["storage"] = {"used_bytes": disk.used, "free_bytes": disk.free, "total_bytes": disk.total}
     try:
@@ -888,7 +909,637 @@ def extract(kind, archive, destination, reserve_bytes):
         raise StackError(f"Archive does not contain the expected {kind} mainnet database")
 
 
-def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes):
+def is_valid_ztreamer_rel_path(rel_path):
+    return (
+        rel_path == "latest.json"
+        or bool(ZTREAMER_MANIFEST_RE.fullmatch(rel_path))
+        or (rel_path.endswith(".sig") and bool(ZTREAMER_MANIFEST_RE.fullmatch(rel_path[:-4])))
+        or bool(ZTREAMER_RANGE_RE.fullmatch(rel_path))
+    )
+
+
+def override_replicate_from(extra_args, loopback_url):
+    filtered = []
+    skip_next = False
+    for token in extra_args:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--replicate-from":
+            skip_next = True
+            continue
+        filtered.append(token)
+    return ["--replicate-from", loopback_url, *filtered]
+
+
+def is_loopback_http_url(url):
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+class KeepAliveHttpFetcher:
+    """Per-worker persistent HTTP/1.1 connection for small signed snapshot blobs."""
+
+    def __init__(self, base_url, timeout=30):
+        parsed = urlparse(base_url.rstrip("/"))
+        self.scheme = parsed.scheme
+        self.netloc = parsed.netloc
+        self.base_path = parsed.path.rstrip("/")
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.ssl_ctx = ssl.create_default_context() if self.scheme == "https" else None
+        self.conn = None
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+            self.conn = None
+
+    def _connect(self):
+        self.close()
+        if self.scheme == "https":
+            self.conn = HTTPSConnection(self.netloc, timeout=self.timeout, context=self.ssl_ctx)
+        else:
+            self.conn = HTTPConnection(self.netloc, timeout=self.timeout)
+        return self.conn
+
+    def fetch_bytes(self, rel_path, stop_event, max_bytes=256 * 1024 * 1024):
+        req_path = f"{self.base_path}/{rel_path}" if self.base_path else f"/{rel_path}"
+        for attempt in range(2):
+            conn = self.conn or self._connect()
+            try:
+                conn.request("GET", req_path, headers={"Connection": "keep-alive"})
+                resp = conn.getresponse()
+                status_code = resp.status
+                location = resp.getheader("Location")
+                if status_code in (301, 302, 303, 307, 308) and location:
+                    resp.read()
+                    target_url = http_url(urljoin(f"{self.base_url}/", location))
+                    with urlopen(Request(target_url), timeout=self.timeout) as redirected:
+                        return self._read_stream(redirected, stop_event, max_bytes)
+                if status_code != 200:
+                    resp.read()
+                    raise StackError(f"HTTP {status_code} for {rel_path}")
+                data = self._read_stream(resp, stop_event, max_bytes)
+                if (resp.getheader("Connection") or "").lower() == "close":
+                    self.close()
+                return data
+            except (HTTPException, OSError) as error:
+                self.close()
+                if attempt == 1 or stop_event.is_set():
+                    raise StackError(f"Snapshot fetch failed for {rel_path}: {error}") from error
+        raise StackError(f"Snapshot fetch failed for {rel_path}")
+
+    @staticmethod
+    def _read_stream(stream, stop_event, max_bytes):
+        chunks = []
+        total = 0
+        while True:
+            if stop_event.is_set():
+                raise StackError("Snapshot pre-staging stopped")
+            piece = stream.read(65536)
+            if not piece:
+                break
+            total += len(piece)
+            if total > max_bytes:
+                raise StackError("Snapshot object exceeded maximum size")
+            chunks.append(piece)
+        return b"".join(chunks)
+
+
+class PrestageHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+    allow_reuse_address = True
+
+
+class ZtreamerPrestage:
+    """Background signed-snapshot pre-fetcher and read-through loopback HTTP cache for ztreamerd."""
+
+    def __init__(self, root, upstream_base, reserve_bytes, workers=ZTREAMER_PRESTAGE_WORKERS):
+        self.root = root
+        self.cache_dir = root / "bootstrap" / ZTREAMER_CACHE_DIR
+        self.upstream_base = upstream_base.rstrip("/")
+        self.reserve_bytes = reserve_bytes
+        self.workers = max(1, min(int(workers), ZTREAMER_PRESTAGE_WORKERS))
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.wake_event = threading.Event()
+        self.prefetch_paused = False
+        self.extract_active = False
+        self.extract_surplus_bytes = 0
+        self.extract_written_bytes = 0
+        self.cached_free_bytes = 0
+        self.bytes_since_disk_probe = ZTREAMER_DISK_PROBE_BYTES
+        self.cached_bytes = 0
+        self.total_bytes = 0
+        self.cached_blobs = 0
+        self.total_blobs = 0
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.last_progress_write = 0.0
+        self.inflight = {}
+        self.started = False
+        self.coordinator_thread = None
+        self.worker_threads = []
+        self.server = None
+        self.server_thread = None
+        self.loopback_url = None
+
+    def start_server(self):
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        (self.cache_dir / "manifests").mkdir(exist_ok=True)
+        (self.cache_dir / "ranges").mkdir(exist_ok=True)
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                if not path.startswith("/snapshot/"):
+                    self.send_error(404)
+                    return
+                rel_path = path.removeprefix("/snapshot/")
+                if not is_valid_ztreamer_rel_path(rel_path):
+                    self.send_error(404)
+                    return
+                inflight_event = owner.get_inflight_event(rel_path)
+                if inflight_event is not None:
+                    inflight_event.wait(timeout=30)
+                if self._serve_cached(rel_path):
+                    owner.record_served(hit=True)
+                    return
+                owner.record_served(hit=False)
+                self._proxy_upstream(rel_path)
+
+            def _serve_cached(self, rel_path):
+                target = owner.cache_dir / rel_path
+                try:
+                    handle = target.open("rb")
+                except FileNotFoundError:
+                    return False
+                with handle:
+                    total = os.fstat(handle.fileno()).st_size
+                    range_header = self.headers.get("Range")
+                    start, end = 0, total - 1
+                    partial = False
+                    if range_header:
+                        match = re.fullmatch(r"bytes=(\d+)-(\d*)", range_header.strip())
+                        if not match:
+                            self._send_range_not_satisfiable(total)
+                            return True
+                        start = int(match.group(1))
+                        end = int(match.group(2)) if match.group(2) else total - 1
+                        end = min(end, total - 1)
+                        if start >= total or start > end:
+                            self._send_range_not_satisfiable(total)
+                            return True
+                        partial = True
+                        handle.seek(start)
+                    length = (end - start + 1) if total > 0 else 0
+                    self.send_response(206 if partial else 200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Accept-Ranges", "bytes")
+                    if partial:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    self.send_header("Content-Length", str(length))
+                    self.end_headers()
+                    remaining = length
+                    while remaining > 0:
+                        chunk = handle.read(min(262144, remaining))
+                        if not chunk:
+                            break
+                        try:
+                            self.wfile.write(chunk)
+                        except (BrokenPipeError, ConnectionResetError):
+                            break
+                        remaining -= len(chunk)
+                return True
+
+            def _send_range_not_satisfiable(self, total):
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{total}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def _proxy_upstream(self, rel_path):
+                range_header = self.headers.get("Range")
+                headers = {"Range": range_header} if range_header else {}
+                upstream_url = f"{owner.upstream_base}/{rel_path}"
+                try:
+                    with urlopen(Request(upstream_url, headers=headers), timeout=30) as response:
+                        status_code = response.status
+                        content_len = response.headers.get("Content-Length")
+                        content_range = response.headers.get("Content-Range")
+                        cache_meta = (
+                            not range_header
+                            and status_code == 200
+                            and (rel_path == "latest.json" or rel_path.startswith("manifests/"))
+                        )
+                        collected = [] if cache_meta else None
+                        self.send_response(status_code)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        if content_range:
+                            self.send_header("Content-Range", content_range)
+                        if content_len is not None:
+                            self.send_header("Content-Length", content_len)
+                        else:
+                            self.close_connection = True
+                            self.send_header("Connection", "close")
+                        self.end_headers()
+                        while True:
+                            chunk = response.read(65536)
+                            if not chunk:
+                                break
+                            if collected is not None:
+                                collected.append(chunk)
+                            self.wfile.write(chunk)
+                        if collected is not None:
+                            owner.atomic_store(rel_path, b"".join(collected))
+                except HTTPError as http_err:
+                    try:
+                        self.send_response(http_err.code)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    finally:
+                        http_err.close()
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                except OSError:
+                    self.close_connection = True
+                    try:
+                        self.send_error(502)
+                    except OSError:
+                        pass
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = PrestageHTTPServer(("127.0.0.1", 0), Handler)
+        self.loopback_url = f"http://127.0.0.1:{self.server.server_port}/snapshot"
+        self.server_thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True
+        )
+        self.server_thread.start()
+
+    def begin_during_extraction(self, compressed_archive_bytes):
+        free_now = shutil.disk_usage(self.cache_dir).free
+        extract_budget = int(compressed_archive_bytes * ZTREAMER_EXTRACT_HEADROOM_FACTOR)
+        surplus = free_now - (extract_budget + self.reserve_bytes)
+        with self.lock:
+            self.extract_active = True
+            self.extract_surplus_bytes = max(0, surplus)
+            self.extract_written_bytes = 0
+            self.cached_free_bytes = free_now
+            self.bytes_since_disk_probe = 0
+        self._ensure_prefetch_started()
+
+    def notify_extraction_complete(self):
+        with self.lock:
+            self.extract_active = False
+            self.bytes_since_disk_probe = ZTREAMER_DISK_PROBE_BYTES
+        self.wake_event.set()
+        self._ensure_prefetch_started()
+
+    def handoff_to_consumer(self):
+        with self.lock:
+            self.prefetch_paused = True
+        self.wake_event.set()
+
+    def _ensure_prefetch_started(self):
+        with self.lock:
+            if self.started or self.stop_event.is_set():
+                return
+            self.started = True
+            self.coordinator_thread = threading.Thread(target=self._coordinate_prefetch, daemon=True)
+            self.coordinator_thread.start()
+
+    def get_inflight_event(self, rel_path):
+        with self.lock:
+            return self.inflight.get(rel_path)
+
+    def record_served(self, hit):
+        with self.lock:
+            if hit:
+                self.cache_hits += 1
+            else:
+                self.cache_misses += 1
+
+    def cached_summary(self):
+        with self.lock:
+            mib = self.cached_bytes // (1024 * 1024)
+            return f"{self.cached_blobs}/{self.total_blobs} ranges, {mib:,} MiB pre-staged"
+
+    def atomic_store(self, rel_path, data):
+        target = self.cache_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp-{threading.get_ident()}")
+        try:
+            with tmp.open("wb") as handle:
+                handle.write(data)
+            os.replace(tmp, target)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+
+    def _write_progress(self, force=False):
+        now = time.monotonic()
+        with self.lock:
+            if not force and now - self.last_progress_write < 2.0:
+                return
+            self.last_progress_write = now
+            payload = {
+                "cached_bytes": self.cached_bytes,
+                "total_bytes": self.total_bytes,
+                "cached_blobs": self.cached_blobs,
+                "total_blobs": self.total_blobs,
+            }
+        try:
+            write_json(self.cache_dir / ".progress.json", payload)
+        except OSError:
+            pass
+
+    def _reserve_disk_for_blob(self, blob_len):
+        """Return True if writing `blob_len` respects extraction headroom + DISK_RESERVE_GIB."""
+        probe_needed = False
+        with self.lock:
+            if self.extract_active and self.extract_written_bytes + blob_len > self.extract_surplus_bytes:
+                return False
+            required = blob_len + self.reserve_bytes
+            if self.cached_free_bytes < required or self.bytes_since_disk_probe >= ZTREAMER_DISK_PROBE_BYTES:
+                probe_needed = True
+        if probe_needed:
+            try:
+                free_now = shutil.disk_usage(self.cache_dir).free
+            except OSError:
+                return False
+            with self.lock:
+                self.cached_free_bytes = free_now
+                self.bytes_since_disk_probe = 0
+        with self.lock:
+            if self.extract_active and self.extract_written_bytes + blob_len > self.extract_surplus_bytes:
+                return False
+            if self.cached_free_bytes < blob_len + self.reserve_bytes:
+                return False
+            self.cached_free_bytes = max(0, self.cached_free_bytes - blob_len)
+            self.bytes_since_disk_probe += blob_len
+            if self.extract_active:
+                self.extract_written_bytes += blob_len
+            return True
+
+    def _refund_disk_reservation(self, blob_len, during_extract):
+        with self.lock:
+            self.cached_free_bytes += blob_len
+            if during_extract:
+                self.extract_written_bytes = max(0, self.extract_written_bytes - blob_len)
+
+    def _load_or_fetch_manifest(self, fetcher):
+        latest_file = self.cache_dir / "latest.json"
+        for attempt in range(3):
+            if self.stop_event.is_set() or self.prefetch_paused:
+                return None
+            try:
+                if latest_file.is_file():
+                    raw_latest = latest_file.read_bytes()
+                else:
+                    raw_latest = fetcher.fetch_bytes("latest.json", self.stop_event, max_bytes=1024 * 1024)
+                parsed_latest = json.loads(raw_latest.decode("utf-8"))
+                manifest_rel = parsed_latest.get("latest", {}).get("manifest")
+                if not isinstance(manifest_rel, str) or not ZTREAMER_MANIFEST_RE.fullmatch(manifest_rel):
+                    raise StackError("Invalid manifest path in Ztreamer latest.json")
+                sig_rel = f"{manifest_rel}.sig"
+                sig_file = self.cache_dir / sig_rel
+                manifest_file = self.cache_dir / manifest_rel
+                raw_sig = (
+                    sig_file.read_bytes()
+                    if sig_file.is_file()
+                    else fetcher.fetch_bytes(sig_rel, self.stop_event, max_bytes=1024 * 1024)
+                )
+                raw_manifest = (
+                    manifest_file.read_bytes()
+                    if manifest_file.is_file()
+                    else fetcher.fetch_bytes(manifest_rel, self.stop_event, max_bytes=64 * 1024 * 1024)
+                )
+                manifest_obj = json.loads(raw_manifest.decode("utf-8"))
+                entries = manifest_obj.get("entries")
+                if not isinstance(entries, list):
+                    raise StackError("Invalid entries in Ztreamer manifest")
+                if not latest_file.is_file():
+                    self.atomic_store("latest.json", raw_latest)
+                if not sig_file.is_file():
+                    self.atomic_store(sig_rel, raw_sig)
+                if not manifest_file.is_file():
+                    self.atomic_store(manifest_rel, raw_manifest)
+                return entries
+            except (OSError, ValueError, StackError):
+                # If a previously cached latest.json expired upstream, clear it before retrying.
+                if latest_file.is_file():
+                    latest_file.unlink(missing_ok=True)
+                if attempt == 2 or self.stop_event.is_set():
+                    return None
+                self.wake_event.wait(timeout=min(2.0, 0.5 * (2**attempt)))
+                self.wake_event.clear()
+        return None
+
+    def _coordinate_prefetch(self):
+        fetcher = KeepAliveHttpFetcher(self.upstream_base)
+        try:
+            entries = self._load_or_fetch_manifest(fetcher)
+        finally:
+            fetcher.close()
+        if not entries:
+            return
+
+        todo = deque()
+        already_bytes = 0
+        already_blobs = 0
+        total_bytes = 0
+        valid_total = 0
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            start_h = entry.get("start_height")
+            digest = entry.get("blob_digest")
+            blob_len = entry.get("blob_len")
+            if (
+                not isinstance(start_h, int)
+                or isinstance(start_h, bool)
+                or not (0 <= start_h <= 0xFFFFFFFF)
+                or not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+                or not isinstance(blob_len, int)
+                or isinstance(blob_len, bool)
+                or not (1 <= blob_len <= 256 * 1024 * 1024)
+            ):
+                continue
+            rel_path = f"ranges/{start_h}-{digest[:8].lower()}.bin"
+            valid_total += 1
+            total_bytes += blob_len
+            cached_path = self.cache_dir / rel_path
+            try:
+                if cached_path.is_file() and cached_path.stat().st_size == blob_len:
+                    already_bytes += blob_len
+                    already_blobs += 1
+                    continue
+            except OSError:
+                pass
+            todo.append((rel_path, blob_len))
+
+        with self.lock:
+            self.total_bytes = total_bytes
+            self.total_blobs = valid_total
+            self.cached_bytes = already_bytes
+            self.cached_blobs = already_blobs
+        self._write_progress(force=True)
+        if not todo or self.stop_event.is_set() or self.prefetch_paused:
+            return
+
+        log(
+            f"Pre-staging Ztreamer signed snapshot in background "
+            f"({already_blobs}/{valid_total} ranges cached, {total_bytes // (1024 * 1024):,} MiB total)"
+        )
+
+        queue_lock = threading.Lock()
+
+        def worker():
+            worker_fetcher = KeepAliveHttpFetcher(self.upstream_base)
+            try:
+                while not self.stop_event.is_set():
+                    with self.lock:
+                        if self.prefetch_paused:
+                            return
+                        during_extract = self.extract_active
+                    with queue_lock:
+                        if not todo:
+                            return
+                        rel_path, blob_len = todo[0]
+                        if not self._reserve_disk_for_blob(blob_len):
+                            item = None
+                        else:
+                            item = todo.popleft()
+                    if item is None:
+                        with self.lock:
+                            still_extracting = self.extract_active
+                            paused = self.prefetch_paused
+                        if paused or not still_extracting:
+                            # If extraction is already over and disk is still below reserve, stop caching.
+                            return
+                        self.wake_event.wait(timeout=0.5)
+                        self.wake_event.clear()
+                        continue
+
+                    done_event = threading.Event()
+                    with self.lock:
+                        self.inflight[rel_path] = done_event
+                    succeeded = False
+                    try:
+                        target = self.cache_dir / rel_path
+                        if target.is_file() and target.stat().st_size == blob_len:
+                            succeeded = True
+                        else:
+                            data = worker_fetcher.fetch_bytes(rel_path, self.stop_event, max_bytes=blob_len)
+                            if len(data) != blob_len:
+                                raise StackError(f"Unexpected length for {rel_path}")
+                            self.atomic_store(rel_path, data)
+                            succeeded = True
+                        with self.lock:
+                            self.cached_bytes += blob_len
+                            self.cached_blobs += 1
+                        self._write_progress(force=False)
+                    except (OSError, StackError):
+                        pass
+                    finally:
+                        if not succeeded:
+                            self._refund_disk_reservation(blob_len, during_extract)
+                        with self.lock:
+                            self.inflight.pop(rel_path, None)
+                        done_event.set()
+            finally:
+                worker_fetcher.close()
+
+        worker_count = min(self.workers, len(todo))
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(worker_count)]
+        with self.lock:
+            self.worker_threads = threads
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self._write_progress(force=True)
+
+    def close(self, remove_cache=False):
+        self.stop_event.set()
+        with self.lock:
+            self.prefetch_paused = True
+            threads = list(self.worker_threads)
+            coord = self.coordinator_thread
+        self.wake_event.set()
+        if self.server is not None:
+            try:
+                self.server.shutdown()
+                self.server.server_close()
+            except OSError:
+                pass
+            self.server = None
+        if self.server_thread is not None:
+            self.server_thread.join(timeout=3)
+            self.server_thread = None
+        if coord is not None and coord.is_alive():
+            coord.join(timeout=3)
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=3)
+        self.loopback_url = None
+        if remove_cache and self.cache_dir.exists():
+            shutil.rmtree(self.cache_dir, ignore_errors=True)
+
+
+def create_ztreamer_prestage(root, reserve_bytes):
+    cache_dir = root / "bootstrap" / ZTREAMER_CACHE_DIR
+    toggle = os.environ.get("ZTREAMER_PRESTAGE", "").strip()
+    if toggle not in ("", "0", "1"):
+        raise StackError("ZTREAMER_PRESTAGE must be 0 or 1")
+    if toggle == "0" or network() != "mainnet":
+        return None
+    index_data = root / "ztreamer-index" / "data.mdb"
+    if index_data.is_file() and index_data.stat().st_size > 0:
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        return None
+    configured = os.environ.get("ZTREAMER_REPLICATE_FROM", "").strip()
+    if configured:
+        validated = replica_source(configured)
+        if not validated.startswith(("http://", "https://")):
+            if cache_dir.exists():
+                shutil.rmtree(cache_dir, ignore_errors=True)
+            return None
+        upstream = validated
+    else:
+        zakura_manifest = os.environ.get("ZAKURA_SNAPSHOT_MANIFEST", ZAKURA_MANIFEST)
+        if is_loopback_http_url(zakura_manifest):
+            return None
+        upstream = ZTREAMER_SNAPSHOT
+    workers = min(
+        ZTREAMER_PRESTAGE_WORKERS,
+        positive_int(os.environ.get("DOWNLOAD_WORKERS", str(DEFAULT_DOWNLOAD_WORKERS)), "DOWNLOAD_WORKERS"),
+    )
+    prestager = ZtreamerPrestage(root, upstream, reserve_bytes, workers=workers)
+    try:
+        prestager.start_server()
+    except OSError as error:
+        log(f"Ztreamer snapshot pre-stage cache unavailable ({error}); using direct upstream replication")
+        prestager.close(remove_cache=False)
+        return None
+    return prestager
+
+
+def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes, prestager=None):
     progress("checking_database", kind)
     target = root / kind
     marker = target / ".bootstrap.json"
@@ -903,6 +1554,8 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes):
         descriptor.unlink(missing_ok=True)
         ranges_meta.unlink(missing_ok=True)
         log(f"Reusing existing {kind} database; no snapshot download")
+        if prestager is not None:
+            prestager.notify_extraction_complete()
         return
     if target.exists():
         if any(target.iterdir()):
@@ -923,6 +1576,8 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes):
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir()
+    if prestager is not None:
+        prestager.begin_during_extraction(archive.stat().st_size)
     progress("restoring", kind)
     log(f"Extracting verified {kind} archive")
     try:
@@ -935,6 +1590,8 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes):
     archive.unlink()
     descriptor.unlink()
     ranges_meta.unlink(missing_ok=True)
+    if prestager is not None:
+        prestager.notify_extraction_complete()
     log(f"{kind} bootstrap complete; compressed download removed")
 
 
@@ -1215,7 +1872,9 @@ def ztreamer_command(root, max_rpcs, max_scans, extra_args=()):
     return args
 
 
-def supervise(root, max_rpcs, max_scans, extra_args=()):
+def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None):
+    if prestager is not None:
+        prestager.notify_extraction_complete()
     env = zakura_environment(root)
     if wallet_rpc():
         # A cookie from an earlier start is invalid; wait for Zakura's new one.
@@ -1256,7 +1915,12 @@ def supervise(root, max_rpcs, max_scans, extra_args=()):
         if now - waiting_since > timeout:
             raise StackError("Zakura did not reach RPC readiness before RPC_READY_TIMEOUT")
         time.sleep(ZAKURA_POLL_SECONDS)
-    args = ztreamer_command(root, max_rpcs, max_scans, extra_args)
+    effective_extra = list(extra_args)
+    if prestager is not None and prestager.loopback_url:
+        prestager.handoff_to_consumer()
+        effective_extra = override_replicate_from(effective_extra, prestager.loopback_url)
+        log(f"Serving pre-staged Ztreamer snapshot cache via loopback ({prestager.cached_summary()})")
+    args = ztreamer_command(root, max_rpcs, max_scans, effective_extra)
     progress("starting", "ztreamer")
     log(f"Starting ztreamerd against the bundled {network()} Zakura RPC")
     ztreamer = spawn(args)
@@ -1268,6 +1932,9 @@ def supervise(root, max_rpcs, max_scans, extra_args=()):
                 if wallet_rpc():
                     publish_cookie()
                 served = health()
+                if prestager is not None:
+                    prestager.close(remove_cache=True)
+                    prestager = None
                 progress("ready", compact_block_height=served)
                 interval = STEADY_HEALTH_INTERVAL
             except (OSError, ValueError, StackError) as error:
@@ -1322,12 +1989,17 @@ def run():
     legacy = root / "lightwalletd"
     if legacy.exists():
         log(f"Preserving existing legacy directory {legacy}; remove it manually once ztreamer is healthy")
-    if network() == "mainnet":
-        bootstrap("zakura", root, os.environ.get("ZAKURA_SNAPSHOT_MANIFEST", ZAKURA_MANIFEST),
-                  chunk_bytes, reserve_bytes)
-    else:
-        log("Public Testnet: syncing from peers, without Mainnet snapshots")
-    supervise(root, max_rpcs, max_scans, extra_args)
+    prestager = create_ztreamer_prestage(root, reserve_bytes) if network() == "mainnet" else None
+    try:
+        if network() == "mainnet":
+            bootstrap("zakura", root, os.environ.get("ZAKURA_SNAPSHOT_MANIFEST", ZAKURA_MANIFEST),
+                      chunk_bytes, reserve_bytes, prestager=prestager)
+        else:
+            log("Public Testnet: syncing from peers, without Mainnet snapshots")
+        supervise(root, max_rpcs, max_scans, extra_args, prestager=prestager)
+    finally:
+        if prestager is not None:
+            prestager.close(remove_cache=False)
 
 
 def main():

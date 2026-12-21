@@ -1245,6 +1245,232 @@ class SupervisorTests(unittest.TestCase):
                            if phase == "ready" and fields.get("compact_block_height") == 199]
             self.assertEqual(ready_times, [13.0, 45.0, 75.0])
 
+    def _populate_ztreamer_snapshot(self, server, prefix="/mainnet"):
+        manifest_rel = "manifests/2026-12-21T040019Z.json"
+        blobs = {}
+        entries = []
+        for idx, start_h in enumerate((0, 1000, 2000, 3000)):
+            payload = (f"range-{start_h}-".encode() + bytes([(idx + 17) * 13 % 251]) * 4096)
+            digest = hashlib.sha256(payload).hexdigest()
+            rel_path = f"ranges/{start_h}-{digest[:8]}.bin"
+            blobs[rel_path] = payload
+            entries.append({
+                "range_version": 1,
+                "start_height": start_h,
+                "end_height": start_h + 999,
+                "blob_digest": digest,
+                "blob_len": len(payload),
+                "epoch_end": idx == 3,
+            })
+        raw_latest = json.dumps({
+            "latest": {"manifest": manifest_rel, "sealed_through": 3999},
+            "signature": "ab" * 64,
+        }).encode()
+        raw_manifest = json.dumps({
+            "network": "Mainnet",
+            "sealed_through": 3999,
+            "manifest_version": 1,
+            "entries": entries,
+        }).encode()
+        raw_sig = b"ed25519-sig-bytes"
+        server["files"][f"{prefix}/latest.json"] = raw_latest
+        server["files"][f"{prefix}/{manifest_rel}"] = raw_manifest
+        server["files"][f"{prefix}/{manifest_rel}.sig"] = raw_sig
+        for rel_path, payload in blobs.items():
+            server["files"][f"{prefix}/{rel_path}"] = payload
+        return manifest_rel, blobs, raw_latest, raw_manifest, raw_sig
+
+    def test_ztreamer_prestage_eligibility_gates_and_replicate_override(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "bootstrap").mkdir()
+            (root / "ztreamer-index").mkdir()
+
+            # Peer host:port replication must never be intercepted by HTTP pre-staging.
+            stale_cache = root / "bootstrap/ztreamer-cache"
+            stale_cache.mkdir()
+            (stale_cache / "latest.json").write_text("{}")
+            with patch.dict(os.environ, {"ZTREAMER_REPLICATE_FROM": "peer.example:9067"}, clear=True):
+                self.assertIsNone(stack.create_ztreamer_prestage(root, 0))
+            self.assertFalse(stale_cache.exists())
+
+            # Testnet never uses Mainnet snapshot pre-staging.
+            with patch.dict(os.environ, {"ZOVEREIGN_NETWORK": "testnet"}, clear=True):
+                self.assertIsNone(stack.create_ztreamer_prestage(root, 0))
+
+            # An already-initialized LMDB index skips pre-staging and removes any leftover cache.
+            stale_cache.mkdir()
+            (stale_cache / "latest.json").write_text("{}")
+            (root / "ztreamer-index/data.mdb").write_bytes(b"sealed-lmdb")
+            with patch.dict(os.environ, {"ZTREAMER_REPLICATE_FROM": "https://snapshot.ztreamer.sh/mainnet"}, clear=True):
+                self.assertIsNone(stack.create_ztreamer_prestage(root, 0))
+            self.assertFalse(stale_cache.exists())
+
+            # --replicate-from must appear exactly once when overriding a custom HTTP(S) snapshot mirror.
+            replaced = stack.override_replicate_from(
+                ["--replicate-from", "https://mirror.example/mainnet", "--snapshot-key", "a" * 64],
+                "http://127.0.0.1:43210/snapshot",
+            )
+            self.assertEqual(
+                replaced,
+                ["--replicate-from", "http://127.0.0.1:43210/snapshot", "--snapshot-key", "a" * 64],
+            )
+
+    def test_ztreamer_prestage_defers_under_tight_extraction_disk_and_resumes_after_unlink(self):
+        with tempfile.TemporaryDirectory() as temporary, publisher() as server:
+            root = Path(temporary)
+            (root / "bootstrap").mkdir()
+            (root / "ztreamer-index").mkdir()
+            manifest_rel, blobs, _, _, _ = self._populate_ztreamer_snapshot(server)
+            free_now = shutil.disk_usage(root).free
+
+            # Leave room for post-unlink caching (free_now - 1 MiB > reserve), while passing a large
+            # compressed_archive_bytes to begin_during_extraction so extraction headroom surplus == 0.
+            reserve = max(0, free_now - 64 * 1024 * 1024)
+            with patch.dict(os.environ, {"ZTREAMER_REPLICATE_FROM": server["url"] + "/mainnet"}, clear=True):
+                prestager = stack.create_ztreamer_prestage(root, reserve)
+                self.assertIsNotNone(prestager)
+                try:
+                    prestager.begin_during_extraction(compressed_archive_bytes=free_now)
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if (prestager.cache_dir / manifest_rel).is_file():
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue((prestager.cache_dir / manifest_rel).is_file())
+                    time.sleep(0.2)
+                    # No range blobs may be written while extraction headroom is tight.
+                    self.assertEqual(list((prestager.cache_dir / "ranges").glob("*.bin")), [])
+
+                    # Simulate .part removal freeing headroom after extract() completes.
+                    prestager.notify_extraction_complete()
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if len(list((prestager.cache_dir / "ranges").glob("*.bin"))) == len(blobs):
+                            break
+                        time.sleep(0.05)
+                    for rel_path, expected in blobs.items():
+                        self.assertEqual((prestager.cache_dir / rel_path).read_bytes(), expected)
+                finally:
+                    prestager.close(remove_cache=True)
+            self.assertFalse((root / "bootstrap/ztreamer-cache").exists())
+
+    def test_ztreamer_prestage_loopback_hits_range_requests_read_through_misses_and_ready_cleanup(self):
+        from urllib.error import HTTPError as UrlHTTPError
+        from urllib.request import Request as UrlRequest, urlopen as url_open
+
+        with tempfile.TemporaryDirectory() as temporary, publisher() as server:
+            root = Path(temporary)
+            (root / "bootstrap").mkdir()
+            (root / "ztreamer-index").mkdir()
+            stack.STATUS_ROOT = root
+            try:
+                stack.progress("syncing", "zakura", message="catching up")
+                manifest_rel, blobs, raw_latest, raw_manifest, _ = self._populate_ztreamer_snapshot(server)
+                blob_paths = sorted(blobs.keys())
+
+                with patch.dict(os.environ, {"ZTREAMER_REPLICATE_FROM": server["url"] + "/mainnet"}, clear=True):
+                    prestager = stack.create_ztreamer_prestage(root, 0)
+                    self.assertIsNotNone(prestager)
+                    try:
+                        prestager.begin_during_extraction(compressed_archive_bytes=1024)
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline:
+                            if all((prestager.cache_dir / rel).is_file() for rel in blob_paths):
+                                break
+                            time.sleep(0.05)
+                        for rel in blob_paths:
+                            self.assertTrue((prestager.cache_dir / rel).is_file())
+
+                        # Additive status telemetry must preserve primary phase/service unchanged.
+                        with patch.object(stack, "blockchain_info", side_effect=OSError("starting")):
+                            observed_status = stack.status(root)
+                        self.assertEqual(observed_status["phase"], "syncing")
+                        self.assertEqual(observed_status["service"], "zakura")
+                        self.assertEqual(observed_status["ztreamer_cached_bytes"], sum(len(v) for v in blobs.values()))
+                        self.assertEqual(observed_status["ztreamer_total_bytes"], sum(len(v) for v in blobs.values()))
+
+                        # Handoff to ztreamerd and evict one cached blob to exercise read-through miss + Range.
+                        prestager.handoff_to_consumer()
+                        hit_rel = blob_paths[0]
+                        miss_rel = blob_paths[-1]
+                        (prestager.cache_dir / miss_rel).unlink()
+                        server["requests"].clear()
+
+                        # Cached metadata & blob must be served from local disk (0 upstream requests),
+                        # supporting both HTTP 200 (offset 0) and HTTP 206 (Range: bytes=offset-).
+                        with url_open(f"{prestager.loopback_url}/latest.json", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            self.assertEqual(resp.read(), raw_latest)
+                        with url_open(f"{prestager.loopback_url}/{manifest_rel}", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            self.assertEqual(resp.read(), raw_manifest)
+                        with url_open(f"{prestager.loopback_url}/{hit_rel}", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            self.assertEqual(resp.read(), blobs[hit_rel])
+                        with url_open(UrlRequest(f"{prestager.loopback_url}/{hit_rel}", headers={"Range": "bytes=12-"}), timeout=5) as resp:
+                            self.assertEqual(resp.status, 206)
+                            self.assertEqual(resp.read(), blobs[hit_rel][12:])
+                        self.assertEqual(server["requests"], [])
+
+                        # Uncached tail blob must transparently read through from upstream (both 200 and 206).
+                        with url_open(f"{prestager.loopback_url}/{miss_rel}", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            self.assertEqual(resp.read(), blobs[miss_rel])
+                        with url_open(UrlRequest(f"{prestager.loopback_url}/{miss_rel}", headers={"Range": "bytes=8-31"}), timeout=5) as resp:
+                            self.assertEqual(resp.status, 206)
+                            self.assertEqual(resp.read(), blobs[miss_rel][8:32])
+                        self.assertEqual(len([p for p, _ in server["requests"] if p.endswith(miss_rel)]), 2)
+
+                        # Unsafe or unexpected paths on loopback server must return 404.
+                        for bad_path in ("/snapshot/../latest.json", "/snapshot/ranges/../../etc/passwd", "/other/latest.json"):
+                            with self.assertRaises(UrlHTTPError) as ctx:
+                                url_open(f"http://127.0.0.1:{prestager.server.server_port}{bad_path}", timeout=5)
+                            try:
+                                self.assertEqual(ctx.exception.code, 404)
+                            finally:
+                                ctx.exception.close()
+
+                        # Supervise wires --replicate-from to loopback and cleans up cache once health() is ready.
+                        spawned_args = []
+                        clock = [0.0]
+
+                        class FakeChild:
+                            def __init__(self, exit_after=None):
+                                self.exit_after = exit_after
+
+                            def poll(self):
+                                return 1 if (self.exit_after is not None and clock[0] >= self.exit_after) else None
+
+                        kids = [FakeChild(), FakeChild(exit_after=5.0)]
+
+                        def fake_spawn(cmd_args, **_kw):
+                            spawned_args.append(list(cmd_args))
+                            return kids.pop(0)
+
+                        with patch.object(stack.time, "monotonic", side_effect=lambda: clock[0]), \
+                                patch.object(stack.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                                patch.object(stack, "spawn", side_effect=fake_spawn), \
+                                patch.object(stack, "blockchain_info", return_value={"chain": "main", "pruned": False, "blocks": 200, "estimatedheight": 200}), \
+                                patch.object(stack, "health", return_value=199):
+                            with self.assertRaisesRegex(stack.StackError, "ztreamerd exited"):
+                                stack.supervise(
+                                    root, 32, 4,
+                                    ["--replicate-from", server["url"] + "/mainnet"],
+                                    prestager=prestager,
+                                )
+
+                        ztreamer_cmd = spawned_args[1]
+                        self.assertEqual(ztreamer_cmd.count("--replicate-from"), 1)
+                        repl_url = ztreamer_cmd[ztreamer_cmd.index("--replicate-from") + 1]
+                        self.assertTrue(repl_url.startswith("http://127.0.0.1:"))
+                        self.assertFalse((root / "bootstrap/ztreamer-cache").exists())
+                        self.assertIsNone(prestager.loopback_url)
+                    finally:
+                        prestager.close(remove_cache=True)
+            finally:
+                stack.STATUS_ROOT = None
+
     def test_bootstrap_shutdown_restart_and_child_failure(self):
         with tempfile.TemporaryDirectory() as temporary, publisher() as server:
             fixtures(server)
