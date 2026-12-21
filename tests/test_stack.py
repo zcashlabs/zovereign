@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise bootstrap failure paths and the complete supervisor with small fixtures."""
 
+import atexit
 from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,9 +29,32 @@ stack = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(stack)
 
 
-def archive(entries):
+def ensure_native_extractor():
+    """Compile docker/extract.rs for local host test runs when not already in the container PATH."""
+    existing = shutil.which("zovereign-extract")
+    if existing:
+        return Path(existing)
+    source = MODULE.parent / "extract.rs"
+    rustc = shutil.which("rustc")
+    if not source.is_file() or not rustc:
+        return None
+    build_dir = tempfile.TemporaryDirectory()
+    atexit.register(build_dir.cleanup)
+    binary = Path(build_dir.name) / "zovereign-extract"
+    subprocess.run(
+        [rustc, "--edition=2021", "-D", "warnings", "-C", "opt-level=2", str(source), "-o", str(binary)],
+        check=True,
+    )
+    os.environ["PATH"] = f"{build_dir.name}{os.pathsep}{os.environ.get('PATH', '')}"
+    return binary
+
+
+NATIVE_EXTRACTOR = ensure_native_extractor()
+
+
+def archive(entries, tar_format=tarfile.DEFAULT_FORMAT):
     stream = io.BytesIO()
-    with tarfile.open(fileobj=stream, mode="w") as output:
+    with tarfile.open(fileobj=stream, mode="w", format=tar_format) as output:
         for name, data in entries.items():
             entry = tarfile.TarInfo(name)
             if isinstance(data, tarfile.TarInfo):
@@ -605,18 +629,191 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(existing.read_text(), "valuable data")
 
     def test_unsafe_tar_members_are_rejected(self):
-        link = tarfile.TarInfo("state/link")
-        link.type = tarfile.SYMTYPE
-        link.linkname = "../../escape"
-        for entries in ({"../escape": b"bad"}, {"/tmp/escape": b"bad"}, {"state/link": link}, {"db/other": b"bad"}):
-            with self.subTest(entries=entries):
-                source = self.root / "unsafe.tar.zst"
-                source.write_bytes(archive(entries))
-                staging = self.root / "staging"
-                staging.mkdir(exist_ok=True)
-                with self.assertRaises(stack.StackError):
-                    stack.extract("zakura", source, staging, 0)
-                self.assertFalse((self.root / "escape").exists())
+        symlink = tarfile.TarInfo("state/symlink")
+        symlink.type = tarfile.SYMTYPE
+        symlink.linkname = "../../escape"
+        hardlink = tarfile.TarInfo("state/hardlink")
+        hardlink.type = tarfile.LNKTYPE
+        hardlink.linkname = "state/v35/mainnet/CURRENT"
+        fifo = tarfile.TarInfo("state/fifo")
+        fifo.type = tarfile.FIFOTYPE
+        chardev = tarfile.TarInfo("state/chardev")
+        chardev.type = tarfile.CHRTYPE
+        blkdev = tarfile.TarInfo("state/blkdev")
+        blkdev.type = tarfile.BLKTYPE
+        unsafe_cases = (
+            {"../escape": b"bad"},
+            {"./../escape": b"bad"},
+            {"state/../../escape": b"bad"},
+            {"/tmp/escape": b"bad"},
+            {"db/other": b"bad"},
+            {"./db/other": b"bad"},
+            {"state/symlink": symlink},
+            {"state/hardlink": hardlink},
+            {"state/fifo": fifo},
+            {"state/chardev": chardev},
+            {"state/blkdev": blkdev},
+        )
+        for use_native in (True, False):
+            for idx, entries in enumerate(unsafe_cases):
+                with self.subTest(native=use_native, case=idx):
+                    source = self.root / f"unsafe-{use_native}-{idx}.tar.zst"
+                    source.write_bytes(archive(entries))
+                    staging = self.root / f"staging-{use_native}-{idx}"
+                    staging.mkdir()
+                    patcher = (
+                        contextmanager(lambda: (yield))()
+                        if use_native
+                        else patch.object(stack.shutil, "which", return_value=None)
+                    )
+                    with patcher, self.assertRaises(stack.StackError):
+                        stack.extract("zakura", source, staging, 0)
+                    self.assertFalse((self.root / "escape").exists())
+                    self.assertEqual(len(stack.CHILDREN), 0)
+
+    def test_native_extractor_handles_pax_long_paths_docker_cp_roots_and_strips_suid(self):
+        if os.environ.get("STACK_MODULE"):
+            self.assertEqual(shutil.which("zovereign-extract"), "/usr/local/bin/zovereign-extract")
+        else:
+            self.assertIsNotNone(shutil.which("zovereign-extract"))
+        version_out = subprocess.check_output(["zovereign-extract", "--version"], text=True).strip()
+        self.assertTrue(version_out.startswith("zovereign-extract "))
+
+        long_dir = "state/v35/mainnet/" + ("segment_" * 20) + "deep"
+        long_file = f"{long_dir}/" + ("a" * 110) + ".sst"
+        large_payload = os.urandom(5 * 1024 * 1024 + 321)  # Crosses the 4 MiB streaming buffer boundary.
+
+        for fmt_name, tar_format in (("pax", tarfile.PAX_FORMAT), ("gnu", tarfile.GNU_FORMAT), ("ustar", tarfile.USTAR_FORMAT)):
+            if fmt_name == "ustar":
+                entry_path = "state/v35/mainnet/" + ("p" * 110) + "/" + ("f" * 80) + ".sst"
+            else:
+                entry_path = long_file
+            with self.subTest(format=fmt_name):
+                raw_tar = io.BytesIO()
+                with tarfile.open(fileobj=raw_tar, mode="w", format=tar_format) as tf:
+                    root_dir = tarfile.TarInfo("./")
+                    root_dir.type = tarfile.DIRTYPE
+                    root_dir.mode = 0o755
+                    tf.addfile(root_dir)
+
+                    base_entries = {
+                        "./state/v35/mainnet/CURRENT": b"MANIFEST-000001\n",
+                        "state/v35/mainnet/MANIFEST-000001": b"manifest",
+                        entry_path: large_payload,
+                        **{
+                            f"./state/v35/mainnet/static_files/static_file_transactions_1_499999{ext}": b"fixture"
+                            for ext in ("", ".conf", ".off", ".blk", ".sum")
+                        },
+                    }
+                    for name, payload in base_entries.items():
+                        info = tarfile.TarInfo(name)
+                        info.size = len(payload)
+                        info.mode = 0o6755  # Include setuid + setgid + sticky bits to verify stripping.
+                        if tar_format == tarfile.PAX_FORMAT:
+                            info.pax_headers["SCHILY.xattr.user.test"] = "ok"
+                        tf.addfile(info, io.BytesIO(payload))
+
+                compressed = subprocess.check_output(["zstd", "-q", "-c"], input=raw_tar.getvalue())
+                source = self.root / f"valid-{fmt_name}.tar.zst"
+                source.write_bytes(compressed)
+                staging = self.root / f"restore-{fmt_name}"
+                staging.mkdir()
+                stack.extract("zakura", source, staging, 0)
+                self.assertTrue(stack.valid_database("zakura", staging))
+                extracted = staging / entry_path
+                self.assertEqual(extracted.read_bytes(), large_payload)
+                self.assertEqual(extracted.stat().st_mode & 0o7000, 0)
+
+    def test_native_extractor_parses_over_8gib_pax_and_gnu_base256_sizes_and_corrupt_streams(self):
+        self.assertIsNotNone(shutil.which("zovereign-extract"))
+        ten_gib = 10 * 1024**3  # Exceeds the 8 GiB - 1 (077777777777) octal ustar limit.
+
+        def single_header_tar(tar_format):
+            buf = bytearray()
+            info = tarfile.TarInfo("state/v35/mainnet/static_files/static_file_transactions_1_499999")
+            info.size = ten_gib
+            info.mode = 0o644
+            buf.extend(info.tobuf(tar_format))
+            return bytes(buf)
+
+        for fmt_name, tar_format in (("pax", tarfile.PAX_FORMAT), ("gnu_base256", tarfile.GNU_FORMAT)):
+            with self.subTest(over_8gib_format=fmt_name):
+                staging = self.root / f"large-{fmt_name}"
+                staging.mkdir()
+                free_now = shutil.disk_usage(staging).free
+                # Leave 5 GiB of headroom above reserve_bytes: a truncated 32-bit/0-byte size would
+                # pass the reserve check, whereas the true 10 GiB header size must trip it immediately.
+                reserve = max(0, free_now - 5 * 1024**3)
+                compressed = subprocess.check_output(["zstd", "-q", "-c"], input=single_header_tar(tar_format))
+                source = self.root / f"ten-gib-{fmt_name}.tar.zst"
+                source.write_bytes(compressed)
+                with self.assertRaisesRegex(stack.StackError, "Insufficient free disk to extract snapshot"):
+                    stack.extract("zakura", source, staging, reserve)
+
+        # Corrupt tar header checksum must be rejected.
+        valid_tar = bytearray()
+        with tarfile.open(fileobj=io.BytesIO(), mode="w") as _:
+            info = tarfile.TarInfo("state/v35/mainnet/CURRENT")
+            payload = b"MANIFEST-000001\n"
+            info.size = len(payload)
+            valid_tar.extend(info.tobuf(tarfile.USTAR_FORMAT))
+            valid_tar.extend(payload.ljust(512, b"\0"))
+            valid_tar.extend(b"\0" * 1024)
+        corrupt_tar = bytearray(valid_tar)
+        corrupt_tar[0] ^= 0x01
+        corrupt_src = self.root / "corrupt-header.tar.zst"
+        corrupt_src.write_bytes(subprocess.check_output(["zstd", "-q", "-c"], input=bytes(corrupt_tar)))
+        staging_corrupt = self.root / "staging-corrupt"
+        staging_corrupt.mkdir()
+        with self.assertRaisesRegex(stack.StackError, "checksum"):
+            stack.extract("zakura", corrupt_src, staging_corrupt, 0)
+
+        # Corrupt zstd frame trailer after valid tar end-of-archive blocks must fail decompression.
+        good_zst = bytearray(subprocess.check_output(["zstd", "--check", "-q", "-c"], input=bytes(valid_tar)))
+        good_zst[-1] ^= 0xFF
+        bad_zst_src = self.root / "corrupt-trailer.tar.zst"
+        bad_zst_src.write_bytes(bytes(good_zst))
+        staging_bad_zst = self.root / "staging-bad-zst"
+        staging_bad_zst.mkdir()
+        with self.assertRaisesRegex(stack.StackError, "Zstandard archive decompression failed"):
+            stack.extract("zakura", bad_zst_src, staging_bad_zst, 0)
+
+    def test_extraction_disk_reserve_exhaustion_cleans_staging_and_retains_archive(self):
+        with publisher() as server:
+            # Highly compressible 128 KiB payload (<1 KiB compressed) so download() passes
+            # the compressed-size disk check while extract() trips on uncompressed size + reserve.
+            compressible = archive({
+                "state/v35/mainnet/CURRENT": b"MANIFEST-000001\n",
+                "state/v35/mainnet/MANIFEST-000001": b"manifest",
+                "state/v35/mainnet/000001.sst": b"Z" * (128 * 1024),
+                **{
+                    f"state/v35/mainnet/static_files/static_file_transactions_1_499999{ext}": b"fixture"
+                    for ext in ("", ".conf", ".off", ".blk", ".sum")
+                },
+            })
+            node_info = {
+                "network": "mainnet",
+                "snapshot_kind": "archive",
+                "roles": ["latest"],
+                "height": 100,
+                "zakura_version": "1.9.3",
+                "db_major": 35,
+                "size_bytes": len(compressible),
+                "sha256": hashlib.sha256(compressible).hexdigest(),
+                "url": server["url"] + "/node.tar.zst",
+            }
+            server["files"].update({
+                "/node.tar.zst": compressible,
+                "/node.json": json.dumps([node_info]).encode(),
+            })
+            free_now = shutil.disk_usage(self.root).free
+            reserve = free_now - len(compressible) - 16 * 1024
+            with self.assertRaisesRegex(stack.StackError, "Insufficient free disk to extract snapshot"):
+                stack.bootstrap("zakura", self.root, server["url"] + "/node.json", 65536, reserve)
+            self.assertFalse((self.root / "zakura").exists())
+            self.assertFalse((self.root / "bootstrap/zakura.restore").exists())
+            self.assertTrue((self.root / "bootstrap/zakura.tar.zst.part").is_file())
+            self.assertEqual((self.root / "bootstrap/zakura.tar.zst.part").read_bytes(), compressible)
 
     def test_missing_database_cleans_staging_but_keeps_download(self):
         with publisher() as server:
