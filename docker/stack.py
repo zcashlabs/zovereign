@@ -26,6 +26,12 @@ RPC_URL = "http://127.0.0.1:8232"
 WALLET_RPC_DIR = Path("/wallet-rpc")
 COOKIE_NAME = ".cookie"
 RUNTIME_UID = 10001
+ZAKURA_POLL_SECONDS = 2
+ZAKURA_PROGRESS_INTERVAL = 5
+ZAKURA_LOG_INTERVAL = 30
+INITIAL_HEALTH_DELAY = 1
+STARTUP_HEALTH_INTERVAL = 2
+STEADY_HEALTH_INTERVAL = 30
 CHILDREN = set()
 VOLUME_LOCK = None
 STATUS_ROOT = None
@@ -867,7 +873,9 @@ def supervise(root, max_rpcs, max_scans, extra_args=()):
         log("Starting Zakura; RPC is private at 127.0.0.1:8232")
     zakura = spawn(["zakurad", "start"], env=env)
     waiting_since = time.monotonic()
-    last_report = 0
+    next_progress = waiting_since
+    next_log = waiting_since
+    last_sync_phase = None
     timeout = positive_int(os.environ.get("RPC_READY_TIMEOUT", "86400"), "RPC_READY_TIMEOUT")
     while True:
         if zakura.poll() is not None:
@@ -878,32 +886,41 @@ def supervise(root, max_rpcs, max_scans, extra_args=()):
                 publish_cookie()
             if near_tip(info):
                 break
+            sync_phase = "catch_up"
             sync_status = f"Zakura catch-up: height {info['blocks']}, estimated tip {info.get('estimatedheight')}"
         except (OSError, ValueError, StackError) as error:
+            sync_phase = "waiting_rpc"
             sync_status = f"Waiting for Zakura RPC: {error}"
-        if time.monotonic() - last_report > 30:
+        now = time.monotonic()
+        phase_changed = sync_phase != last_sync_phase
+        if phase_changed or now >= next_progress:
             progress("syncing", "zakura", message=sync_status)
+            next_progress = now + ZAKURA_PROGRESS_INTERVAL
+        if phase_changed or now >= next_log:
             log(sync_status)
-            last_report = time.monotonic()
-        if time.monotonic() - waiting_since > timeout:
+            next_log = now + ZAKURA_LOG_INTERVAL
+        last_sync_phase = sync_phase
+        if now - waiting_since > timeout:
             raise StackError("Zakura did not reach RPC readiness before RPC_READY_TIMEOUT")
-        time.sleep(2)
+        time.sleep(ZAKURA_POLL_SECONDS)
     args = ztreamer_command(root, max_rpcs, max_scans, extra_args)
     progress("starting", "ztreamer")
     log(f"Starting ztreamerd against the bundled {network()} Zakura RPC")
     ztreamer = spawn(args)
     log("Both processes started; Docker health becomes healthy when compact blocks can be served near the node tip")
-    last_health = 0
+    next_health = time.monotonic() + INITIAL_HEALTH_DELAY
     while zakura.poll() is None and ztreamer.poll() is None:
-        if time.monotonic() - last_health >= 30:
+        if time.monotonic() >= next_health:
             try:
                 if wallet_rpc():
                     publish_cookie()
                 served = health()
                 progress("ready", compact_block_height=served)
+                interval = STEADY_HEALTH_INTERVAL
             except (OSError, ValueError, StackError) as error:
                 progress("syncing", "ztreamer", message=str(error))
-            last_health = time.monotonic()
+                interval = STARTUP_HEALTH_INTERVAL
+            next_health = time.monotonic() + interval
         time.sleep(1)
     failed = "Zakura" if zakura.poll() is not None else "ztreamerd"
     raise StackError(f"{failed} exited; stopping the other service so Docker can restart the complete stack")

@@ -835,6 +835,82 @@ class RealBinaryTests(unittest.TestCase):
 
 
 class SupervisorTests(unittest.TestCase):
+    def test_supervise_fast_readiness_polling_and_steady_state_backoff(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            clock = [0.0]
+            progress_events = []
+            logs = []
+            health_times = []
+
+            class FakeChild:
+                def __init__(self, exit_after=None):
+                    self.exit_after = exit_after
+
+                def poll(self):
+                    if self.exit_after is not None and clock[0] >= self.exit_after:
+                        return 1
+                    return None
+
+            children = [FakeChild(), FakeChild(exit_after=76.0)]
+
+            def fake_spawn(_args, **_kwargs):
+                return children.pop(0)
+
+            def fake_sleep(seconds):
+                clock[0] += seconds
+
+            def fake_progress(phase, service=None, **fields):
+                progress_events.append((clock[0], phase, service, fields))
+
+            def fake_log(message):
+                logs.append((clock[0], message))
+
+            def fake_blockchain_info():
+                if clock[0] < 2.0:
+                    raise OSError("connection refused")
+                if clock[0] < 10.0:
+                    return {"chain": "main", "pruned": False, "blocks": 100 + int(clock[0]), "estimatedheight": 200}
+                return {"chain": "main", "pruned": False, "blocks": 200, "estimatedheight": 200}
+
+            def fake_health():
+                health_times.append(clock[0])
+                if clock[0] in (11.0, 43.0):
+                    raise stack.StackError("ztreamer has not caught up to the bundled node")
+                return 199
+
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(stack.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(stack.time, "sleep", side_effect=fake_sleep), \
+                    patch.object(stack, "spawn", side_effect=fake_spawn), \
+                    patch.object(stack, "progress", side_effect=fake_progress), \
+                    patch.object(stack, "log", side_effect=fake_log), \
+                    patch.object(stack, "blockchain_info", side_effect=fake_blockchain_info), \
+                    patch.object(stack, "health", side_effect=fake_health):
+                with self.assertRaisesRegex(stack.StackError, "ztreamerd exited"):
+                    stack.supervise(root, 32, 4)
+
+            # Zakura startup reports immediately (even at monotonic == 0.0), updates immediately
+            # on RPC -> catch-up transition (t=2s), refreshes status on the 5s cadence (t=8s),
+            # and throttles catch-up logs rather than logging every 2s poll.
+            zakura_sync = [(t, fields["message"]) for t, phase, svc, fields in progress_events
+                           if phase == "syncing" and svc == "zakura"]
+            self.assertEqual([t for t, _ in zakura_sync], [0.0, 2.0, 8.0])
+            self.assertIn("Waiting for Zakura RPC", zakura_sync[0][1])
+            self.assertIn("Zakura catch-up: height 102", zakura_sync[1][1])
+            self.assertIn("Zakura catch-up: height 108", zakura_sync[2][1])
+            zakura_logs = [t for t, msg in logs if "Zakura catch-up" in msg or "Waiting for Zakura RPC" in msg]
+            self.assertEqual(zakura_logs, [0.0, 2.0])
+
+            # Ztreamer spawns at t=10s ("starting" is not clobbered at t=10s), first probe runs at
+            # t=11s (+1s), retries every 2s until ready at t=13s, backs off to 30s (t=43s), drops
+            # back to 2s on transient failure (t=45s), and resumes 30s steady-state checks (t=75s).
+            self.assertIn((10.0, "starting", "ztreamer", {}), progress_events)
+            self.assertEqual(health_times, [11.0, 13.0, 43.0, 45.0, 75.0])
+            ready_times = [t for t, phase, _svc, fields in progress_events
+                           if phase == "ready" and fields.get("compact_block_height") == 199]
+            self.assertEqual(ready_times, [13.0, 45.0, 75.0])
+
     def test_bootstrap_shutdown_restart_and_child_failure(self):
         with tempfile.TemporaryDirectory() as temporary, publisher() as server:
             fixtures(server)
