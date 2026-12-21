@@ -136,4 +136,12 @@ zovereign --testnet status --watch
 
 See the [NU8 test guide](docs/testing/nu8.md#5-run-public-testnet-independently) for Testnet verification checks.
 
-[Node commands](docs/cli.md#commands) · [Project website](https://zcashlabs.github.io/zovereign/) · [Contributing](CONTRIBUTING.md)
+## First-setup benchmark
+
+On a fresh bare-metal Linux `x86_64` host (Intel Xeon E-2286G 12T, 31 GiB RAM, 1 TB NVMe, ~106 MiB/s download, measured **21 December 2026** on Zakura `1.10.0` + Ztreamer `v0.4.4`), a full Mainnet bootstrap from published snapshots reached gRPC serving in **1h 27m 56s** and passed Docker health checks in **1h 30m 27s** (`288 GiB` final disk usage):
+
+![Fresh Mainnet snapshot setup timing breakdown (2026-12-21)](benchmarks/assets/mainnet-setup-2026-12-21.png)
+
+Full phase-by-phase breakdown and past runs live in [benchmarks/2026-12-21-mainnet-setup.md](benchmarks/2026-12-21-mainnet-setup.md) and [benchmarks/README.md](benchmarks/README.md). Actual times vary with network bandwidth and SSD throughput.
+
+[Node commands](docs/cli.md#commands) · [Benchmarks](benchmarks/README.md) · [Project website](https://zcashlabs.github.io/zovereign/) · [Contributing](CONTRIBUTING.md)
