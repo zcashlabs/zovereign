@@ -66,9 +66,11 @@ and builds the wallet index locally. Use the separate Testnet profile in the
    `.part` archive. Completed byte intervals (including out-of-order ranges)
    persist across restarts so resuming continues that same snapshot without
    re-downloading finished ranges, even if the publisher's `latest` entry has changed.
-4. Verify the entire compressed archive's SHA-256, then extract into a staging
-   directory. Accept only regular files and directories under `state/`; reject
-   traversal, links, and special files. Require the expected mainnet database.
+4. Complete SHA-256 verification of the entire compressed archive (computed
+   incrementally alongside range downloads and resumed intervals before
+   extraction starts), then extract into a staging directory. Accept only
+   regular files and directories under `state/`; reject traversal, links, and
+   special files. Require the expected mainnet database.
 5. Write provenance to `.bootstrap.json`, rename staging to `/data/zakura`,
    and remove the compressed archive.
 6. Start Zakura in mainnet archive mode. Wait for a working RPC response whose
