@@ -508,6 +508,49 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), server["files"]["/node.tar.zst"])
             self.assertEqual(stack.DEFAULT_DOWNLOAD_WORKERS, 8)
 
+    def test_fresh_download_computes_sha256_inline_without_disk_reread(self):
+        with publisher() as server:
+            fixtures(server)
+            item = stack.choose_snapshot("zakura", server["url"] + "/node.json")
+            source = self.root / "bootstrap/zakura.tar.zst.part"
+            with patch.object(stack, "sha256", side_effect=AssertionError("full-file sha256 must not run")), \
+                    patch.object(stack.os, "pread", wraps=os.pread) as pread_spy:
+                stack.download(item, source, 1024, 0, workers=4)
+            self.assertEqual(pread_spy.call_count, 0)
+            self.assertEqual(source.read_bytes(), server["files"]["/node.tar.zst"])
+
+    def test_resumed_and_budget_exceeded_ranges_overlap_pread_and_catch_corruption(self):
+        with publisher() as server:
+            fixtures(server)
+            item = stack.choose_snapshot("zakura", server["url"] + "/node.json")
+            expected = server["files"]["/node.tar.zst"]
+            source = self.root / "bootstrap/zakura.tar.zst.part"
+            meta = stack.ranges_metadata_path(source)
+            # Pre-populate two non-adjacent intervals on disk; cap RAM cache to 1 chunk (2048 B)
+            # so out-of-order chunks beyond the RAM budget also exercise os.pread fallback.
+            seeded = bytearray(len(expected))
+            seeded[:2048] = expected[:2048]
+            seeded[4096:6144] = expected[4096:6144]
+            source.write_bytes(bytes(seeded))
+            stack.write_json(meta, {"size": len(expected), "intervals": [[0, 2048], [4096, 6144]]})
+            with patch.object(stack, "HASH_CACHE_BYTES", 2048), \
+                    patch.object(stack, "sha256", side_effect=AssertionError("full-file sha256 must not run")), \
+                    patch.object(stack.os, "pread", wraps=os.pread) as pread_spy:
+                stack.download(item, source, 2048, 0, workers=4)
+            self.assertGreater(pread_spy.call_count, 0)
+            self.assertEqual(source.read_bytes(), expected)
+            self.assertFalse(meta.exists())
+
+            # A single flipped bit in a pre-existing resumed prefix must fail verification and clean up.
+            corrupt = bytearray(expected[:2048])
+            corrupt[17] ^= 0x01
+            source.write_bytes(bytes(corrupt))
+            with patch.object(stack, "sha256", side_effect=AssertionError("full-file sha256 must not run")):
+                with self.assertRaisesRegex(stack.StackError, "checksum mismatch"):
+                    stack.download(item, source, 2048, 0, workers=4)
+            self.assertFalse(source.exists())
+            self.assertFalse(meta.exists())
+
     def test_incorrect_ranges_never_append_to_cached_archive(self):
         with publisher() as server, patch.object(stack.time, "sleep"):
             fixtures(server)

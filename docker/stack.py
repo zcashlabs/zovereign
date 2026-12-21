@@ -38,6 +38,8 @@ DEFAULT_DOWNLOAD_WORKERS = 8
 MAX_DOWNLOAD_WORKERS = 16
 DOWNLOAD_BUFFER_BYTES = 1024 * 1024
 MAX_PRE_HEADER_BYTES = 4 * 1024 * 1024
+HASH_CACHE_BYTES = 512 * 1024 * 1024
+HASH_READ_BYTES = 8 * 1024 * 1024
 CHECKPOINT_BYTES = 2 * 1024**3
 PROGRESS_UPDATE_INTERVAL = 1.0
 CHILDREN = set()
@@ -420,6 +422,7 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
     service = archive.name.split(".")[0]
     progress("downloading", service, completed_bytes=committed_bytes, total_bytes=size)
     log(f"Downloading {archive.name}: {committed_bytes:,}/{size:,} bytes (resuming stored progress; {workers} connections)")
+    actual_sha256 = None
     if todo:
         initial_committed = committed_bytes
         inflight_bytes = 0
@@ -427,10 +430,17 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
         last_progress_at = 0.0
         started_at = time.monotonic()
         state_lock = threading.Lock()
+        hash_cond = threading.Condition(state_lock)
         stop_event = threading.Event()
         active_processes = {}
+        ready_ram_ranges = {}
+        ram_budget_used = 0
+        hashed_offset = 0
+        workers_finished = False
+        digest = hashlib.sha256()
         first_error = None
         threads = []
+        hasher_thread = None
         pool_size = min(workers, len(todo))
         header_files = [archive.with_name(f"{archive.name}.headers-{idx}") for idx in range(pool_size)]
         archive_fd = os.open(archive, os.O_RDWR | os.O_CREAT, 0o644)
@@ -447,16 +457,81 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
             progress("downloading", service, completed_bytes=done, total_bytes=size, **estimate)
             last_progress_at = now
 
-        def add_inflight(delta):
-            nonlocal inflight_bytes
-            if delta == 0:
+        def record_chunk_written(start, buf, mem_chunks, mem_bytes):
+            """Update live byte progress and opportunistically retain in-RAM bytes for inline SHA-256."""
+            nonlocal inflight_bytes, ram_budget_used
+            length = len(buf)
+            with state_lock:
+                inflight_bytes = max(0, inflight_bytes + length)
+                publish_progress(force=False)
+                if mem_chunks is not None:
+                    if start >= hashed_offset and ram_budget_used + length <= HASH_CACHE_BYTES:
+                        ram_budget_used += length
+                        mem_bytes += length
+                        mem_chunks.append(buf)
+                    else:
+                        ram_budget_used = max(0, ram_budget_used - mem_bytes)
+                        mem_bytes = 0
+                        mem_chunks = None
+            return mem_chunks, mem_bytes
+
+        def release_attempt_state(written_bytes, mem_bytes):
+            nonlocal inflight_bytes, ram_budget_used
+            if written_bytes == 0 and mem_bytes == 0:
                 return
             with state_lock:
-                inflight_bytes = max(0, inflight_bytes + delta)
+                inflight_bytes = max(0, inflight_bytes - written_bytes)
+                ram_budget_used = max(0, ram_budget_used - mem_bytes)
                 publish_progress(force=False)
 
+        def hasher():
+            nonlocal hashed_offset, ram_budget_used, first_error
+            try:
+                while not stop_event.is_set() and hashed_offset < size:
+                    ram_entry = None
+                    pread_end = 0
+                    with hash_cond:
+                        for stale_start in [s for s in ready_ram_ranges if s < hashed_offset]:
+                            stale_end, _ = ready_ram_ranges.pop(stale_start)
+                            ram_budget_used = max(0, ram_budget_used - (stale_end - stale_start))
+                        contiguous_end = completed[0][1] if completed and completed[0][0] == 0 else 0
+                        if hashed_offset in ready_ram_ranges:
+                            ram_entry = ready_ram_ranges.pop(hashed_offset)
+                        elif contiguous_end > hashed_offset:
+                            next_ram = min((s for s in ready_ram_ranges if s > hashed_offset), default=contiguous_end)
+                            pread_end = min(contiguous_end, next_ram, hashed_offset + HASH_READ_BYTES)
+                        else:
+                            if workers_finished:
+                                break
+                            hash_cond.wait(timeout=0.2)
+                            continue
+                    if ram_entry is not None:
+                        end_off, chunks = ram_entry
+                        for buf in chunks:
+                            if stop_event.is_set():
+                                return
+                            digest.update(buf)
+                        with hash_cond:
+                            ram_budget_used = max(0, ram_budget_used - (end_off - hashed_offset))
+                            hashed_offset = end_off
+                    elif pread_end > hashed_offset:
+                        data = os.pread(archive_fd, pread_end - hashed_offset, hashed_offset)
+                        if not data:
+                            raise StackError(f"Unexpected end of archive while hashing {archive}")
+                        digest.update(data)
+                        with hash_cond:
+                            hashed_offset += len(data)
+            except BaseException as error:
+                with hash_cond:
+                    if first_error is None:
+                        first_error = error
+                    stop_event.set()
+                    siblings = list(active_processes.values())
+                for sibling in siblings:
+                    stop(sibling, grace=5)
+
         def worker(worker_id):
-            nonlocal committed_bytes, inflight_bytes, bytes_since_checkpoint, completed, first_error
+            nonlocal committed_bytes, inflight_bytes, bytes_since_checkpoint, completed, ram_budget_used, first_error
             headers = header_files[worker_id]
             while not stop_event.is_set():
                 with state_lock:
@@ -480,6 +555,8 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                     headers_checked = False
                     pre_header_chunks = []
                     pre_header_bytes = 0
+                    mem_chunks = []
+                    mem_bytes = 0
                     process = None
                     try:
                         process = spawn(args, stdout=subprocess.PIPE)
@@ -504,7 +581,8 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                                     for pending_buf in pre_header_chunks:
                                         pwrite_all(archive_fd, pending_buf, start + written)
                                         written += len(pending_buf)
-                                        add_inflight(len(pending_buf))
+                                        mem_chunks, mem_bytes = record_chunk_written(
+                                            start, pending_buf, mem_chunks, mem_bytes)
                                     pre_header_chunks.clear()
                                     pre_header_bytes = 0
                                 else:
@@ -515,12 +593,12 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                                     continue
                             pwrite_all(archive_fd, buf, start + written)
                             written += len(buf)
-                            add_inflight(len(buf))
+                            mem_chunks, mem_bytes = record_chunk_written(start, buf, mem_chunks, mem_bytes)
                         result = process.wait()
                         with CHILDREN_LOCK:
                             CHILDREN.discard(process)
                         if stop_event.is_set():
-                            add_inflight(-written)
+                            release_attempt_state(written, mem_bytes)
                             return
                         if result != 0:
                             raise StackError(f"curl exited with status {result}")
@@ -529,43 +607,53 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                         for pending_buf in pre_header_chunks:
                             pwrite_all(archive_fd, pending_buf, start + written)
                             written += len(pending_buf)
-                            add_inflight(len(pending_buf))
+                            mem_chunks, mem_bytes = record_chunk_written(
+                                start, pending_buf, mem_chunks, mem_bytes)
                         if written != expected:
                             raise StackError("Publisher returned an incorrect HTTP byte range or size")
                         checkpoint_snapshot = None
-                        with state_lock:
+                        with hash_cond:
                             inflight_bytes = max(0, inflight_bytes - written)
                             completed = merge_intervals(completed + [[start, end + 1]])
                             committed_bytes = sum(hi - lo for lo, hi in completed)
+                            if mem_chunks is not None and mem_bytes == expected and start >= hashed_offset:
+                                ready_ram_ranges[start] = (end + 1, mem_chunks)
+                            else:
+                                ram_budget_used = max(0, ram_budget_used - mem_bytes)
+                            mem_chunks = None
+                            mem_bytes = 0
                             bytes_since_checkpoint += expected
                             publish_progress(force=True)
                             done_now = committed_bytes
                             if bytes_since_checkpoint >= CHECKPOINT_BYTES:
                                 bytes_since_checkpoint = 0
-                                checkpoint_snapshot = [ list(pair) for pair in completed ]
+                                checkpoint_snapshot = [list(pair) for pair in completed]
+                            hash_cond.notify_all()
                         log(f"{archive.name}: {done_now:,}/{size:,} bytes ({done_now * 100 // size}%)")
                         if checkpoint_snapshot is not None:
                             persist_intervals(archive_fd, meta_path, size, checkpoint_snapshot, truncate=False)
                         break
                     except BaseException as error:
-                        add_inflight(-written)
+                        release_attempt_state(written, mem_bytes)
                         if not isinstance(error, StackError):
-                            with state_lock:
+                            with hash_cond:
                                 if first_error is None:
                                     first_error = error
                                 stop_event.set()
                                 siblings = list(active_processes.values())
+                                hash_cond.notify_all()
                             for sibling in siblings:
                                 stop(sibling, grace=5)
                             return
                         if stop_event.is_set():
                             return
                         if attempt == 5:
-                            with state_lock:
+                            with hash_cond:
                                 if first_error is None:
                                     first_error = error
                                 stop_event.set()
                                 siblings = list(active_processes.values())
+                                hash_cond.notify_all()
                             for sibling in siblings:
                                 stop(sibling, grace=5)
                             return
@@ -581,6 +669,8 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                         headers.unlink(missing_ok=True)
 
         try:
+            hasher_thread = threading.Thread(target=hasher, daemon=True)
+            hasher_thread.start()
             for idx in range(pool_size):
                 thread = threading.Thread(target=worker, args=(idx,), daemon=True)
                 threads.append(thread)
@@ -588,16 +678,32 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
             for thread in threads:
                 while thread.is_alive():
                     thread.join(timeout=0.1)
+            with hash_cond:
+                workers_finished = True
+                hash_cond.notify_all()
             if first_error is not None:
                 raise first_error
+            progress("verifying", service, total_bytes=size)
+            log(f"Verifying SHA-256 of {archive.name}")
+            while hasher_thread.is_alive():
+                hasher_thread.join(timeout=0.1)
+            if first_error is not None:
+                raise first_error
+            if hashed_offset != size:
+                raise StackError(f"Incomplete SHA-256 verification ({hashed_offset}/{size} bytes)")
+            actual_sha256 = digest.hexdigest()
         finally:
             stop_event.set()
-            with state_lock:
+            with hash_cond:
+                workers_finished = True
                 running_procs = list(active_processes.values())
+                hash_cond.notify_all()
             for proc in running_procs:
                 stop(proc, grace=5)
             for thread in threads:
                 thread.join(timeout=5)
+            if hasher_thread is not None:
+                hasher_thread.join(timeout=5)
             for hdr in header_files:
                 hdr.unlink(missing_ok=True)
             try:
@@ -606,9 +712,10 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                 os.close(archive_fd)
     else:
         meta_path.unlink(missing_ok=True)
-    progress("verifying", service, total_bytes=size)
-    log(f"Verifying SHA-256 of {archive.name}")
-    if sha256(archive) != item["sha256"].lower():
+        progress("verifying", service, total_bytes=size)
+        log(f"Verifying SHA-256 of {archive.name}")
+        actual_sha256 = sha256(archive)
+    if actual_sha256 != item["sha256"].lower():
         archive.unlink(missing_ok=True)
         meta_path.unlink(missing_ok=True)
         raise StackError("Snapshot checksum mismatch; discarded the corrupt archive")
