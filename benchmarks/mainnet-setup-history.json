@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "description": "Historical sanitized Mainnet fresh-setup benchmarks for tracking end-to-end and per-phase speedups over time.",
+  "runs": [
+    {
+      "id": "2026-12-21-mainnet-setup",
+      "date": "2026-12-21",
+      "report": "benchmarks/2026-12-21-mainnet-setup.md",
+      "chart": "benchmarks/assets/mainnet-setup-2026-12-21.png",
+      "commit": null,
+      "image_digest": "sha256:0c3122f4e8dc44c3f62ef29f81e77a3b17cdfe8833de55883f32ff843c35e610",
+      "label": "Baseline (3 download connections)",
+      "prs": [],
+      "runtime": {
+        "zakura": "1.10.0",
+        "zakura_db_major": 35,
+        "ztreamer": "v0.4.4"
+      },
+      "host": {
+        "os": "Ubuntu 24.04.5 LTS",
+        "arch": "x86_64",
+        "cpu": "Intel Xeon E-2286G (12T @ 4.00 GHz)",
+        "ram_gib": 31,
+        "storage": "1 TB NVMe SSD (Micron_2200_MTFDHBA1T0TCK)"
+      },
+      "config": {
+        "download_connections": 3,
+        "inline_sha256": false,
+        "native_rust_tar": false,
+        "ztreamer_prestage": false,
+        "health_interval_seconds": 30
+      },
+      "snapshots": {
+        "zakura_archive": "zakura-mainnet-20261220T130840Z-3696753.tar.zst",
+        "zakura_height": 3696753,
+        "zakura_bytes": 276943560172,
+        "ztreamer_epochs": 422,
+        "ztreamer_ranges": 3698,
+        "ztreamer_end_height": 3697999,
+        "ztreamer_bytes": 18323565706
+      },
+      "phases_seconds": {
+        "zakura_download": 2501.0,
+        "sha256_verify": 972.0,
+        "zstd_extract_install": 923.0,
+        "zakura_startup_rpc": 40.0,
+        "ztreamer_import": 840.0,
+        "ztreamer_catchup": 0.12,
+        "health_settle": 151.0
+      },
+      "totals_seconds": {
+        "to_grpc_serving": 5276.0,
+        "to_docker_healthy": 5427.0,
+        "non_download_work": 2926.0
+      },
+      "throughput_mib_s": {
+        "zakura_download_avg": 105.6,
+        "sha256_verify_avg": 271.9,
+        "ztreamer_import_avg": 20.8
+      },
+      "final_disk_gib": 288
+    },
+    {
+      "id": "2026-12-22-mainnet-setup",
+      "date": "2026-12-22",
+      "report": "benchmarks/2026-12-22-mainnet-setup.md",
+      "chart": "benchmarks/assets/mainnet-setup-2026-12-22.png",
+      "commit": "3003992",
+      "image_digest": "sha256:bb363dbc780b4e97429eae705e59b5739181e0d7e8086383606a137c721e6348",
+      "label": "PRs #72-#77 (8 conn, inline SHA-256, Rust tar, Ztreamer pre-stage, fast readiness)",
+      "prs": [72, 73, 74, 75, 76, 77],
+      "runtime": {
+        "zakura": "1.10.0",
+        "zakura_db_major": 35,
+        "ztreamer": "v0.4.4"
+      },
+      "host": {
+        "os": "Ubuntu 24.04.5 LTS",
+        "arch": "x86_64",
+        "cpu": "Intel Xeon E-2286G (12T @ 4.00 GHz)",
+        "ram_gib": 31,
+        "storage": "1 TB NVMe SSD (Micron_2200_MTFDHBA1T0TCK)"
+      },
+      "config": {
+        "download_connections": 8,
+        "inline_sha256": true,
+        "native_rust_tar": true,
+        "ztreamer_prestage": true,
+        "health_interval_seconds": 15
+      },
+      "snapshots": {
+        "zakura_archive": "zakura-mainnet-20261221T110718Z-3699950.tar.zst",
+        "zakura_height": 3699950,
+        "zakura_bytes": 276966528989,
+        "ztreamer_epochs": 422,
+        "ztreamer_ranges": 3702,
+        "ztreamer_end_height": 3701999,
+        "ztreamer_bytes": 18325878759
+      },
+      "phases_seconds": {
+        "zakura_download": 2365.33,
+        "sha256_verify": 3.43,
+        "zstd_extract_install": 850.49,
+        "zakura_startup_rpc": 42.32,
+        "ztreamer_import": 724.54,
+        "ztreamer_catchup": 0.08,
+        "health_settle": 3.8
+      },
+      "totals_seconds": {
+        "to_grpc_serving": 3986.18,
+        "to_docker_healthy": 3989.98,
+        "non_download_work": 1624.65
+      },
+      "throughput_mib_s": {
+        "zakura_download_avg": 111.7,
+        "sha256_verify_avg": null,
+        "ztreamer_import_avg": 24.1
+      },
+      "final_disk_gib": 289
+    }
+  ]
+}
