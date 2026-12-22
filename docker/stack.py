@@ -3,6 +3,8 @@
 
 import base64
 from collections import deque
+import ctypes
+import ctypes.util
 import fcntl
 import hashlib
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -51,6 +53,10 @@ MAX_PRE_HEADER_BYTES = 4 * 1024 * 1024
 HASH_CACHE_BYTES = 512 * 1024 * 1024
 HASH_READ_BYTES = 8 * 1024 * 1024
 CHECKPOINT_BYTES = 2 * 1024**3
+SPARSE_PUNCH_BYTES = 16 * 1024 * 1024
+SPARSE_PUNCH_ALIGN = 4096
+FALLOC_FL_KEEP_SIZE = 0x01
+FALLOC_FL_PUNCH_HOLE = 0x02
 PROGRESS_UPDATE_INTERVAL = 1.0
 CHILDREN = set()
 CHILDREN_LOCK = threading.Lock()
@@ -360,6 +366,38 @@ def merge_intervals(intervals):
     return merged
 
 
+def sparse_reclaim_enabled():
+    value = os.environ.get("ZOVEREIGN_SPARSE_RECLAIM", "").strip()
+    if value not in ("", "0", "1"):
+        raise StackError("ZOVEREIGN_SPARSE_RECLAIM must be 0 or 1")
+    return value == "1"
+
+
+_LIBC_FALLOCATE = None
+_LIBC_FALLOCATE_PROBED = False
+
+
+def punch_archive_hole(fd, offset, length):
+    """Deallocate [offset, offset + length) blocks in fd while preserving st_size (Linux)."""
+    global _LIBC_FALLOCATE, _LIBC_FALLOCATE_PROBED
+    if length <= 0 or sys.platform != "linux":
+        return False
+    if not _LIBC_FALLOCATE_PROBED:
+        _LIBC_FALLOCATE_PROBED = True
+        try:
+            libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+            fn = getattr(libc, "fallocate64", getattr(libc, "fallocate", None))
+            if fn is not None:
+                fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64]
+                fn.restype = ctypes.c_int
+                _LIBC_FALLOCATE = fn
+        except OSError:
+            _LIBC_FALLOCATE = None
+    if _LIBC_FALLOCATE is None:
+        return False
+    return _LIBC_FALLOCATE(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, length) == 0
+
+
 def load_completed_intervals(archive, size):
     meta = ranges_metadata_path(archive)
     actual_size = archive.stat().st_size if archive.exists() else 0
@@ -369,6 +407,14 @@ def load_completed_intervals(archive, size):
         saved = json.loads(meta.read_text())
         if not isinstance(saved, dict) or saved.get("size") != size or not isinstance(saved.get("intervals"), list):
             raise StackError(f"Corrupt range progress metadata: {meta}")
+        punched_until = saved.get("punched_until", 0)
+        if not isinstance(punched_until, int) or isinstance(punched_until, bool) or not (0 <= punched_until <= size):
+            raise StackError(f"Invalid sparse progress metadata: {meta}")
+        if punched_until > 0:
+            log(f"Discarding partially hole-punched {archive.name}; restarting streaming restore from byte 0")
+            archive.unlink(missing_ok=True)
+            meta.unlink(missing_ok=True)
+            return []
         raw = []
         for pair in saved["intervals"]:
             if (not isinstance(pair, list) or len(pair) != 2
@@ -399,16 +445,19 @@ def missing_chunks(size, completed, chunk_bytes):
     return chunks
 
 
-def persist_intervals(archive_fd, meta_path, size, completed, truncate=False):
+def persist_intervals(archive_fd, meta_path, size, completed, truncate=False, punched_until=0):
     high_water = completed[-1][1] if completed else 0
     if archive_fd is not None:
         if truncate and os.fstat(archive_fd).st_size > high_water:
             os.ftruncate(archive_fd, high_water)
         os.fsync(archive_fd)
-    if truncate and (not completed or (len(completed) == 1 and completed[0][0] == 0)):
+    if punched_until == 0 and truncate and (not completed or (len(completed) == 1 and completed[0][0] == 0)):
         meta_path.unlink(missing_ok=True)
     else:
-        write_json(meta_path, {"size": size, "intervals": completed})
+        payload = {"size": size, "intervals": completed}
+        if punched_until > 0:
+            payload["punched_until"] = punched_until
+        write_json(meta_path, payload)
 
 
 def validate_range_headers(response_headers, start, end, size):
@@ -425,8 +474,22 @@ def pwrite_all(fd, data, offset):
         written += os.pwrite(fd, view[written:], offset + written)
 
 
-def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
-    """Write verified HTTP ranges directly via pwrite; retain completed ranges across restarts."""
+def download(
+    item,
+    archive,
+    chunk_bytes,
+    reserve_bytes,
+    workers=1,
+    stream_extractor=None,
+    reclaim_archive=False,
+    prestager=None,
+):
+    """Write verified HTTP ranges directly via pwrite; retain completed ranges across restarts.
+
+    When `stream_extractor` is supplied and ranges remain to download, contiguous ordered bytes are
+    simultaneously hashed and piped through `zstd -d | zovereign-extract` into the staging directory.
+    Returns True if `stream_extractor` already extracted and validated the archive during download.
+    """
     size = int(item["size"])
     meta_path = ranges_metadata_path(archive)
     completed = load_completed_intervals(archive, size)
@@ -444,6 +507,7 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
     progress("downloading", service, completed_bytes=committed_bytes, total_bytes=size)
     log(f"Downloading {archive.name}: {committed_bytes:,}/{size:,} bytes (resuming stored progress; {workers} connections)")
     actual_sha256 = None
+    stream_extracted = False
     if todo:
         initial_committed = committed_bytes
         inflight_bytes = 0
@@ -457,9 +521,12 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
         ready_ram_ranges = {}
         ram_budget_used = 0
         hashed_offset = 0
+        punched_until = 0
+        prestage_started = False
         workers_finished = False
         digest = hashlib.sha256()
         first_error = None
+        extract_error = None
         threads = []
         hasher_thread = None
         pool_size = min(workers, len(todo))
@@ -467,6 +534,8 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
         archive_fd = os.open(archive, os.O_RDWR | os.O_CREAT, 0o644)
         # Record verified intervals before any out-of-order pwrite extends the file length.
         write_json(meta_path, {"size": size, "intervals": completed})
+        if stream_extractor is not None:
+            stream_extractor.start()
 
         def publish_progress(force=False):
             nonlocal last_progress_at
@@ -505,6 +574,50 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                 ram_budget_used = max(0, ram_budget_used - mem_bytes)
                 publish_progress(force=False)
 
+        def maybe_reclaim_punched(new_offset):
+            nonlocal punched_until
+            if not reclaim_archive or stream_extractor is None or extract_error is not None:
+                return
+            if new_offset - punched_until < SPARSE_PUNCH_BYTES:
+                return
+            punch_target = (new_offset // SPARSE_PUNCH_ALIGN) * SPARSE_PUNCH_ALIGN
+            if punch_target <= punched_until:
+                return
+            with hash_cond:
+                intervals_snapshot = [list(pair) for pair in completed]
+            # Persist `punched_until` before punching holes so an unexpected crash can never
+            # mistake deallocated zero blocks for verified archive bytes on restart.
+            persist_intervals(
+                archive_fd,
+                meta_path,
+                size,
+                intervals_snapshot,
+                truncate=False,
+                punched_until=punch_target,
+            )
+            if punch_archive_hole(archive_fd, punched_until, punch_target - punched_until):
+                punched_until = punch_target
+
+        def feed_stream_extractor(buf):
+            nonlocal extract_error, first_error
+            if stream_extractor is None or extract_error is not None:
+                return
+            try:
+                stream_extractor.write(buf)
+            except BaseException as err:
+                extract_error = err
+                with hash_cond:
+                    all_downloaded = committed_bytes == size
+                    if not all_downloaded:
+                        if first_error is None:
+                            first_error = err
+                        stop_event.set()
+                        siblings = list(active_processes.values())
+                    else:
+                        siblings = []
+                for sibling in siblings:
+                    stop(sibling, grace=5)
+
         def hasher():
             nonlocal hashed_offset, ram_budget_used, first_error
             try:
@@ -532,16 +645,25 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                             if stop_event.is_set():
                                 return
                             digest.update(buf)
+                            feed_stream_extractor(buf)
+                            if stop_event.is_set():
+                                return
                         with hash_cond:
                             ram_budget_used = max(0, ram_budget_used - (end_off - hashed_offset))
                             hashed_offset = end_off
+                        maybe_reclaim_punched(end_off)
                     elif pread_end > hashed_offset:
                         data = os.pread(archive_fd, pread_end - hashed_offset, hashed_offset)
                         if not data:
                             raise StackError(f"Unexpected end of archive while hashing {archive}")
                         digest.update(data)
+                        feed_stream_extractor(data)
+                        if stop_event.is_set():
+                            return
                         with hash_cond:
                             hashed_offset += len(data)
+                            new_off = hashed_offset
+                        maybe_reclaim_punched(new_off)
             except BaseException as error:
                 with hash_cond:
                     if first_error is None:
@@ -552,20 +674,30 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                     stop(sibling, grace=5)
 
         def worker(worker_id):
-            nonlocal committed_bytes, inflight_bytes, bytes_since_checkpoint, completed, ram_budget_used, first_error
+            nonlocal committed_bytes, inflight_bytes, bytes_since_checkpoint, completed
+            nonlocal ram_budget_used, first_error, prestage_started
             headers = header_files[worker_id]
             while not stop_event.is_set():
+                claimed = None
+                trigger_prestage = False
                 with state_lock:
-                    if not todo:
-                        return
-                    start, end = todo.popleft()
-                expected = end - start + 1
+                    if todo:
+                        claimed = todo.popleft()
+                    if not todo and prestager is not None and not prestage_started:
+                        prestage_started = True
+                        trigger_prestage = True
+                if trigger_prestage:
+                    prestager.begin_during_extraction(0 if reclaim_archive else size)
+                if claimed is None:
+                    return
+                cur_start, cur_end = claimed
+                expected = cur_end - cur_start + 1
                 args = [
                     "curl", "--fail", "--location", "--silent", "--show-error",
                     "--proto", "=http,https", "--proto-redir", "=http,https",
                     "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60",
                     "--max-filesize", str(expected),
-                    "--range", f"{start}-{end}", "--dump-header", str(headers),
+                    "--range", f"{cur_start}-{cur_end}", "--dump-header", str(headers),
                     item["url"],
                 ]
                 for attempt in range(1, 6):
@@ -597,13 +729,13 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                             if not headers_checked:
                                 raw_headers = headers.read_text(errors="replace") if headers.is_file() else ""
                                 if "\n\n" in raw_headers.replace("\r\n", "\n"):
-                                    validate_range_headers(raw_headers, start, end, size)
+                                    validate_range_headers(raw_headers, cur_start, cur_end, size)
                                     headers_checked = True
                                     for pending_buf in pre_header_chunks:
-                                        pwrite_all(archive_fd, pending_buf, start + written)
+                                        pwrite_all(archive_fd, pending_buf, cur_start + written)
                                         written += len(pending_buf)
                                         mem_chunks, mem_bytes = record_chunk_written(
-                                            start, pending_buf, mem_chunks, mem_bytes)
+                                            cur_start, pending_buf, mem_chunks, mem_bytes)
                                     pre_header_chunks.clear()
                                     pre_header_bytes = 0
                                 else:
@@ -612,9 +744,9 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                                     if pre_header_bytes > MAX_PRE_HEADER_BYTES:
                                         raise StackError("Timed out waiting for HTTP response headers")
                                     continue
-                            pwrite_all(archive_fd, buf, start + written)
+                            pwrite_all(archive_fd, buf, cur_start + written)
                             written += len(buf)
-                            mem_chunks, mem_bytes = record_chunk_written(start, buf, mem_chunks, mem_bytes)
+                            mem_chunks, mem_bytes = record_chunk_written(cur_start, buf, mem_chunks, mem_bytes)
                         result = process.wait()
                         with CHILDREN_LOCK:
                             CHILDREN.discard(process)
@@ -624,21 +756,21 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                         if result != 0:
                             raise StackError(f"curl exited with status {result}")
                         raw_headers = headers.read_text(errors="replace") if headers.is_file() else ""
-                        validate_range_headers(raw_headers, start, end, size)
+                        validate_range_headers(raw_headers, cur_start, cur_end, size)
                         for pending_buf in pre_header_chunks:
-                            pwrite_all(archive_fd, pending_buf, start + written)
+                            pwrite_all(archive_fd, pending_buf, cur_start + written)
                             written += len(pending_buf)
                             mem_chunks, mem_bytes = record_chunk_written(
-                                start, pending_buf, mem_chunks, mem_bytes)
+                                cur_start, pending_buf, mem_chunks, mem_bytes)
                         if written != expected:
                             raise StackError("Publisher returned an incorrect HTTP byte range or size")
                         checkpoint_snapshot = None
                         with hash_cond:
                             inflight_bytes = max(0, inflight_bytes - written)
-                            completed = merge_intervals(completed + [[start, end + 1]])
+                            completed = merge_intervals(completed + [[cur_start, cur_end + 1]])
                             committed_bytes = sum(hi - lo for lo, hi in completed)
-                            if mem_chunks is not None and mem_bytes == expected and start >= hashed_offset:
-                                ready_ram_ranges[start] = (end + 1, mem_chunks)
+                            if mem_chunks is not None and mem_bytes == expected and cur_start >= hashed_offset:
+                                ready_ram_ranges[cur_start] = (cur_end + 1, mem_chunks)
                             else:
                                 ram_budget_used = max(0, ram_budget_used - mem_bytes)
                             mem_chunks = None
@@ -652,7 +784,14 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                             hash_cond.notify_all()
                         log(f"{archive.name}: {done_now:,}/{size:,} bytes ({done_now * 100 // size}%)")
                         if checkpoint_snapshot is not None:
-                            persist_intervals(archive_fd, meta_path, size, checkpoint_snapshot, truncate=False)
+                            persist_intervals(
+                                archive_fd,
+                                meta_path,
+                                size,
+                                checkpoint_snapshot,
+                                truncate=False,
+                                punched_until=punched_until,
+                            )
                         break
                     except BaseException as error:
                         release_attempt_state(written, mem_bytes)
@@ -678,7 +817,7 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                             for sibling in siblings:
                                 stop(sibling, grace=5)
                             return
-                        log(f"Retrying range {start}-{end}, attempt {attempt + 1}/5")
+                        log(f"Retrying range {cur_start}-{cur_end}, attempt {attempt + 1}/5")
                         time.sleep(min(attempt * 2, 10))
                     finally:
                         with state_lock:
@@ -689,6 +828,7 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                             stop(process, grace=5)
                         headers.unlink(missing_ok=True)
 
+        discard_corrupt_partial = False
         try:
             hasher_thread = threading.Thread(target=hasher, daemon=True)
             hasher_thread.start()
@@ -703,12 +843,16 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
                 workers_finished = True
                 hash_cond.notify_all()
             if first_error is not None:
+                if extract_error is first_error and str(first_error) == "Zstandard archive decompression failed":
+                    discard_corrupt_partial = True
                 raise first_error
             progress("verifying", service, total_bytes=size)
             log(f"Verifying SHA-256 of {archive.name}")
             while hasher_thread.is_alive():
                 hasher_thread.join(timeout=0.1)
             if first_error is not None:
+                if extract_error is first_error and str(first_error) == "Zstandard archive decompression failed":
+                    discard_corrupt_partial = True
                 raise first_error
             if hashed_offset != size:
                 raise StackError(f"Incomplete SHA-256 verification ({hashed_offset}/{size} bytes)")
@@ -728,18 +872,39 @@ def download(item, archive, chunk_bytes, reserve_bytes, workers=1):
             for hdr in header_files:
                 hdr.unlink(missing_ok=True)
             try:
-                persist_intervals(archive_fd, meta_path, size, completed, truncate=True)
+                persist_intervals(
+                    archive_fd,
+                    meta_path,
+                    size,
+                    completed,
+                    truncate=True,
+                    punched_until=punched_until,
+                )
             finally:
                 os.close(archive_fd)
+            if discard_corrupt_partial:
+                archive.unlink(missing_ok=True)
+                meta_path.unlink(missing_ok=True)
+        stream_extracted = stream_extractor is not None
     else:
         meta_path.unlink(missing_ok=True)
         progress("verifying", service, total_bytes=size)
         log(f"Verifying SHA-256 of {archive.name}")
         actual_sha256 = sha256(archive)
     if actual_sha256 != item["sha256"].lower():
+        if stream_extractor is not None:
+            stream_extractor.abort()
         archive.unlink(missing_ok=True)
         meta_path.unlink(missing_ok=True)
         raise StackError("Snapshot checksum mismatch; discarded the corrupt archive")
+    if stream_extracted:
+        if extract_error is not None:
+            stream_extractor.abort()
+            raise extract_error
+        progress("restoring", service)
+        log(f"Finalizing streamed {service} archive extraction")
+        stream_extractor.finish()
+    return stream_extracted
 
 
 def valid_database(kind, path, major=None):
@@ -850,63 +1015,184 @@ def migration(source, destination, copy=False):
     return report
 
 
-def extract(kind, archive, destination, reserve_bytes):
-    """Accept regular database files/directories only, inside a staging tree."""
-    if kind != "zakura":
-        raise StackError(f"Unsupported snapshot kind: {kind}")
-    allowed = "state"
-    extractor = shutil.which("zovereign-extract")
-    if extractor:
-        decompressor = spawn(["zstd", "--decompress", "--stdout", str(archive)], stdout=subprocess.PIPE)
-        helper = None
+class StreamExtractor:
+    """Stream compressed .tar.zst chunks directly into zstd and validated tar extraction."""
+
+    def __init__(self, kind, destination, reserve_bytes):
+        if kind != "zakura":
+            raise StackError(f"Unsupported snapshot kind: {kind}")
+        self.kind = kind
+        self.destination = Path(destination)
+        self.reserve_bytes = reserve_bytes
+        self.allowed = "state"
+        self.extractor = None
+        self.decompressor = None
+        self.helper = None
+        self.fallback_thread = None
+        self.fallback_error = None
+        self.started = False
+
+    def start(self):
+        if self.started:
+            return
+        self.started = True
+        self.extractor = shutil.which("zovereign-extract")
+        self.decompressor = spawn(
+            ["zstd", "--decompress", "--stdout"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         try:
-            helper = spawn(
-                [extractor, str(destination), allowed, str(reserve_bytes)],
-                stdin=decompressor.stdout,
-                stderr=subprocess.PIPE,
-            )
-            decompressor.stdout.close()
-            _, stderr = helper.communicate()
-            if helper.returncode != 0:
-                detail = stderr.decode("utf-8", errors="replace").strip()
-                if detail.startswith(("Truncated tar", "Unexpected end of tar")):
-                    try:
-                        if decompressor.wait(timeout=2) > 0:
-                            raise StackError("Zstandard archive decompression failed")
-                    except subprocess.TimeoutExpired:
-                        pass
-                raise StackError(detail or f"zovereign-extract exited with status {helper.returncode}")
-            if decompressor.wait() != 0:
-                raise StackError("Zstandard archive decompression failed")
-        finally:
-            if not decompressor.stdout.closed:
-                decompressor.stdout.close()
-            if helper is not None:
-                stop(helper, grace=5)
-            stop(decompressor, grace=5)
-    else:
-        process = spawn(["zstd", "--decompress", "--stdout", str(archive)], stdout=subprocess.PIPE)
+            if self.extractor:
+                self.helper = spawn(
+                    [self.extractor, str(self.destination), self.allowed, str(self.reserve_bytes)],
+                    stdin=self.decompressor.stdout,
+                    stderr=subprocess.PIPE,
+                )
+                self.decompressor.stdout.close()
+            else:
+                self.fallback_thread = threading.Thread(target=self._run_tarfile_fallback, daemon=True)
+                self.fallback_thread.start()
+        except BaseException:
+            self.abort()
+            raise
+
+    def _run_tarfile_fallback(self):
         try:
-            with tarfile.open(fileobj=process.stdout, mode="r|") as contents:
+            with tarfile.open(fileobj=self.decompressor.stdout, mode="r|") as contents:
                 for member in contents:
                     name = PurePosixPath(member.name)
-                    if name.is_absolute() or ".." in name.parts or (name.parts and name.parts[0] != allowed):
+                    if name.is_absolute() or ".." in name.parts or (name.parts and name.parts[0] != self.allowed):
                         raise StackError(f"Unexpected archive path: {member.name}")
                     if not (member.isdir() or member.isfile()):
                         raise StackError(f"Links and special files are not allowed: {member.name}")
-                    if member.isfile() and shutil.disk_usage(destination).free < member.size + reserve_bytes:
+                    if member.isfile() and shutil.disk_usage(self.destination).free < member.size + self.reserve_bytes:
                         raise StackError("Insufficient free disk to extract snapshot; downloaded archive retained")
-                    contents.extract(member, path=destination, filter="data")
+                    contents.extract(member, path=self.destination, filter="data")
             # Drain any tar padding so zstd can validate the entire compressed frame.
-            while process.stdout.read(1024 * 1024):
+            while self.decompressor.stdout.read(1024 * 1024):
                 pass
-            if process.wait() != 0:
-                raise StackError("Zstandard archive decompression failed")
+        except BaseException as error:
+            self.fallback_error = error
         finally:
-            process.stdout.close()
-            stop(process, grace=5)
-    if not valid_database(kind, destination):
-        raise StackError(f"Archive does not contain the expected {kind} mainnet database")
+            try:
+                self.decompressor.stdout.close()
+            except OSError:
+                pass
+
+    def write(self, data):
+        if not data:
+            return
+        if not self.started:
+            self.start()
+        if self.helper is not None and self.helper.poll() is not None and self.helper.returncode != 0:
+            self._raise_pipeline_failure()
+        if self.fallback_error is not None:
+            self._raise_pipeline_failure()
+        try:
+            self.decompressor.stdin.write(data)
+        except (BrokenPipeError, OSError):
+            self._raise_pipeline_failure()
+
+    def _close_stdin(self):
+        if self.decompressor is not None and self.decompressor.stdin is not None and not self.decompressor.stdin.closed:
+            try:
+                self.decompressor.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
+
+    def _raise_pipeline_failure(self):
+        self._close_stdin()
+        if self.helper is not None:
+            try:
+                _, stderr = self.helper.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                stop(self.helper, grace=2)
+                stderr = b""
+            detail = stderr.decode("utf-8", errors="replace").strip()
+            if not detail or detail.startswith(("Truncated tar", "Unexpected end of tar")):
+                try:
+                    if self.decompressor.wait(timeout=2) > 0:
+                        raise StackError("Zstandard archive decompression failed")
+                except subprocess.TimeoutExpired:
+                    pass
+            raise StackError(detail or f"zovereign-extract exited with status {self.helper.returncode}")
+        if self.fallback_thread is not None:
+            self.fallback_thread.join(timeout=5)
+        if isinstance(self.fallback_error, StackError):
+            raise self.fallback_error
+        try:
+            if self.decompressor is not None and self.decompressor.wait(timeout=2) != 0:
+                raise StackError("Zstandard archive decompression failed")
+        except subprocess.TimeoutExpired:
+            pass
+        if self.fallback_error is not None:
+            raise StackError(f"Snapshot archive extraction failed: {self.fallback_error}")
+        raise StackError("Zstandard archive decompression failed")
+
+    def finish(self):
+        if not self.started:
+            raise StackError("Stream extractor was not started")
+        self._close_stdin()
+        if self.helper is not None:
+            _, stderr = self.helper.communicate()
+            if self.helper.returncode != 0:
+                detail = stderr.decode("utf-8", errors="replace").strip()
+                if not detail or detail.startswith(("Truncated tar", "Unexpected end of tar")):
+                    try:
+                        if self.decompressor.wait(timeout=2) > 0:
+                            raise StackError("Zstandard archive decompression failed")
+                    except subprocess.TimeoutExpired:
+                        pass
+                raise StackError(detail or f"zovereign-extract exited with status {self.helper.returncode}")
+            if self.decompressor.wait() != 0:
+                raise StackError("Zstandard archive decompression failed")
+        else:
+            if self.fallback_thread is not None:
+                self.fallback_thread.join()
+            if isinstance(self.fallback_error, StackError):
+                raise self.fallback_error
+            if self.decompressor.wait() != 0:
+                raise StackError("Zstandard archive decompression failed")
+            if self.fallback_error is not None:
+                raise StackError(f"Snapshot archive extraction failed: {self.fallback_error}")
+        if not valid_database(self.kind, self.destination):
+            raise StackError(f"Archive does not contain the expected {self.kind} mainnet database")
+
+    def abort(self):
+        self._close_stdin()
+        if self.helper is not None:
+            stop(self.helper, grace=5)
+            if self.helper.stderr is not None and not self.helper.stderr.closed:
+                self.helper.stderr.close()
+            self.helper = None
+        if self.decompressor is not None:
+            if self.decompressor.stdout is not None and not self.decompressor.stdout.closed:
+                try:
+                    self.decompressor.stdout.close()
+                except OSError:
+                    pass
+            stop(self.decompressor, grace=5)
+            if self.decompressor.stderr is not None and not self.decompressor.stderr.closed:
+                self.decompressor.stderr.close()
+            self.decompressor = None
+        if self.fallback_thread is not None:
+            self.fallback_thread.join(timeout=3)
+            self.fallback_thread = None
+
+
+def extract(kind, archive, destination, reserve_bytes):
+    """Accept regular database files/directories only, inside a staging tree."""
+    stream = StreamExtractor(kind, destination, reserve_bytes)
+    stream.start()
+    try:
+        with Path(archive).open("rb") as source:
+            while chunk := source.read(HASH_READ_BYTES):
+                stream.write(chunk)
+        stream.finish()
+    finally:
+        stream.abort()
 
 
 def is_valid_ztreamer_rel_path(rel_path):
@@ -1572,22 +1858,35 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes, prestager=No
         item = choose_snapshot(kind, manifest_url)
         write_json(descriptor, item)
     workers = positive_int(os.environ.get("DOWNLOAD_WORKERS", str(DEFAULT_DOWNLOAD_WORKERS)), "DOWNLOAD_WORKERS")
-    download(item, archive, chunk_bytes, reserve_bytes, workers=workers)
+    reclaim = sparse_reclaim_enabled()
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir()
-    if prestager is not None:
-        prestager.begin_during_extraction(archive.stat().st_size)
-    progress("restoring", kind)
-    log(f"Extracting verified {kind} archive")
+    stream_extractor = StreamExtractor(kind, staging, reserve_bytes)
     try:
-        extract(kind, archive, staging, reserve_bytes)
+        stream_extracted = download(
+            item,
+            archive,
+            chunk_bytes,
+            reserve_bytes,
+            workers=workers,
+            stream_extractor=stream_extractor,
+            reclaim_archive=reclaim,
+            prestager=prestager,
+        )
+        if not stream_extracted:
+            if prestager is not None:
+                prestager.begin_during_extraction(archive.stat().st_size)
+            progress("restoring", kind)
+            log(f"Extracting verified {kind} archive")
+            extract(kind, archive, staging, reserve_bytes)
         write_json(staging / ".bootstrap.json", item)
         staging.rename(target)
     finally:
+        stream_extractor.abort()
         if staging.exists():
             shutil.rmtree(staging)
-    archive.unlink()
+    archive.unlink(missing_ok=True)
     descriptor.unlink()
     ranges_meta.unlink(missing_ok=True)
     if prestager is not None:

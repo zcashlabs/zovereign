@@ -70,13 +70,14 @@ and builds the wallet index locally. Use the separate Testnet profile in the
    `.part` archive. Completed byte intervals (including out-of-order ranges)
    persist across restarts so resuming continues that same snapshot without
    re-downloading finished ranges, even if the publisher's `latest` entry has changed.
-4. Complete SHA-256 verification of the entire compressed archive (computed
-   incrementally alongside range downloads and resumed intervals before
-   extraction starts), then stream decompression through the bundled
-   `zovereign-extract` native helper into a staging directory. Accept only
-   regular files and directories under `state/` (including >8 GiB PAX/GNU
-   archive entries); reject traversal, links, and special files. Require the
-   expected mainnet database.
+4. Stream contiguous ordered download bytes simultaneously through incremental
+   SHA-256 verification and `zstd` + the bundled `zovereign-extract` native
+   helper into a quarantined staging directory (`/data/bootstrap/zakura.restore`),
+   eliminating a separate post-download archive read pass. Accept only regular
+   files and directories under `state/` (including >8 GiB PAX/GNU archive
+   entries); reject traversal, links, and special files. Install `/data/zakura`
+   only after the complete archive SHA-256, decompression, extraction, and
+   mainnet database structure all pass verification.
 5. Write provenance to `.bootstrap.json`, rename staging to `/data/zakura`,
    and remove the compressed archive.
 6. Start Zakura in mainnet archive mode. Wait for a working RPC response whose
@@ -145,6 +146,7 @@ exit, not to an `unhealthy` status.
 | `ZOVEREIGN_MAX_BLOCK_SCANS` | `4` | Maximum concurrent `GetBlockRange` streams (`ztreamerd --max-concurrent-blockrange`). Must be at least 1 and strictly below `ZOVEREIGN_MAX_ACTIVE_RPCS`. |
 | `DOWNLOAD_WORKERS` | `8` | Parallel range requests, from 1 to 16. Completed ranges (including out-of-order ranges) persist across restarts; only unfinished in-flight ranges retry. |
 | `DISK_RESERVE_GIB` | `20` | Free space retained during Zakura bootstrap. |
+| `ZOVEREIGN_SPARSE_RECLAIM` | unset | `1` progressively punches holes (`FALLOC_FL_PUNCH_HOLE`) in already-hashed-and-extracted `.part` blocks on Linux during streaming bootstrap to reduce peak disk usage on smaller volumes (interrupted downloads restart from byte 0 instead of resuming `.part`). |
 | `RPC_READY_TIMEOUT` | `86400` | Seconds allowed for Zakura RPC startup and catch-up. |
 | `TLS_CERT`, `TLS_KEY` | unset | Paths to a readable PEM certificate and private key inside the container. Set both. |
 | `ZOVEREIGN_WALLET_RPC` | unset | `1` turns on [wallet server mode](wallet-server.md): Zakura's RPC listens on all container interfaces with cookie authentication, and a copy of the cookie is kept in `/wallet-rpc`. Set by `zovereign connect --device server`. |
