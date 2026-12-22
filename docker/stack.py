@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -49,7 +50,12 @@ STEADY_HEALTH_INTERVAL = 30
 DEFAULT_DOWNLOAD_WORKERS = 8
 MAX_DOWNLOAD_WORKERS = 16
 DOWNLOAD_BUFFER_BYTES = 1024 * 1024
-MAX_PRE_HEADER_BYTES = 4 * 1024 * 1024
+DOWNLOAD_CONNECT_TIMEOUT = 20
+DOWNLOAD_READ_TIMEOUT = 60
+TAIL_WINDOW_BYTES = 2 * 1024**3
+TAIL_CHUNK_BYTES = 64 * 1024 * 1024
+STRAGGLER_HEDGE_SECONDS = 15.0
+MIRROR_MAX_COOLDOWN_SECONDS = 30.0
 HASH_CACHE_BYTES = 512 * 1024 * 1024
 HASH_READ_BYTES = 8 * 1024 * 1024
 CHECKPOINT_BYTES = 2 * 1024**3
@@ -302,6 +308,22 @@ def validate_snapshot(kind, item):
     validate_archive(kind, item, int(os.environ.get("ZAKURA_DB_MAJOR", "35")))
 
 
+def snapshot_urls(item):
+    primary = http_url(item.get("url"))
+    raw_urls = item.get("urls")
+    ordered = []
+    if raw_urls is not None:
+        if not isinstance(raw_urls, list):
+            raise StackError("Zakura snapshot urls must be a list of HTTP or HTTPS URLs")
+        for candidate in raw_urls:
+            validated = http_url(candidate)
+            if validated not in ordered:
+                ordered.append(validated)
+    if primary not in ordered:
+        ordered.append(primary)
+    return ordered
+
+
 def validate_archive(kind, item, expected_major):
     if kind != "zakura":
         raise StackError(f"Unsupported snapshot kind: {kind}")
@@ -309,7 +331,7 @@ def validate_archive(kind, item, expected_major):
         raise StackError(f"{kind} snapshot must be for mainnet")
     if not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[0-9a-fA-F]{64}", item["sha256"]):
         raise StackError(f"{kind} snapshot must have a SHA-256 checksum")
-    http_url(item.get("url"))
+    snapshot_urls(item)
     positive_int(item.get("size"), f"{kind} snapshot size")
     if item.get("snapshot_kind") != "archive" or item.get("db_major") != expected_major:
         raise StackError("Zakura snapshot must be an archive with the image's supported database major")
@@ -429,17 +451,27 @@ def load_completed_intervals(archive, size):
     return [[0, actual_size]] if actual_size > 0 else []
 
 
-def missing_chunks(size, completed, chunk_bytes):
+def missing_chunks(size, completed, chunk_bytes, tail_window=None, tail_chunk_bytes=None):
+    tail_win = TAIL_WINDOW_BYTES if tail_window is None else tail_window
+    tail_step = min(chunk_bytes, TAIL_CHUNK_BYTES if tail_chunk_bytes is None else tail_chunk_bytes)
+    tail_boundary = max(0, size - tail_win) if tail_step < chunk_bytes else size
+
+    def step_at(offset):
+        if offset >= tail_boundary:
+            return tail_step
+        # Do not let a bulk chunk cross far past tail_boundary when subdividing the tail.
+        return min(chunk_bytes, max(tail_step, tail_boundary - offset))
+
     chunks = []
     cursor = 0
     for start, end in completed:
         while cursor < start:
-            chunk_end = min(cursor + chunk_bytes, start)
+            chunk_end = min(cursor + step_at(cursor), start)
             chunks.append((cursor, chunk_end - 1))
             cursor = chunk_end
         cursor = max(cursor, end)
     while cursor < size:
-        chunk_end = min(cursor + chunk_bytes, size)
+        chunk_end = min(cursor + step_at(cursor), size)
         chunks.append((cursor, chunk_end - 1))
         cursor = chunk_end
     return chunks
@@ -460,11 +492,250 @@ def persist_intervals(archive_fd, meta_path, size, completed, truncate=False, pu
         write_json(meta_path, payload)
 
 
-def validate_range_headers(response_headers, start, end, size):
-    ranges = re.findall(r"^content-range:\s*bytes (\d+)-(\d+)/(\d+)\s*$", response_headers.lower(), re.M)
-    full_response = start == 0 and end + 1 == size and not ranges
-    if not full_response and (not ranges or tuple(map(int, ranges[-1])) != (start, end, size)):
+def validate_http_range_response(status_code, content_range, content_length, start, end, total_size):
+    expected = end - start + 1
+    full_archive = start == 0 and end + 1 == total_size
+    if status_code == 206:
+        match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+)", (content_range or "").strip(), re.I)
+        if not match or tuple(map(int, match.groups())) != (start, end, total_size):
+            raise StackError("Publisher returned an incorrect HTTP byte range or size")
+    elif status_code == 200 and full_archive and not content_range:
+        pass
+    elif status_code in (416,) or 400 <= status_code < 600:
+        raise StackError(f"Publisher returned HTTP {status_code} for bytes={start}-{end}")
+    else:
         raise StackError("Publisher returned an incorrect HTTP byte range or size")
+    if content_length is not None:
+        try:
+            declared = int(content_length.strip())
+        except ValueError as err:
+            raise StackError("Publisher returned an invalid Content-Length header") from err
+        if declared != expected:
+            raise StackError("Publisher returned an incorrect HTTP byte range or size")
+
+
+class MirrorPool:
+    """Throughput-weighted mirror selector with automatic error cooldown and failover."""
+
+    def __init__(self, urls):
+        self.urls = list(urls)
+        self.lock = threading.Lock()
+        self.stats = {
+            url: {"ewma_bps": None, "inflight": 0, "failures": 0, "cooldown_until": 0.0}
+            for url in self.urls
+        }
+        self._rr = 0
+
+    def acquire(self, prefer_different_from=None):
+        now = time.monotonic()
+        with self.lock:
+            candidates = [u for u in self.urls if u != prefer_different_from] or list(self.urls)
+            healthy = [u for u in candidates if self.stats[u]["cooldown_until"] <= now]
+            pool = healthy if healthy else candidates
+            unprobed = [u for u in pool if self.stats[u]["ewma_bps"] is None and self.stats[u]["inflight"] == 0]
+            if unprobed:
+                chosen = unprobed[self._rr % len(unprobed)]
+                self._rr += 1
+            elif healthy:
+                def score(url):
+                    st = self.stats[url]
+                    base = st["ewma_bps"] if st["ewma_bps"] is not None else 50 * 1024 * 1024
+                    return base / (st["inflight"] + 1)
+
+                # Rotate tie-breaking order so equal-rate mirrors stripe evenly.
+                rotated = pool[self._rr % len(pool):] + pool[:self._rr % len(pool)]
+                self._rr += 1
+                chosen = max(rotated, key=score)
+            else:
+                chosen = min(pool, key=lambda u: self.stats[u]["cooldown_until"])
+            self.stats[chosen]["inflight"] += 1
+            return chosen
+
+    def release_success(self, url, num_bytes, elapsed):
+        rate = num_bytes / max(elapsed, 1e-3)
+        with self.lock:
+            st = self.stats[url]
+            st["inflight"] = max(0, st["inflight"] - 1)
+            st["failures"] = 0
+            st["cooldown_until"] = 0.0
+            st["ewma_bps"] = rate if st["ewma_bps"] is None else (0.7 * st["ewma_bps"] + 0.3 * rate)
+
+    def release_failure(self, url):
+        now = time.monotonic()
+        with self.lock:
+            st = self.stats[url]
+            st["inflight"] = max(0, st["inflight"] - 1)
+            st["failures"] += 1
+            if len(self.urls) > 1:
+                cooldown = min(MIRROR_MAX_COOLDOWN_SECONDS, 0.5 * (2 ** min(st["failures"], 6)))
+                st["cooldown_until"] = now + cooldown
+
+
+class PersistentRangeClient:
+    """Reusable HTTP/1.1 keep-alive range client per worker with instant socket abort."""
+
+    def __init__(self, connect_timeout=DOWNLOAD_CONNECT_TIMEOUT, read_timeout=DOWNLOAD_READ_TIMEOUT):
+        self.connect_timeout = connect_timeout
+        self.read_timeout = read_timeout
+        self.ssl_ctx = ssl.create_default_context()
+        self._lock = threading.Lock()
+        self._conns = {}
+        self._active_conn = None
+        self._aborted = False
+
+    def _get_connection(self, scheme, netloc, force_new=False):
+        key = (scheme, netloc)
+        with self._lock:
+            if self._aborted:
+                raise StackError("Download interrupted")
+            existing = self._conns.pop(key, None)
+        if existing is not None:
+            if not force_new and getattr(existing, "sock", None) is not None:
+                with self._lock:
+                    self._active_conn = existing
+                return existing, True
+            self._safe_close_conn(existing)
+        if scheme == "https":
+            conn = HTTPSConnection(netloc, timeout=self.connect_timeout, context=self.ssl_ctx)
+        else:
+            conn = HTTPConnection(netloc, timeout=self.connect_timeout)
+        with self._lock:
+            if self._aborted:
+                self._safe_close_conn(conn)
+                raise StackError("Download interrupted")
+            self._active_conn = conn
+        return conn, False
+
+    def _return_connection(self, scheme, netloc, conn, reusable):
+        with self._lock:
+            if self._active_conn is conn:
+                self._active_conn = None
+            if not reusable or self._aborted or getattr(conn, "sock", None) is None:
+                should_close = True
+            else:
+                old = self._conns.get((scheme, netloc))
+                if old is not None and old is not conn:
+                    self._safe_close_conn(old)
+                self._conns[(scheme, netloc)] = conn
+                should_close = False
+        if should_close:
+            self._safe_close_conn(conn)
+
+    @staticmethod
+    def _safe_close_conn(conn):
+        try:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            conn.close()
+        except OSError:
+            pass
+
+    def abort(self):
+        with self._lock:
+            self._aborted = True
+            active = self._active_conn
+            self._active_conn = None
+            pooled = list(self._conns.values())
+            self._conns.clear()
+        if active is not None:
+            self._safe_close_conn(active)
+        for conn in pooled:
+            self._safe_close_conn(conn)
+
+    def close(self):
+        with self._lock:
+            active = self._active_conn
+            self._active_conn = None
+            pooled = list(self._conns.values())
+            self._conns.clear()
+        if active is not None:
+            try:
+                active.close()
+            except OSError:
+                pass
+        for conn in pooled:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def stream_range(self, url, start, end, total_size, stop_event, on_chunk):
+        expected = end - start + 1
+        current_url = http_url(url)
+        for _redirect_hop in range(6):
+            parsed = urlparse(current_url)
+            scheme = parsed.scheme.lower()
+            netloc = parsed.netloc
+            req_target = parsed.path or "/"
+            if parsed.query:
+                req_target = f"{req_target}?{parsed.query}"
+
+            # If a pooled keep-alive socket was closed while idle, reconnect once transparently.
+            for reuse_try in range(2):
+                if stop_event.is_set():
+                    raise StackError("Download interrupted")
+                conn, was_reused = self._get_connection(scheme, netloc, force_new=(reuse_try == 1))
+                reusable = False
+                redirect_next = None
+                written = 0
+                try:
+                    headers = {
+                        "Range": f"bytes={start}-{end}",
+                        "Connection": "keep-alive",
+                        "User-Agent": "zovereign/1.10",
+                        "Accept": "*/*",
+                    }
+                    conn.request("GET", req_target, headers=headers)
+                    if getattr(conn, "sock", None) is not None:
+                        conn.sock.settimeout(self.read_timeout)
+                    resp = conn.getresponse()
+                    status_code = resp.status
+                    location = resp.getheader("Location")
+                    if status_code in (301, 302, 303, 307, 308) and location:
+                        resp.read()
+                        reusable = not resp.will_close
+                        redirect_next = http_url(urljoin(current_url, location))
+                    else:
+                        validate_http_range_response(
+                            status_code,
+                            resp.getheader("Content-Range"),
+                            resp.getheader("Content-Length"),
+                            start,
+                            end,
+                            total_size,
+                        )
+                        while True:
+                            if stop_event.is_set() or self._aborted:
+                                raise StackError("Download interrupted")
+                            buf = resp.read(DOWNLOAD_BUFFER_BYTES)
+                            if not buf:
+                                break
+                            if written + len(buf) > expected:
+                                raise StackError("Publisher returned an incorrect HTTP byte range or size")
+                            on_chunk(buf, written)
+                            written += len(buf)
+                        if written != expected:
+                            raise StackError("Publisher returned a truncated HTTP byte range")
+                        # Touch 0-byte read so http.client marks the response complete for keep-alive reuse.
+                        resp.read(0)
+                        reusable = not resp.will_close
+                except (HTTPException, OSError) as net_err:
+                    if was_reused and reuse_try == 0 and written == 0 and not stop_event.is_set() and not self._aborted:
+                        self._return_connection(scheme, netloc, conn, False)
+                        continue
+                    raise StackError(f"HTTP range request failed for bytes={start}-{end}: {net_err}") from net_err
+                finally:
+                    self._return_connection(scheme, netloc, conn, reusable)
+
+                if redirect_next is not None:
+                    current_url = redirect_next
+                    break
+                return
+        raise StackError("Too many HTTP redirects while downloading snapshot range")
 
 
 def pwrite_all(fd, data, offset):
@@ -491,6 +762,7 @@ def download(
     Returns True if `stream_extractor` already extracted and validated the archive during download.
     """
     size = int(item["size"])
+    mirrors = MirrorPool(snapshot_urls(item))
     meta_path = ranges_metadata_path(archive)
     completed = load_completed_intervals(archive, size)
     committed_bytes = sum(end - start for start, end in completed)
@@ -505,7 +777,10 @@ def download(
     todo = deque(missing_chunks(size, completed, chunk_bytes))
     service = archive.name.split(".")[0]
     progress("downloading", service, completed_bytes=committed_bytes, total_bytes=size)
-    log(f"Downloading {archive.name}: {committed_bytes:,}/{size:,} bytes (resuming stored progress; {workers} connections)")
+    log(
+        f"Downloading {archive.name}: {committed_bytes:,}/{size:,} bytes "
+        f"(resuming stored progress; {workers} connections across {len(mirrors.urls)} mirror(s))"
+    )
     actual_sha256 = None
     stream_extracted = False
     if todo:
@@ -517,7 +792,8 @@ def download(
         state_lock = threading.Lock()
         hash_cond = threading.Condition(state_lock)
         stop_event = threading.Event()
-        active_processes = {}
+        active_clients = {}
+        inflight_ranges = {}
         ready_ram_ranges = {}
         ram_budget_used = 0
         hashed_offset = 0
@@ -529,8 +805,7 @@ def download(
         extract_error = None
         threads = []
         hasher_thread = None
-        pool_size = min(workers, len(todo))
-        header_files = [archive.with_name(f"{archive.name}.headers-{idx}") for idx in range(pool_size)]
+        pool_size = min(workers, max(len(todo), min(workers, 2) if len(mirrors.urls) > 1 else len(todo)))
         archive_fd = os.open(archive, os.O_RDWR | os.O_CREAT, 0o644)
         # Record verified intervals before any out-of-order pwrite extends the file length.
         write_json(meta_path, {"size": size, "intervals": completed})
@@ -598,6 +873,12 @@ def download(
             if punch_archive_hole(archive_fd, punched_until, punch_target - punched_until):
                 punched_until = punch_target
 
+        def abort_all_clients():
+            with state_lock:
+                clients = list(active_clients.values())
+            for client in clients:
+                client.abort()
+
         def feed_stream_extractor(buf):
             nonlocal extract_error, first_error
             if stream_extractor is None or extract_error is not None:
@@ -606,17 +887,17 @@ def download(
                 stream_extractor.write(buf)
             except BaseException as err:
                 extract_error = err
+                should_abort = False
                 with hash_cond:
                     all_downloaded = committed_bytes == size
                     if not all_downloaded:
                         if first_error is None:
                             first_error = err
                         stop_event.set()
-                        siblings = list(active_processes.values())
-                    else:
-                        siblings = []
-                for sibling in siblings:
-                    stop(sibling, grace=5)
+                        should_abort = True
+                        hash_cond.notify_all()
+                if should_abort:
+                    abort_all_clients()
 
         def hasher():
             nonlocal hashed_offset, ram_budget_used, first_error
@@ -669,164 +950,240 @@ def download(
                     if first_error is None:
                         first_error = error
                     stop_event.set()
-                    siblings = list(active_processes.values())
-                for sibling in siblings:
-                    stop(sibling, grace=5)
+                    hash_cond.notify_all()
+                abort_all_clients()
+
+        def commit_finished_range(cur_start, cur_end, expected, written_direct, mem_chunks, mem_bytes, buffered_hedged=None):
+            nonlocal inflight_bytes, completed, committed_bytes, ram_budget_used, bytes_since_checkpoint
+            loser_client = None
+            checkpoint_snapshot = None
+            with hash_cond:
+                tracker = inflight_ranges.get((cur_start, cur_end))
+                if tracker is not None and tracker["done"]:
+                    return None
+                if tracker is not None:
+                    tracker["done"] = True
+                    loser_client = (
+                        tracker["hedge_client"]
+                        if buffered_hedged is None
+                        else tracker["primary_client"]
+                    )
+                    inflight_ranges.pop((cur_start, cur_end), None)
+            if buffered_hedged is not None:
+                offset_cursor = cur_start
+                for piece in buffered_hedged:
+                    pwrite_all(archive_fd, piece, offset_cursor)
+                    offset_cursor += len(piece)
+                mem_chunks = buffered_hedged
+                mem_bytes = expected
+            with hash_cond:
+                inflight_bytes = max(0, inflight_bytes - written_direct)
+                completed = merge_intervals(completed + [[cur_start, cur_end + 1]])
+                committed_bytes = sum(hi - lo for lo, hi in completed)
+                if buffered_hedged is not None:
+                    if cur_start >= hashed_offset and ram_budget_used + expected <= HASH_CACHE_BYTES:
+                        ram_budget_used += expected
+                        ready_ram_ranges[cur_start] = (cur_end + 1, buffered_hedged)
+                elif mem_chunks is not None and mem_bytes == expected and cur_start >= hashed_offset:
+                    ready_ram_ranges[cur_start] = (cur_end + 1, mem_chunks)
+                else:
+                    ram_budget_used = max(0, ram_budget_used - mem_bytes)
+                bytes_since_checkpoint += expected
+                publish_progress(force=True)
+                done_now = committed_bytes
+                if bytes_since_checkpoint >= CHECKPOINT_BYTES:
+                    bytes_since_checkpoint = 0
+                    checkpoint_snapshot = [list(pair) for pair in completed]
+                hash_cond.notify_all()
+            if loser_client is not None:
+                loser_client.abort()
+            log(f"{archive.name}: {done_now:,}/{size:,} bytes ({done_now * 100 // size}%)")
+            if checkpoint_snapshot is not None:
+                persist_intervals(
+                    archive_fd,
+                    meta_path,
+                    size,
+                    checkpoint_snapshot,
+                    truncate=False,
+                    punched_until=punched_until,
+                )
+            return done_now
 
         def worker(worker_id):
-            nonlocal committed_bytes, inflight_bytes, bytes_since_checkpoint, completed
-            nonlocal ram_budget_used, first_error, prestage_started
-            headers = header_files[worker_id]
-            while not stop_event.is_set():
-                claimed = None
-                trigger_prestage = False
-                with state_lock:
-                    if todo:
-                        claimed = todo.popleft()
-                    if not todo and prestager is not None and not prestage_started:
-                        prestage_started = True
-                        trigger_prestage = True
-                if trigger_prestage:
-                    prestager.begin_during_extraction(0 if reclaim_archive else size)
-                if claimed is None:
-                    return
-                cur_start, cur_end = claimed
-                expected = cur_end - cur_start + 1
-                args = [
-                    "curl", "--fail", "--location", "--silent", "--show-error",
-                    "--proto", "=http,https", "--proto-redir", "=http,https",
-                    "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60",
-                    "--max-filesize", str(expected),
-                    "--range", f"{cur_start}-{cur_end}", "--dump-header", str(headers),
-                    item["url"],
-                ]
-                for attempt in range(1, 6):
-                    if stop_event.is_set():
-                        return
-                    headers.unlink(missing_ok=True)
-                    written = 0
-                    headers_checked = False
-                    pre_header_chunks = []
-                    pre_header_bytes = 0
-                    mem_chunks = []
-                    mem_bytes = 0
-                    process = None
-                    try:
-                        process = spawn(args, stdout=subprocess.PIPE)
-                        with state_lock:
-                            active_processes[worker_id] = process
-                        if stop_event.is_set():
-                            stop(process, grace=5)
-                            return
-                        while True:
-                            if stop_event.is_set():
-                                raise StackError("Download interrupted")
-                            buf = process.stdout.read(DOWNLOAD_BUFFER_BYTES)
-                            if not buf:
-                                break
-                            if written + pre_header_bytes + len(buf) > expected:
-                                raise StackError("Publisher returned an incorrect HTTP byte range or size")
-                            if not headers_checked:
-                                raw_headers = headers.read_text(errors="replace") if headers.is_file() else ""
-                                if "\n\n" in raw_headers.replace("\r\n", "\n"):
-                                    validate_range_headers(raw_headers, cur_start, cur_end, size)
-                                    headers_checked = True
-                                    for pending_buf in pre_header_chunks:
-                                        pwrite_all(archive_fd, pending_buf, cur_start + written)
-                                        written += len(pending_buf)
-                                        mem_chunks, mem_bytes = record_chunk_written(
-                                            cur_start, pending_buf, mem_chunks, mem_bytes)
-                                    pre_header_chunks.clear()
-                                    pre_header_bytes = 0
-                                else:
-                                    pre_header_chunks.append(buf)
-                                    pre_header_bytes += len(buf)
-                                    if pre_header_bytes > MAX_PRE_HEADER_BYTES:
-                                        raise StackError("Timed out waiting for HTTP response headers")
-                                    continue
-                            pwrite_all(archive_fd, buf, cur_start + written)
-                            written += len(buf)
-                            mem_chunks, mem_bytes = record_chunk_written(cur_start, buf, mem_chunks, mem_bytes)
-                        result = process.wait()
-                        with CHILDREN_LOCK:
-                            CHILDREN.discard(process)
-                        if stop_event.is_set():
-                            release_attempt_state(written, mem_bytes)
-                            return
-                        if result != 0:
-                            raise StackError(f"curl exited with status {result}")
-                        raw_headers = headers.read_text(errors="replace") if headers.is_file() else ""
-                        validate_range_headers(raw_headers, cur_start, cur_end, size)
-                        for pending_buf in pre_header_chunks:
-                            pwrite_all(archive_fd, pending_buf, cur_start + written)
-                            written += len(pending_buf)
-                            mem_chunks, mem_bytes = record_chunk_written(
-                                cur_start, pending_buf, mem_chunks, mem_bytes)
-                        if written != expected:
-                            raise StackError("Publisher returned an incorrect HTTP byte range or size")
-                        checkpoint_snapshot = None
-                        with hash_cond:
-                            inflight_bytes = max(0, inflight_bytes - written)
-                            completed = merge_intervals(completed + [[cur_start, cur_end + 1]])
-                            committed_bytes = sum(hi - lo for lo, hi in completed)
-                            if mem_chunks is not None and mem_bytes == expected and cur_start >= hashed_offset:
-                                ready_ram_ranges[cur_start] = (cur_end + 1, mem_chunks)
+            nonlocal first_error, prestage_started
+            client = PersistentRangeClient()
+            with state_lock:
+                active_clients[worker_id] = client
+            try:
+                while not stop_event.is_set():
+                    claimed = None
+                    hedge_target = None
+                    wait_seconds = None
+                    trigger_prestage = False
+                    now = time.monotonic()
+                    hedge_max_bytes = max(chunk_bytes, TAIL_CHUNK_BYTES)
+                    with hash_cond:
+                        if todo:
+                            claimed = todo.popleft()
+                        if not todo and prestager is not None and not prestage_started:
+                            prestage_started = True
+                            trigger_prestage = True
+                        if claimed is None:
+                            candidates = [
+                                (rng, info)
+                                for rng, info in inflight_ranges.items()
+                                if not info["done"]
+                                and not info["hedged"]
+                                and (rng[1] - rng[0] + 1) <= hedge_max_bytes
+                            ]
+                            if not candidates:
+                                return
+                            oldest_rng, oldest_info = min(candidates, key=lambda pair: pair[1]["started_at"])
+                            elapsed_inflight = now - oldest_info["started_at"]
+                            if elapsed_inflight >= STRAGGLER_HEDGE_SECONDS:
+                                oldest_info["hedged"] = True
+                                hedge_client = PersistentRangeClient()
+                                oldest_info["hedge_client"] = hedge_client
+                                active_clients[f"hedge-{worker_id}"] = hedge_client
+                                hedge_target = (oldest_rng[0], oldest_rng[1], oldest_info["mirror"], hedge_client)
                             else:
-                                ram_budget_used = max(0, ram_budget_used - mem_bytes)
+                                wait_seconds = min(0.2, STRAGGLER_HEDGE_SECONDS - elapsed_inflight)
+                                hash_cond.wait(timeout=max(0.01, wait_seconds))
+                    if trigger_prestage:
+                        prestager.begin_during_extraction(0 if reclaim_archive else size)
+                    if wait_seconds is not None:
+                        continue
+
+                    if hedge_target is not None:
+                        h_start, h_end, primary_mirror, hedge_client = hedge_target
+                        h_expected = h_end - h_start + 1
+                        mirror_url = mirrors.acquire(prefer_different_from=primary_mirror)
+                        t0 = time.monotonic()
+                        pieces = []
+                        try:
+                            hedge_client.stream_range(
+                                mirror_url,
+                                h_start,
+                                h_end,
+                                size,
+                                stop_event,
+                                lambda buf, _off: pieces.append(buf),
+                            )
+                            mirrors.release_success(mirror_url, h_expected, time.monotonic() - t0)
+                            commit_finished_range(
+                                h_start, h_end, h_expected, 0, None, 0, buffered_hedged=pieces
+                            )
+                        except BaseException:
+                            mirrors.release_failure(mirror_url)
+                        finally:
+                            with state_lock:
+                                active_clients.pop(f"hedge-{worker_id}", None)
+                            hedge_client.close()
+                        continue
+
+                    cur_start, cur_end = claimed
+                    expected = cur_end - cur_start + 1
+                    last_failed_mirror = None
+                    for attempt in range(1, 6):
+                        if stop_event.is_set():
+                            return
+                        range_client = PersistentRangeClient() if attempt > 1 else client
+                        if attempt > 1:
+                            with state_lock:
+                                active_clients[f"retry-{worker_id}"] = range_client
+                        mirror_url = mirrors.acquire(prefer_different_from=last_failed_mirror)
+                        with hash_cond:
+                            tracker = inflight_ranges.get((cur_start, cur_end))
+                            if tracker is not None and tracker["done"]:
+                                mirrors.release_success(mirror_url, 0, 1e-3)
+                                if attempt > 1:
+                                    with state_lock:
+                                        active_clients.pop(f"retry-{worker_id}", None)
+                                    range_client.close()
+                                break
+                            if tracker is None:
+                                inflight_ranges[(cur_start, cur_end)] = {
+                                    "started_at": time.monotonic(),
+                                    "hedged": False,
+                                    "done": False,
+                                    "mirror": mirror_url,
+                                    "primary_client": range_client,
+                                    "hedge_client": None,
+                                }
+                            else:
+                                tracker["mirror"] = mirror_url
+                                tracker["primary_client"] = range_client
+                        written = 0
+                        mem_chunks = []
+                        mem_bytes = 0
+                        t0 = time.monotonic()
+                        try:
+                            def on_chunk(buf, rel_offset):
+                                nonlocal written, mem_chunks, mem_bytes
+                                with state_lock:
+                                    trk = inflight_ranges.get((cur_start, cur_end))
+                                    if trk is None or trk["done"]:
+                                        raise StackError("Range completed by hedged sibling")
+                                pwrite_all(archive_fd, buf, cur_start + rel_offset)
+                                written += len(buf)
+                                mem_chunks, mem_bytes = record_chunk_written(
+                                    cur_start, buf, mem_chunks, mem_bytes
+                                )
+
+                            range_client.stream_range(mirror_url, cur_start, cur_end, size, stop_event, on_chunk)
+                            mirrors.release_success(mirror_url, expected, time.monotonic() - t0)
+                            committed_now = commit_finished_range(
+                                cur_start, cur_end, expected, written, mem_chunks, mem_bytes
+                            )
+                            if committed_now is None:
+                                release_attempt_state(written, mem_bytes)
                             mem_chunks = None
                             mem_bytes = 0
-                            bytes_since_checkpoint += expected
-                            publish_progress(force=True)
-                            done_now = committed_bytes
-                            if bytes_since_checkpoint >= CHECKPOINT_BYTES:
-                                bytes_since_checkpoint = 0
-                                checkpoint_snapshot = [list(pair) for pair in completed]
-                            hash_cond.notify_all()
-                        log(f"{archive.name}: {done_now:,}/{size:,} bytes ({done_now * 100 // size}%)")
-                        if checkpoint_snapshot is not None:
-                            persist_intervals(
-                                archive_fd,
-                                meta_path,
-                                size,
-                                checkpoint_snapshot,
-                                truncate=False,
-                                punched_until=punched_until,
-                            )
-                        break
-                    except BaseException as error:
-                        release_attempt_state(written, mem_bytes)
-                        if not isinstance(error, StackError):
+                            break
+                        except BaseException as error:
+                            release_attempt_state(written, mem_bytes)
                             with hash_cond:
-                                if first_error is None:
-                                    first_error = error
-                                stop_event.set()
-                                siblings = list(active_processes.values())
-                                hash_cond.notify_all()
-                            for sibling in siblings:
-                                stop(sibling, grace=5)
-                            return
-                        if stop_event.is_set():
-                            return
-                        if attempt == 5:
-                            with hash_cond:
-                                if first_error is None:
-                                    first_error = error
-                                stop_event.set()
-                                siblings = list(active_processes.values())
-                                hash_cond.notify_all()
-                            for sibling in siblings:
-                                stop(sibling, grace=5)
-                            return
-                        log(f"Retrying range {cur_start}-{cur_end}, attempt {attempt + 1}/5")
-                        time.sleep(min(attempt * 2, 10))
-                    finally:
-                        with state_lock:
-                            active_processes.pop(worker_id, None)
-                        if process is not None:
-                            if process.stdout is not None:
-                                process.stdout.close()
-                            stop(process, grace=5)
-                        headers.unlink(missing_ok=True)
+                                trk = inflight_ranges.get((cur_start, cur_end))
+                                already_done = trk is None or trk["done"]
+                            if already_done:
+                                mirrors.release_success(mirror_url, 0, 1e-3)
+                                break
+                            mirrors.release_failure(mirror_url)
+                            last_failed_mirror = mirror_url
+                            if not isinstance(error, StackError):
+                                with hash_cond:
+                                    inflight_ranges.pop((cur_start, cur_end), None)
+                                    if first_error is None:
+                                        first_error = error
+                                    stop_event.set()
+                                    hash_cond.notify_all()
+                                abort_all_clients()
+                                return
+                            if stop_event.is_set():
+                                with hash_cond:
+                                    inflight_ranges.pop((cur_start, cur_end), None)
+                                    hash_cond.notify_all()
+                                return
+                            if attempt == 5:
+                                with hash_cond:
+                                    inflight_ranges.pop((cur_start, cur_end), None)
+                                    if first_error is None:
+                                        first_error = error
+                                    stop_event.set()
+                                    hash_cond.notify_all()
+                                abort_all_clients()
+                                return
+                            log(f"Retrying range {cur_start}-{cur_end}, attempt {attempt + 1}/5")
+                            time.sleep(min(attempt * 2, 10))
+                        finally:
+                            if attempt > 1:
+                                with state_lock:
+                                    active_clients.pop(f"retry-{worker_id}", None)
+                                range_client.close()
+            finally:
+                with state_lock:
+                    active_clients.pop(worker_id, None)
+                client.close()
 
         discard_corrupt_partial = False
         try:
@@ -861,16 +1218,12 @@ def download(
             stop_event.set()
             with hash_cond:
                 workers_finished = True
-                running_procs = list(active_processes.values())
                 hash_cond.notify_all()
-            for proc in running_procs:
-                stop(proc, grace=5)
+            abort_all_clients()
             for thread in threads:
                 thread.join(timeout=5)
             if hasher_thread is not None:
                 hasher_thread.join(timeout=5)
-            for hdr in header_files:
-                hdr.unlink(missing_ok=True)
             try:
                 persist_intervals(
                     archive_fd,
