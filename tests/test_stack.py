@@ -828,6 +828,225 @@ class BootstrapTests(unittest.TestCase):
             self.assertFalse((self.root / "bootstrap/zakura.restore").exists())
             self.assertTrue((self.root / "bootstrap/zakura.tar.zst.part").exists())
 
+    def test_bootstrap_streams_extraction_during_download_without_post_download_extract_pass(self):
+        for use_native in (True, False):
+            with self.subTest(native=use_native), tempfile.TemporaryDirectory() as temp_dir, publisher() as server:
+                root = Path(temp_dir)
+                (root / "bootstrap").mkdir()
+                fixtures(server)
+                which_patch = (
+                    contextmanager(lambda: (yield))()
+                    if use_native
+                    else patch.object(stack.shutil, "which", return_value=None)
+                )
+                with which_patch, \
+                        patch.object(stack, "extract", side_effect=AssertionError("post-download extract() must not run")), \
+                        patch.object(stack, "sha256", side_effect=AssertionError("full-file sha256() must not run")), \
+                        patch.object(stack.os, "pread", wraps=os.pread) as pread_spy:
+                    stack.bootstrap("zakura", root, server["url"] + "/node.json", 1024, 0)
+                self.assertEqual(pread_spy.call_count, 0)
+                self.assertTrue(stack.valid_database("zakura", root / "zakura"))
+                self.assertFalse((root / "bootstrap/zakura.tar.zst.part").exists())
+                self.assertFalse((root / "bootstrap/zakura.restore").exists())
+                self.assertEqual(len(stack.CHILDREN), 0)
+
+    def test_streaming_bootstrap_resumes_out_of_order_intervals_and_retries_retained_archive(self):
+        with publisher() as server:
+            fixtures(server)
+            manifest_url = server["url"] + "/node.json"
+            item = stack.choose_snapshot("zakura", manifest_url)
+            expected = server["files"]["/node.tar.zst"]
+            cache = self.root / "bootstrap"
+            part = cache / "zakura.tar.zst.part"
+            meta = stack.ranges_metadata_path(part)
+
+            # Seed two non-adjacent verified intervals [0, 2048) and [4096, 6144) on disk.
+            seeded = bytearray(len(expected))
+            seeded[:2048] = expected[:2048]
+            seeded[4096:6144] = expected[4096:6144]
+            part.write_bytes(bytes(seeded))
+            stack.write_json(cache / "zakura.json", item)
+            stack.write_json(meta, {"size": len(expected), "intervals": [[0, 2048], [4096, 6144]]})
+            server["requests"].clear()
+
+            with patch.object(stack, "extract", side_effect=AssertionError("post-download extract() must not run")):
+                stack.bootstrap("zakura", self.root, manifest_url, 2048, 0)
+
+            fetched_ranges = {rng for path, rng in server["requests"] if path == "/node.tar.zst"}
+            self.assertNotIn("bytes=0-2047", fetched_ranges)
+            self.assertNotIn("bytes=4096-6143", fetched_ranges)
+            self.assertIn("bytes=2048-4095", fetched_ranges)
+            self.assertTrue(stack.valid_database("zakura", self.root / "zakura"))
+
+        # Also verify that if a previous run retained 100% of `.part` after an extraction failure,
+        # the next bootstrap() extracts the retained `.part` offline with zero HTTP range requests.
+        with tempfile.TemporaryDirectory() as temp_dir, publisher() as server:
+            root = Path(temp_dir)
+            cache = root / "bootstrap"
+            cache.mkdir()
+            fixtures(server)
+            manifest_url = server["url"] + "/node.json"
+            item = stack.choose_snapshot("zakura", manifest_url)
+            stack.write_json(cache / "zakura.json", item)
+            (cache / "zakura.tar.zst.part").write_bytes(server["files"]["/node.tar.zst"])
+            server["requests"].clear()
+            server["fail"] = True
+            stack.bootstrap("zakura", root, manifest_url, 2048, 0)
+            self.assertEqual(server["requests"], [])
+            self.assertTrue(stack.valid_database("zakura", root / "zakura"))
+
+    def test_streaming_bootstrap_aborts_on_unsafe_tar_and_self_heals_corrupt_partial_prefix(self):
+        with publisher() as server:
+            unsafe_body = archive({"../escape": b"bad", "state/v35/mainnet/pad": os.urandom(32768)})
+            info = {
+                "network": "mainnet",
+                "snapshot_kind": "archive",
+                "roles": ["latest"],
+                "height": 100,
+                "zakura_version": "1.10.0",
+                "db_major": 35,
+                "size_bytes": len(unsafe_body),
+                "sha256": hashlib.sha256(unsafe_body).hexdigest(),
+                "url": server["url"] + "/unsafe.tar.zst",
+            }
+            server["files"].update({"/unsafe.tar.zst": unsafe_body, "/unsafe.json": json.dumps([info]).encode()})
+            with self.assertRaisesRegex(stack.StackError, "Unexpected archive path"):
+                stack.bootstrap("zakura", self.root, server["url"] + "/unsafe.json", 4096, 0)
+            self.assertFalse((self.root / "zakura").exists())
+            self.assertFalse((self.root / "bootstrap/zakura.restore").exists())
+            self.assertFalse((self.root / "escape").exists())
+            self.assertEqual(len(stack.CHILDREN), 0)
+
+        # Corrupt partial prefix on disk is discarded (via SHA-256 mismatch or mid-stream zstd
+        # abort when later ranges are still in flight) and self-heals on retry.
+        for hold_tail in (False, True):
+            with self.subTest(hold_tail=hold_tail), tempfile.TemporaryDirectory() as temp_dir, publisher() as server:
+                root = Path(temp_dir)
+                cache = root / "bootstrap"
+                cache.mkdir()
+                big_valid = archive({
+                    "state/v35/mainnet/CURRENT": b"MANIFEST-000001\n",
+                    "state/v35/mainnet/MANIFEST-000001": b"manifest",
+                    "state/v35/mainnet/000001.sst": os.urandom(256 * 1024),
+                    **{
+                        f"state/v35/mainnet/static_files/static_file_transactions_1_499999{ext}": b"fixture"
+                        for ext in ("", ".conf", ".off", ".blk", ".sum")
+                    },
+                })
+                manifest_entry = {
+                    "network": "mainnet",
+                    "snapshot_kind": "archive",
+                    "roles": ["latest"],
+                    "height": 100,
+                    "zakura_version": "1.10.0",
+                    "db_major": 35,
+                    "size_bytes": len(big_valid),
+                    "sha256": hashlib.sha256(big_valid).hexdigest(),
+                    "url": server["url"] + "/big.tar.zst",
+                }
+                server["files"].update({
+                    "/big.tar.zst": big_valid,
+                    "/big.json": json.dumps([manifest_entry]).encode(),
+                })
+                manifest_url = server["url"] + "/big.json"
+                item = stack.choose_snapshot("zakura", manifest_url)
+                stack.write_json(cache / "zakura.json", item)
+                (cache / "zakura.tar.zst.part").write_bytes(b"not-valid-zstd-magic" * 8000)
+                if hold_tail:
+                    last_start = (len(big_valid) // 32768) * 32768
+                    if last_start == len(big_valid):
+                        last_start -= 32768
+                    server["hold_range"] = f"bytes={last_start}-{len(big_valid) - 1}"
+                try:
+                    with self.assertRaisesRegex(
+                        stack.StackError,
+                        "checksum mismatch|Zstandard archive decompression failed",
+                    ):
+                        stack.bootstrap("zakura", root, manifest_url, 32768, 0)
+                finally:
+                    server["hold_range"] = None
+                    server["hold_release"].set()
+                self.assertFalse((cache / "zakura.tar.zst.part").exists())
+                self.assertFalse((root / "zakura").exists())
+
+                # Immediate retry downloads fresh bytes and succeeds cleanly.
+                stack.bootstrap("zakura", root, manifest_url, 32768, 0)
+                self.assertTrue(stack.valid_database("zakura", root / "zakura"))
+
+    @unittest.skipUnless(sys.platform == "linux", "FALLOC_FL_PUNCH_HOLE runs on Linux filesystems")
+    def test_sparse_reclaim_punches_holes_during_streaming_and_resets_if_interrupted(self):
+        for bad_val in ("yes", "2"):
+            with patch.dict(os.environ, {"ZOVEREIGN_SPARSE_RECLAIM": bad_val}):
+                with self.assertRaisesRegex(stack.StackError, "ZOVEREIGN_SPARSE_RECLAIM"):
+                    stack.sparse_reclaim_enabled()
+
+        sst_payload = os.urandom(192 * 1024)
+        large_archive = archive({
+            "state/v35/mainnet/CURRENT": b"MANIFEST-000001\n",
+            "state/v35/mainnet/MANIFEST-000001": b"manifest",
+            "state/v35/mainnet/000001.sst": sst_payload,
+            **{
+                f"state/v35/mainnet/static_files/static_file_transactions_1_499999{ext}": b"fixture"
+                for ext in ("", ".conf", ".off", ".blk", ".sum")
+            },
+        })
+
+        with publisher() as server:
+            info = {
+                "network": "mainnet",
+                "snapshot_kind": "archive",
+                "roles": ["latest"],
+                "height": 100,
+                "zakura_version": "1.10.0",
+                "db_major": 35,
+                "size_bytes": len(large_archive),
+                "sha256": hashlib.sha256(large_archive).hexdigest(),
+                "url": server["url"] + "/large.tar.zst",
+            }
+            server["files"].update({"/large.tar.zst": large_archive, "/large.json": json.dumps([info]).encode()})
+            punch_results = []
+            real_punch = stack.punch_archive_hole
+
+            def record_punch(fd, offset, length):
+                res = real_punch(fd, offset, length)
+                punch_results.append((offset, length, res, os.fstat(fd).st_blocks))
+                return res
+
+            with patch.dict(os.environ, {"ZOVEREIGN_SPARSE_RECLAIM": "1"}), \
+                    patch.object(stack, "SPARSE_PUNCH_BYTES", 16384), \
+                    patch.object(stack, "punch_archive_hole", side_effect=record_punch):
+                stack.bootstrap("zakura", self.root, server["url"] + "/large.json", 16384, 0)
+
+            self.assertGreater(len(punch_results), 4)
+            self.assertTrue(all(ok for _, _, ok, _ in punch_results))
+            self.assertEqual((self.root / "zakura/state/v35/mainnet/000001.sst").read_bytes(), sst_payload)
+            self.assertFalse((self.root / "bootstrap/zakura.tar.zst.part").exists())
+            self.assertFalse((self.root / "bootstrap/zakura.ranges.json").exists())
+
+            # Interrupted sparse run records `punched_until` and cleanly restarts from byte 0 on retry.
+            real_sleep = time.sleep
+            with tempfile.TemporaryDirectory() as temp_dir, \
+                    patch.dict(os.environ, {"ZOVEREIGN_SPARSE_RECLAIM": "1", "DOWNLOAD_WORKERS": "1"}), \
+                    patch.object(stack, "SPARSE_PUNCH_BYTES", 16384), \
+                    patch.object(stack.time, "sleep", side_effect=lambda _: real_sleep(0.01)):
+                root2 = Path(temp_dir)
+                (root2 / "bootstrap").mkdir()
+                last_start = (len(large_archive) // 16384) * 16384
+                if last_start == len(large_archive):
+                    last_start -= 16384
+                fail_rng = f"bytes={last_start}-{len(large_archive) - 1}"
+                server["fail_ranges"] = {fail_rng}
+                with self.assertRaises(stack.StackError):
+                    stack.bootstrap("zakura", root2, server["url"] + "/large.json", 16384, 0)
+                meta_file = root2 / "bootstrap/zakura.ranges.json"
+                self.assertTrue(meta_file.is_file())
+                self.assertGreater(json.loads(meta_file.read_text()).get("punched_until", 0), 0)
+
+                server["fail_ranges"].clear()
+                stack.bootstrap("zakura", root2, server["url"] + "/large.json", 16384, 0)
+                self.assertEqual((root2 / "zakura/state/v35/mainnet/000001.sst").read_bytes(), sst_payload)
+                self.assertFalse(meta_file.exists())
+
     def test_wallet_limits_and_ztreamer_options_validate_inputs(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(stack.wallet_limits(), (32, 4))
