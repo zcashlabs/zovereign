@@ -65,11 +65,14 @@ and builds the wallet index locally. Use the separate Testnet profile in the
    archive is used instead. Fail before downloading if no compatible archive is
    listed. Check the selected entry's height, checksum, URL, and size before use.
 3. Pin the selected manifest in `/data/bootstrap/zakura.json`. Download using
-   256 MiB HTTP ranges with eight parallel connections by default and retries,
-   checking returned range offsets and sizes before writing directly into the
-   `.part` archive. Completed byte intervals (including out-of-order ranges)
-   persist across restarts so resuming continues that same snapshot without
-   re-downloading finished ranges, even if the publisher's `latest` entry has changed.
+   256 MiB HTTP ranges (`64 MiB` across the final `2 GiB` tail, with straggler
+   hedging) over eight persistent keep-alive HTTP(S) worker connections by
+   default, striping and failing over across all validated mirror URLs listed in
+   the entry's `urls` field. Returned HTTP status codes, range offsets, and byte
+   lengths are verified before writing directly into the `.part` archive.
+   Completed byte intervals (including out-of-order ranges) persist across
+   restarts so resuming continues that same snapshot without re-downloading
+   finished ranges, even if the publisher's `latest` entry has changed.
 4. Stream contiguous ordered download bytes simultaneously through incremental
    SHA-256 verification and `zstd` + the bundled `zovereign-extract` native
    helper into a quarantined staging directory (`/data/bootstrap/zakura.restore`),

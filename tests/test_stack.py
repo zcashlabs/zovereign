@@ -532,6 +532,165 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), server["files"]["/node.tar.zst"])
             self.assertEqual(stack.DEFAULT_DOWNLOAD_WORKERS, 8)
 
+    def test_persistent_http11_connections_reuse_single_socket_and_follow_redirects_without_subprocesses(self):
+        payload = os.urandom(32768)
+        observed_connections = []
+        redirect_hits = []
+        obs_lock = threading.Lock()
+
+        class KeepAliveRangeHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                if self.path == "/redirect.tar.zst":
+                    with obs_lock:
+                        redirect_hits.append(self.headers.get("Range"))
+                    self.send_response(302)
+                    self.send_header("Location", "/target.tar.zst")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path != "/target.tar.zst":
+                    self.send_error(404)
+                    return
+                rng = self.headers.get("Range", "")
+                start, end = map(int, rng.removeprefix("bytes=").split("-"))
+                end = min(end, len(payload) - 1)
+                body = payload[start:end + 1]
+                with obs_lock:
+                    observed_connections.append((self.client_address[1], rng))
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveRangeHandler)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            direct_item = {
+                "network": "mainnet",
+                "snapshot_kind": "archive",
+                "db_major": 35,
+                "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "url": f"{base}/target.tar.zst",
+            }
+            target_part = self.root / "bootstrap/direct.tar.zst.part"
+            with patch.object(stack, "spawn", side_effect=AssertionError("download() must not spawn curl")):
+                stack.download(direct_item, target_part, 4096, 0, workers=1)
+            self.assertEqual(target_part.read_bytes(), payload)
+            self.assertEqual(len(observed_connections), 8)
+            unique_client_ports = {port for port, _ in observed_connections}
+            self.assertEqual(len(unique_client_ports), 1, f"expected 1 persistent TCP socket, saw {unique_client_ports}")
+
+            # Verify HTTP 302 redirects preserve Range headers and reuse connections cleanly.
+            observed_connections.clear()
+            redirect_item = {**direct_item, "url": f"{base}/redirect.tar.zst"}
+            redirect_part = self.root / "bootstrap/redirected.tar.zst.part"
+            with patch.object(stack, "spawn", side_effect=AssertionError("download() must not spawn curl")):
+                stack.download(redirect_item, redirect_part, 8192, 0, workers=1)
+            self.assertEqual(redirect_part.read_bytes(), payload)
+            self.assertEqual(len(redirect_hits), 4)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            srv_thread.join()
+
+    def test_tail_chunk_subdivision_and_straggler_hedging(self):
+        # Verify final tail window subdivides into finer chunks while bulk prefix uses full chunks.
+        chunks = stack.missing_chunks(
+            size=100 * 1024,
+            completed=[],
+            chunk_bytes=32 * 1024,
+            tail_window=36 * 1024,
+            tail_chunk_bytes=8 * 1024,
+        )
+        self.assertEqual(
+            chunks,
+            [
+                (0, 32767),
+                (32768, 65535),
+                (65536, 73727),
+                (73728, 81919),
+                (81920, 90111),
+                (90112, 98303),
+                (98304, 102399),
+            ],
+        )
+
+        # Straggler hedging: slow_server holds the final chunk; idle sibling hedges via fast_server
+        # after STRAGGLER_HEDGE_SECONDS and aborts the stalled socket immediately.
+        with publisher() as slow_server, publisher() as fast_server:
+            fixtures(slow_server)
+            expected = slow_server["files"]["/node.tar.zst"]
+            fast_server["files"]["/node.tar.zst"] = expected
+            item = stack.choose_snapshot("zakura", slow_server["url"] + "/node.json")
+            last_start = ((len(expected) - 1) // 4096) * 4096
+            held_range = f"bytes={last_start}-{len(expected) - 1}"
+            slow_server["hold_range"] = held_range
+            item["urls"] = [
+                slow_server["url"] + "/node.tar.zst",
+                fast_server["url"] + "/node.tar.zst",
+            ]
+            part = self.root / "bootstrap/hedged.tar.zst.part"
+            t0 = time.monotonic()
+            try:
+                with patch.object(stack, "STRAGGLER_HEDGE_SECONDS", 0.08):
+                    stack.download(item, part, 4096, 0, workers=2)
+            finally:
+                slow_server["hold_release"].set()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 3.0)
+            self.assertEqual(part.read_bytes(), expected)
+            fast_ranges = {rng for path, rng in fast_server["requests"] if path == "/node.tar.zst"}
+            self.assertIn(held_range, fast_ranges)
+
+    def test_multi_mirror_striping_validation_and_automatic_503_failover(self):
+        with publisher() as mirror_a, publisher() as mirror_b:
+            fixtures(mirror_a)
+            expected = mirror_a["files"]["/node.tar.zst"]
+            mirror_b["files"]["/node.tar.zst"] = expected
+
+            # Invalid urls field in manifest must be rejected before downloading.
+            base_entry = json.loads(mirror_a["files"]["/node.json"])[0]
+            for bad_urls in ("not-a-list", ["ftp://invalid.example/a.tar.zst"]):
+                mirror_a["files"]["/bad.json"] = json.dumps([{**base_entry, "urls": bad_urls}]).encode()
+                with self.assertRaises(stack.StackError):
+                    stack.choose_snapshot("zakura", mirror_a["url"] + "/bad.json")
+
+            # Healthy mirrors: ranges stripe across both mirrors.
+            multi_entry = {
+                **base_entry,
+                "urls": [
+                    mirror_a["url"] + "/node.tar.zst",
+                    mirror_b["url"] + "/node.tar.zst",
+                ],
+            }
+            mirror_a["files"]["/multi.json"] = json.dumps([multi_entry]).encode()
+            item = stack.choose_snapshot("zakura", mirror_a["url"] + "/multi.json")
+            mirror_a["requests"].clear()
+            mirror_b["requests"].clear()
+            part_striped = self.root / "bootstrap/striped.tar.zst.part"
+            stack.download(item, part_striped, 1024, 0, workers=4)
+            self.assertEqual(part_striped.read_bytes(), expected)
+            self.assertGreater(len([r for p, r in mirror_a["requests"] if p == "/node.tar.zst"]), 0)
+            self.assertGreater(len([r for p, r in mirror_b["requests"] if p == "/node.tar.zst"]), 0)
+
+            # Failover: mirror_a returns 503 for all range requests; mirror_b serves everything cleanly.
+            mirror_a["fail"] = True
+            mirror_b["requests"].clear()
+            part_failover = self.root / "bootstrap/failover.tar.zst.part"
+            with patch.object(stack.time, "sleep"):
+                stack.download(item, part_failover, 2048, 0, workers=3)
+            self.assertEqual(part_failover.read_bytes(), expected)
+            self.assertGreater(len([r for p, r in mirror_b["requests"] if p == "/node.tar.zst"]), 0)
+
     def test_fresh_download_computes_sha256_inline_without_disk_reread(self):
         with publisher() as server:
             fixtures(server)
