@@ -24,13 +24,13 @@ FROM zakuracore/zakura:1.10.0@sha256:984265446e90b9b8a12ad9f4834161314a0b29cfd18
 
 USER root
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 zstd tini ca-certificates \
+    && apt-get install -y --no-install-recommends python3 zstd tini ca-certificates eatmydata \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=ztreamer /out/usr/local/bin/ztreamerd /usr/local/bin/ztreamerd
 COPY --from=ztreamer /out/usr/local/bin/zovereign-extract /usr/local/bin/zovereign-extract
 COPY --from=grpcurl /bin/grpcurl /usr/local/bin/grpcurl
 COPY docker/stack.py /opt/zovereign/stack.py
-RUN zakurad --version && ztreamerd --version && zovereign-extract --version && grpcurl --version
+RUN zakurad --version && ztreamerd --version && zovereign-extract --version && grpcurl --version && eatmydata true
 
 ENV DATA_DIR=/data \
     ZAKURA_VERSION=1.10.0 \
