@@ -31,6 +31,7 @@ from urllib.request import Request, urlopen
 ZAKURA_MANIFEST = "https://zakura.valargroup.dev/mainnet/snapshots.json"
 ZTREAMER_SNAPSHOT = "https://snapshot.ztreamer.sh/mainnet"
 ZTREAMER_CACHE_DIR = "ztreamer-cache"
+ZTREAMER_STAGING_DIR = ".staging-import"
 ZTREAMER_PRESTAGE_WORKERS = 8
 ZTREAMER_EXTRACT_HEADROOM_FACTOR = 1.6
 ZTREAMER_DISK_PROBE_BYTES = 64 * 1024 * 1024
@@ -392,6 +393,13 @@ def sparse_reclaim_enabled():
     value = os.environ.get("ZOVEREIGN_SPARSE_RECLAIM", "").strip()
     if value not in ("", "0", "1"):
         raise StackError("ZOVEREIGN_SPARSE_RECLAIM must be 0 or 1")
+    return value == "1"
+
+
+def defer_import_fsync_enabled():
+    value = os.environ.get("ZOVEREIGN_DEFER_IMPORT_FSYNC", "").strip()
+    if value not in ("", "0", "1"):
+        raise StackError("ZOVEREIGN_DEFER_IMPORT_FSYNC must be 0 or 1")
     return value == "1"
 
 
@@ -1658,6 +1666,22 @@ class PrestageHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+def parse_ztreamer_sealed_height(raw_bytes):
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    latest = parsed.get("latest")
+    if not isinstance(latest, dict):
+        return None
+    sealed = latest.get("sealed_through")
+    if isinstance(sealed, int) and not isinstance(sealed, bool) and 0 <= sealed <= 0xFFFFFFFF:
+        return sealed
+    return None
+
+
 class ZtreamerPrestage:
     """Background signed-snapshot pre-fetcher and read-through loopback HTTP cache for ztreamerd."""
 
@@ -1682,6 +1706,7 @@ class ZtreamerPrestage:
         self.total_blobs = 0
         self.cache_hits = 0
         self.cache_misses = 0
+        self.sealed_through = None
         self.last_progress_write = 0.0
         self.inflight = {}
         self.started = False
@@ -1876,6 +1901,20 @@ class ZtreamerPrestage:
             mib = self.cached_bytes // (1024 * 1024)
             return f"{self.cached_blobs}/{self.total_blobs} ranges, {mib:,} MiB pre-staged"
 
+    def target_sealed_height(self):
+        with self.lock:
+            if self.sealed_through is not None:
+                return self.sealed_through
+        try:
+            raw = (self.cache_dir / "latest.json").read_bytes()
+        except OSError:
+            return None
+        sealed = parse_ztreamer_sealed_height(raw)
+        if sealed is not None:
+            with self.lock:
+                self.sealed_through = sealed
+        return sealed
+
     def atomic_store(self, rel_path, data):
         target = self.cache_dir / rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1884,6 +1923,11 @@ class ZtreamerPrestage:
             with tmp.open("wb") as handle:
                 handle.write(data)
             os.replace(tmp, target)
+            if rel_path == "latest.json":
+                sealed = parse_ztreamer_sealed_height(data)
+                if sealed is not None:
+                    with self.lock:
+                        self.sealed_through = sealed
         except OSError:
             tmp.unlink(missing_ok=True)
 
@@ -1952,6 +1996,10 @@ class ZtreamerPrestage:
                 manifest_rel = parsed_latest.get("latest", {}).get("manifest")
                 if not isinstance(manifest_rel, str) or not ZTREAMER_MANIFEST_RE.fullmatch(manifest_rel):
                     raise StackError("Invalid manifest path in Ztreamer latest.json")
+                sealed = parse_ztreamer_sealed_height(raw_latest)
+                if sealed is not None:
+                    with self.lock:
+                        self.sealed_through = sealed
                 sig_rel = f"{manifest_rel}.sig"
                 sig_file = self.cache_dir / sig_rel
                 manifest_file = self.cache_dir / manifest_rel
@@ -1978,6 +2026,8 @@ class ZtreamerPrestage:
                 return entries
             except (OSError, ValueError, StackError):
                 # If a previously cached latest.json expired upstream, clear it before retrying.
+                with self.lock:
+                    self.sealed_through = None
                 if latest_file.is_file():
                     latest_file.unlink(missing_ok=True)
                 if attempt == 2 or self.stop_event.is_set():
@@ -2297,6 +2347,19 @@ def near_tip(info):
     return int(info.get("blocks", 0)) > 0 and int(info.get("estimatedheight", 2**32)) - int(info["blocks"]) <= 5
 
 
+def ztreamer_ready_to_start(info, prestager=None):
+    if near_tip(info):
+        return True
+    if prestager is None:
+        return False
+    sealed_height = prestager.target_sealed_height()
+    return (
+        sealed_height is not None
+        and int(info.get("blocks", 0)) > 0
+        and int(info["blocks"]) >= sealed_height
+    )
+
+
 def grpc(method, data=None):
     # The probe stays on loopback; external clients must validate the server certificate.
     transport = "-insecure" if os.environ.get("TLS_CERT") else "-plaintext"
@@ -2501,15 +2564,16 @@ def zakura_environment(root):
     return env
 
 
-def ztreamer_command(root, max_rpcs, max_scans, extra_args=()):
+def ztreamer_command(root, max_rpcs, max_scans, extra_args=(), index_dir=None):
     tls_cert = os.environ.get("TLS_CERT")
     tls_key = os.environ.get("TLS_KEY")
     if bool(tls_cert) != bool(tls_key):
         raise StackError("Set both TLS_CERT and TLS_KEY, or neither")
+    target_index = root / "ztreamer-index" if index_dir is None else Path(index_dir)
     args = [
         "ztreamerd",
         "--remote-rpc", RPC_URL,
-        "--index-dir", str(root / "ztreamer-index"),
+        "--index-dir", str(target_index),
         "--grpc-listen", "0.0.0.0:9067",
         "--metrics-listen", "127.0.0.1:9999",
         "--grpc-max-concurrent-streams", str(max_rpcs),
@@ -2524,9 +2588,34 @@ def ztreamer_command(root, max_rpcs, max_scans, extra_args=()):
     return args
 
 
+def fsync_directory(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def promote_staged_ztreamer_index(index_dir, staged_index):
+    staged_mdb = staged_index / "data.mdb"
+    if not staged_mdb.is_file() or staged_mdb.stat().st_size == 0:
+        raise StackError("Staged Ztreamer import exited without a valid data.mdb")
+    with staged_mdb.open("r+b") as handle:
+        os.fsync(handle.fileno())
+    fsync_directory(staged_index)
+    os.replace(staged_mdb, index_dir / "data.mdb")
+    shutil.rmtree(staged_index)
+    fsync_directory(index_dir)
+
+
 def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None):
     if prestager is not None:
         prestager.notify_extraction_complete()
+    index_dir = root / "ztreamer-index"
+    staging_candidate = index_dir / ZTREAMER_STAGING_DIR
+    if staging_candidate.exists():
+        shutil.rmtree(staging_candidate)
+    defer_fsync = defer_import_fsync_enabled()
     env = zakura_environment(root)
     if wallet_rpc():
         # A cookie from an earlier start is invalid; wait for Zakura's new one.
@@ -2540,6 +2629,7 @@ def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None):
     next_progress = waiting_since
     next_log = waiting_since
     last_sync_phase = None
+    zakura_at_tip = False
     timeout = positive_int(os.environ.get("RPC_READY_TIMEOUT", "86400"), "RPC_READY_TIMEOUT")
     while True:
         if zakura.poll() is not None:
@@ -2548,7 +2638,14 @@ def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None):
             info = blockchain_info()
             if wallet_rpc():
                 publish_cookie()
-            if near_tip(info):
+            zakura_at_tip = near_tip(info)
+            if ztreamer_ready_to_start(info, prestager):
+                if not zakura_at_tip:
+                    log(
+                        f"Zakura height {info['blocks']} covers Ztreamer snapshot "
+                        f"({prestager.target_sealed_height()}); launching ztreamerd concurrently "
+                        f"with Zakura catch-up (estimated tip {info.get('estimatedheight')})"
+                    )
                 break
             sync_phase = "catch_up"
             sync_status = f"Zakura catch-up: height {info['blocks']}, estimated tip {info.get('estimatedheight')}"
@@ -2572,23 +2669,56 @@ def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None):
         prestager.handoff_to_consumer()
         effective_extra = override_replicate_from(effective_extra, prestager.loopback_url)
         log(f"Serving pre-staged Ztreamer snapshot cache via loopback ({prestager.cached_summary()})")
-    args = ztreamer_command(root, max_rpcs, max_scans, effective_extra)
+    index_data = index_dir / "data.mdb"
+    has_existing_index = index_data.is_file() and index_data.stat().st_size > 0
+    staged_index = None
+    eatmydata_bin = None
+    if defer_fsync and network() == "mainnet" and not has_existing_index:
+        eatmydata_bin = shutil.which("eatmydata")
+        if eatmydata_bin:
+            staged_index = staging_candidate
+            staged_index.mkdir(parents=True, exist_ok=True)
+        else:
+            log("ZOVEREIGN_DEFER_IMPORT_FSYNC=1 requested, but eatmydata is not installed; using synchronous LMDB writes")
+    args = ztreamer_command(root, max_rpcs, max_scans, effective_extra, index_dir=staged_index)
+    if staged_index is not None:
+        args = [eatmydata_bin, *args]
+        log("Staging initial Ztreamer snapshot import with deferred fsync (ZOVEREIGN_DEFER_IMPORT_FSYNC=1)")
     progress("starting", "ztreamer")
     log(f"Starting ztreamerd against the bundled {network()} Zakura RPC")
     ztreamer = spawn(args)
     log("Both processes started; Docker health becomes healthy when compact blocks can be served near the node tip")
     next_health = time.monotonic() + INITIAL_HEALTH_DELAY
     while zakura.poll() is None and ztreamer.poll() is None:
-        if time.monotonic() >= next_health:
+        now = time.monotonic()
+        if not zakura_at_tip and now - waiting_since > timeout:
+            try:
+                zakura_at_tip = near_tip(blockchain_info())
+            except (OSError, ValueError, StackError):
+                pass
+            if not zakura_at_tip:
+                raise StackError("Zakura did not reach RPC readiness before RPC_READY_TIMEOUT")
+        if now >= next_health:
             try:
                 if wallet_rpc():
                     publish_cookie()
                 served = health()
-                if prestager is not None:
-                    prestager.close(remove_cache=True)
-                    prestager = None
-                progress("ready", compact_block_height=served)
-                interval = STEADY_HEALTH_INTERVAL
+                zakura_at_tip = True
+                if staged_index is not None:
+                    log("Flushing staged Ztreamer index and restarting ztreamerd with synchronous LMDB durability")
+                    stop(ztreamer, grace=30)
+                    promote_staged_ztreamer_index(index_dir, staged_index)
+                    staged_index = None
+                    durable_args = ztreamer_command(root, max_rpcs, max_scans, effective_extra)
+                    progress("starting", "ztreamer")
+                    ztreamer = spawn(durable_args)
+                    interval = INITIAL_HEALTH_DELAY
+                else:
+                    if prestager is not None:
+                        prestager.close(remove_cache=True)
+                        prestager = None
+                    progress("ready", compact_block_height=served)
+                    interval = STEADY_HEALTH_INTERVAL
             except (OSError, ValueError, StackError) as error:
                 progress("syncing", "ztreamer", message=str(error))
                 interval = STARTUP_HEALTH_INTERVAL
@@ -2633,6 +2763,8 @@ def run():
     chunk_bytes = positive_int(os.environ.get("DOWNLOAD_CHUNK_MIB", "256"), "DOWNLOAD_CHUNK_MIB") * 1024 * 1024
     reserve_bytes = positive_int(os.environ.get("DISK_RESERVE_GIB", "20"), "DISK_RESERVE_GIB", minimum=0) * 1024**3
     positive_int(os.environ.get("RPC_READY_TIMEOUT", "86400"), "RPC_READY_TIMEOUT")
+    sparse_reclaim_enabled()
+    defer_import_fsync_enabled()
     certificate, key = os.environ.get("TLS_CERT"), os.environ.get("TLS_KEY")
     if bool(certificate) != bool(key):
         raise StackError("Set both TLS_CERT and TLS_KEY, or neither")

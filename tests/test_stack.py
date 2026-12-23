@@ -1507,6 +1507,10 @@ class RealBinaryTests(unittest.TestCase):
         version = subprocess.run(["ztreamerd", "--version"], text=True, capture_output=True, timeout=10)
         self.assertEqual(version.returncode, 0, version.stderr)
         self.assertIn("ztreamerd", version.stdout)
+        if shutil.which("eatmydata"):
+            wrapped = subprocess.run(["eatmydata", "ztreamerd", "--version"], text=True, capture_output=True, timeout=10)
+            self.assertEqual(wrapped.returncode, 0, wrapped.stderr)
+            self.assertIn("ztreamerd", wrapped.stdout)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             root.chmod(0o755)
@@ -1848,6 +1852,228 @@ class SupervisorTests(unittest.TestCase):
                         prestager.close(remove_cache=True)
             finally:
                 stack.STATUS_ROOT = None
+
+    def test_supervise_launches_ztreamerd_early_during_zakura_catchup_once_snapshot_covered(self):
+        with tempfile.TemporaryDirectory() as temporary, publisher() as server:
+            root = Path(temporary) / "data"
+            wallet_cookies = Path(temporary) / "wallet-rpc"
+            root.mkdir()
+            wallet_cookies.mkdir()
+            (root / "bootstrap").mkdir()
+            (root / "ztreamer-index").mkdir()
+            self._populate_ztreamer_snapshot(server)  # sealed_through == 3999
+
+            env_vars = {
+                "DATA_DIR": str(root),
+                "ZTREAMER_REPLICATE_FROM": server["url"] + "/mainnet",
+                "ZOVEREIGN_WALLET_RPC": "1",
+                "RPC_READY_TIMEOUT": "20",
+            }
+            with patch.dict(os.environ, env_vars, clear=True), \
+                    patch.object(stack, "WALLET_RPC_DIR", wallet_cookies):
+                prestager = stack.create_ztreamer_prestage(root, 0)
+                self.assertIsNotNone(prestager)
+                try:
+                    prestager.notify_extraction_complete()
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and prestager.target_sealed_height() is None:
+                        time.sleep(0.05)
+                    self.assertEqual(prestager.target_sealed_height(), 3999)
+
+                    clock = [0.0]
+                    spawned = []
+                    progress_events = []
+
+                    class FakeChild:
+                        def __init__(self, exit_after=None):
+                            self.exit_after = exit_after
+
+                        def poll(self):
+                            return 1 if (self.exit_after is not None and clock[0] >= self.exit_after) else None
+
+                    kids = [FakeChild(), FakeChild(exit_after=10.0)]
+
+                    def fake_spawn(cmd_args, **_kw):
+                        spawned.append((clock[0], list(cmd_args)))
+                        return kids.pop(0)
+
+                    def fake_blockchain_info():
+                        if clock[0] < 2.0:
+                            raise OSError("connection refused")
+                        (root / "rpc").mkdir(exist_ok=True)
+                        secret = "__cookie__:rotated" if clock[0] >= 6.0 else "__cookie__:initial"
+                        (root / "rpc" / ".cookie").write_text(secret)
+                        if clock[0] < 4.0:
+                            # 3500 < sealed_through (3999): must NOT launch ztreamerd yet.
+                            return {"chain": "main", "pruned": False, "blocks": 3500, "estimatedheight": 10000}
+                        if clock[0] < 9.0:
+                            # 4000 >= sealed_through (3999), still 6000 blocks behind tip: launch ztreamerd now!
+                            return {"chain": "main", "pruned": False, "blocks": 4000 + int(clock[0]), "estimatedheight": 10000}
+                        return {"chain": "main", "pruned": False, "blocks": 9998, "estimatedheight": 10000}
+
+                    def fake_grpc(method, data=None):
+                        if method == "GetLightdInfo":
+                            return {
+                                "chainName": "main",
+                                "blockHeight": 9998,
+                                "consensusBranchId": "c8e71055",
+                                "upgradeHeight": 0,
+                            }
+                        if method == "GetBlock":
+                            return {"height": data["height"]}
+                        raise AssertionError(method)
+
+                    def fake_blockchain_info_with_upgrades():
+                        base = fake_blockchain_info()
+                        base["consensus"] = {"chaintip": "c8e71055"}
+                        base["upgrades"] = {"c8e71055": {"name": "NU6", "activationheight": 1}}
+                        return base
+
+                    with patch.object(stack.time, "monotonic", side_effect=lambda: clock[0]), \
+                            patch.object(stack.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                            patch.object(stack, "spawn", side_effect=fake_spawn), \
+                            patch.object(stack, "progress", side_effect=lambda phase, svc=None, **f: progress_events.append((clock[0], phase, svc, f))), \
+                            patch.object(stack, "blockchain_info", side_effect=fake_blockchain_info_with_upgrades), \
+                            patch.object(stack, "grpc", side_effect=fake_grpc):
+                        with self.assertRaisesRegex(stack.StackError, "ztreamerd exited"):
+                            stack.supervise(
+                                root, 32, 4,
+                                ["--replicate-from", server["url"] + "/mainnet"],
+                                prestager=prestager,
+                            )
+
+                    # Zakura spawned at t=0.0; ztreamerd held back at t=2.0 (3500 < 3999) and spawned
+                    # early at t=4.0 (4004 >= 3999) despite Zakura still being ~6000 blocks behind tip.
+                    self.assertEqual([t for t, _ in spawned], [0.0, 4.0])
+                    self.assertIn("--remote-rpc-cookie", spawned[1][1])
+                    # At t=5.0 and t=7.0, health() saw Zakura still catching up, so "ready" was gated
+                    # until t=9.0 when both Zakura and Ztreamer reached live tip (9998/10000).
+                    sync_ztreamer = [(t, f["message"]) for t, ph, svc, f in progress_events if ph == "syncing" and svc == "ztreamer"]
+                    self.assertEqual([t for t, _ in sync_ztreamer], [5.0, 7.0])
+                    self.assertTrue(all(msg == "Zakura is catching up to the network" for _, msg in sync_ztreamer))
+                    ready_events = [(t, f["compact_block_height"]) for t, ph, _svc, f in progress_events if ph == "ready"]
+                    self.assertEqual(ready_events, [(9.0, 9997)])
+                    # Wallet cookie rotated during concurrent catch-up and prestage cache cleaned on ready.
+                    self.assertEqual((wallet_cookies / ".cookie").read_text(), "__cookie__:rotated")
+                    self.assertFalse((root / "bootstrap/ztreamer-cache").exists())
+                finally:
+                    prestager.close(remove_cache=True)
+
+            # If Zakura launches ztreamerd early and then stalls below near_tip past RPC_READY_TIMEOUT,
+            # supervise() must still enforce RPC_READY_TIMEOUT.
+            with patch.dict(os.environ, {"DATA_DIR": str(root), "RPC_READY_TIMEOUT": "6"}, clear=True):
+                (root / "bootstrap").mkdir(exist_ok=True)
+                stale_prestage = stack.ZtreamerPrestage(root, server["url"] + "/mainnet", 0)
+                stale_prestage.sealed_through = 3999
+                clock = [0.0]
+
+                class NeverExits:
+                    def poll(self):
+                        return None
+
+                with patch.object(stack.time, "monotonic", side_effect=lambda: clock[0]), \
+                        patch.object(stack.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                        patch.object(stack, "spawn", side_effect=lambda *_a, **_k: NeverExits()), \
+                        patch.object(stack, "blockchain_info", return_value={"chain": "main", "pruned": False, "blocks": 4100, "estimatedheight": 10000}):
+                    with self.assertRaisesRegex(stack.StackError, "RPC_READY_TIMEOUT"):
+                        stack.supervise(root, 32, 4, prestager=stale_prestage)
+
+    def test_defer_import_fsync_stages_eatmydata_flushes_and_restarts_durable_ztreamerd(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "bootstrap").mkdir()
+            index_dir = root / "ztreamer-index"
+            index_dir.mkdir()
+
+            with patch.dict(os.environ, {"ZOVEREIGN_DEFER_IMPORT_FSYNC": "maybe"}, clear=True):
+                with self.assertRaisesRegex(stack.StackError, "ZOVEREIGN_DEFER_IMPORT_FSYNC must be 0 or 1"):
+                    stack.defer_import_fsync_enabled()
+
+            # Any leftover staging directory from an interrupted run is wiped on startup.
+            leftover = index_dir / stack.ZTREAMER_STAGING_DIR
+            leftover.mkdir()
+            (leftover / "data.mdb").write_bytes(b"torn-unflushed")
+
+            clock = [0.0]
+            spawned = []
+            stopped = []
+            progress_events = []
+
+            class FakeChild:
+                def __init__(self, label, exit_after=None):
+                    self.label = label
+                    self.exit_after = exit_after
+
+                def poll(self):
+                    return 1 if (self.exit_after is not None and clock[0] >= self.exit_after) else None
+
+            children = [
+                FakeChild("zakura"),
+                FakeChild("ztreamer-staged"),
+                FakeChild("ztreamer-durable", exit_after=4.0),
+            ]
+
+            def fake_spawn(cmd_args, **_kw):
+                child = children.pop(0)
+                spawned.append((clock[0], list(cmd_args), child.label))
+                if child.label == "ztreamer-staged":
+                    # Simulate LMDB writing data.mdb and lock.mdb inside .staging-import.
+                    staged_path = Path(cmd_args[cmd_args.index("--index-dir") + 1])
+                    (staged_path / "data.mdb").write_bytes(b"sealed-lmdb-snapshot-bytes")
+                    (staged_path / "lock.mdb").write_bytes(b"temp-lock-table")
+                    self.assertFalse((index_dir / "data.mdb").exists())
+                elif child.label == "ztreamer-durable":
+                    # Canonical data.mdb must already be promoted and staging removed before durable spawn.
+                    self.assertEqual((index_dir / "data.mdb").read_bytes(), b"sealed-lmdb-snapshot-bytes")
+                    self.assertFalse((index_dir / stack.ZTREAMER_STAGING_DIR).exists())
+                return child
+
+            def fake_stop(proc, grace=90):
+                stopped.append((clock[0], proc.label, grace))
+
+            with patch.dict(os.environ, {"DATA_DIR": str(root), "ZOVEREIGN_DEFER_IMPORT_FSYNC": "1"}, clear=True), \
+                    patch.object(stack.shutil, "which", side_effect=lambda name: "/usr/bin/eatmydata" if name == "eatmydata" else shutil.which(name)), \
+                    patch.object(stack.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(stack.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                    patch.object(stack, "spawn", side_effect=fake_spawn), \
+                    patch.object(stack, "stop", side_effect=fake_stop), \
+                    patch.object(stack, "progress", side_effect=lambda phase, svc=None, **f: progress_events.append((clock[0], phase, svc, f))), \
+                    patch.object(stack, "blockchain_info", return_value={"chain": "main", "pruned": False, "blocks": 500, "estimatedheight": 500}), \
+                    patch.object(stack, "health", return_value=499):
+                with self.assertRaisesRegex(stack.StackError, "ztreamerd exited"):
+                    stack.supervise(root, 32, 4)
+
+            self.assertEqual([label for _, _, label in spawned], ["zakura", "ztreamer-staged", "ztreamer-durable"])
+            staged_cmd = spawned[1][1]
+            durable_cmd = spawned[2][1]
+            self.assertEqual(staged_cmd[0], "/usr/bin/eatmydata")
+            self.assertEqual(staged_cmd[1], "ztreamerd")
+            self.assertEqual(staged_cmd[staged_cmd.index("--index-dir") + 1], str(index_dir / stack.ZTREAMER_STAGING_DIR))
+            self.assertEqual(durable_cmd[0], "ztreamerd")
+            self.assertNotIn("/usr/bin/eatmydata", durable_cmd)
+            self.assertEqual(durable_cmd[durable_cmd.index("--index-dir") + 1], str(index_dir))
+            self.assertEqual(stopped, [(1.0, "ztreamer-staged", 30)])
+            # "ready" is NOT reported at t=1.0 during the eatmydata run — only at t=2.0 once
+            # the durable non-eatmydata ztreamerd passes health().
+            ready_times = [t for t, ph, _svc, _f in progress_events if ph == "ready"]
+            self.assertEqual(ready_times, [2.0])
+
+            # Subsequent restarts with an already-populated data.mdb skip staging/eatmydata completely.
+            subsequent_spawns = []
+            restart_kids = [FakeChild("zakura"), FakeChild("ztreamer-direct", exit_after=2.0)]
+            clock[0] = 0.0
+            with patch.dict(os.environ, {"DATA_DIR": str(root), "ZOVEREIGN_DEFER_IMPORT_FSYNC": "1"}, clear=True), \
+                    patch.object(stack.shutil, "which", return_value="/usr/bin/eatmydata"), \
+                    patch.object(stack.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(stack.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                    patch.object(stack, "spawn", side_effect=lambda cmd, **_kw: (subsequent_spawns.append(list(cmd)), restart_kids.pop(0))[1]), \
+                    patch.object(stack, "blockchain_info", return_value={"chain": "main", "pruned": False, "blocks": 500, "estimatedheight": 500}), \
+                    patch.object(stack, "health", return_value=499):
+                with self.assertRaisesRegex(stack.StackError, "ztreamerd exited"):
+                    stack.supervise(root, 32, 4)
+            self.assertEqual(len(subsequent_spawns), 2)
+            self.assertEqual(subsequent_spawns[1][0], "ztreamerd")
+            self.assertEqual(subsequent_spawns[1][subsequent_spawns[1].index("--index-dir") + 1], str(index_dir))
 
     def test_bootstrap_shutdown_restart_and_child_failure(self):
         with tempfile.TemporaryDirectory() as temporary, publisher() as server:
