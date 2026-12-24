@@ -1628,6 +1628,119 @@ pub(crate) fn recreate_args(
     Ok(args)
 }
 
+fn x86_cpuinfo_has_bmi2_and_adx(arch: &str, cpuinfo: &str) -> bool {
+    if !matches!(arch, "x86_64" | "amd64") {
+        return true;
+    }
+    let mut has_bmi2 = false;
+    let mut has_adx = false;
+    for token in cpuinfo.split_whitespace() {
+        if token == "bmi2" {
+            has_bmi2 = true;
+        } else if token == "adx" {
+            has_adx = true;
+        }
+        if has_bmi2 && has_adx {
+            return true;
+        }
+    }
+    false
+}
+
+fn local_volume_capacity_from(
+    arch: &str,
+    volume_info: &Value,
+    cpuinfo: &str,
+    query_space: impl FnOnce(&std::path::Path) -> Option<DiskSpace>,
+) -> Option<Value> {
+    if volume_info["Driver"].as_str() != Some("local") {
+        return None;
+    }
+    if !volume_info["Options"].is_null() && volume_info["Options"] != json!({}) {
+        return None;
+    }
+    let mountpoint = volume_info["Mountpoint"]
+        .as_str()
+        .filter(|path| path.starts_with('/'))?;
+    let mount_path = std::path::Path::new(mountpoint);
+    let mut entries = std::fs::read_dir(mount_path).ok()?;
+    // Non-empty volumes must run `stack.check_volume` inside the container.
+    if entries.next().is_some() {
+        return None;
+    }
+    let space = query_space(mount_path)?;
+    Some(json!({
+        "free_bytes": space.free_bytes,
+        "total_bytes": space.total_bytes,
+        "cpu_compatible": x86_cpuinfo_has_bmi2_and_adx(arch, cpuinfo),
+    }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskSpace {
+    free_bytes: u64,
+    total_bytes: u64,
+}
+
+fn is_vm_backed_docker(operating_system: &str, kernel_version: &str) -> bool {
+    let os_lower = operating_system.to_ascii_lowercase();
+    let kernel_lower = kernel_version.to_ascii_lowercase();
+    [
+        "docker desktop",
+        "orbstack",
+        "colima",
+        "lima",
+        "rancher desktop",
+    ]
+    .iter()
+    .any(|needle| os_lower.contains(needle))
+        || kernel_lower.contains("linuxkit")
+}
+
+fn parse_df_posix_kib(output: &str) -> Option<DiskSpace> {
+    let data_line = output.lines().nth(1)?;
+    let tokens: Vec<&str> = data_line.split_whitespace().collect();
+    // POSIX `df -Pk`: <fs> <1024-blocks> <used> <available> <capacity%> <mountpoint...>
+    for (idx, token) in tokens.iter().enumerate() {
+        if idx < 3 {
+            continue;
+        }
+        let is_percent = token
+            .strip_suffix('%')
+            .is_some_and(|pct| !pct.is_empty() && pct.bytes().all(|b| b.is_ascii_digit()));
+        if !is_percent {
+            continue;
+        }
+        let (Ok(total_kib), Ok(_used_kib), Ok(free_kib)) = (
+            tokens[idx - 3].parse::<u64>(),
+            tokens[idx - 2].parse::<u64>(),
+            tokens[idx - 1].parse::<u64>(),
+        ) else {
+            continue;
+        };
+        return Some(DiskSpace {
+            free_bytes: free_kib.checked_mul(1024)?,
+            total_bytes: total_kib.checked_mul(1024)?,
+        });
+    }
+    None
+}
+
+fn query_path_disk_space(path: &std::path::Path) -> Option<DiskSpace> {
+    let output = std::process::Command::new("df")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["-Pk", "--"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_df_posix_kib(&String::from_utf8(output.stdout).ok()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1913,117 +2026,4 @@ Filesystem       1024-blocks      Used Available Capacity Mounted on
         std::fs::write(dir.0.join(".network.json"), r#"{"network":"mainnet"}"#).unwrap();
         assert!(local_volume_capacity_from("x86_64", &vol, "bmi2 adx", |_| Some(space)).is_none());
     }
-}
-
-fn x86_cpuinfo_has_bmi2_and_adx(arch: &str, cpuinfo: &str) -> bool {
-    if !matches!(arch, "x86_64" | "amd64") {
-        return true;
-    }
-    let mut has_bmi2 = false;
-    let mut has_adx = false;
-    for token in cpuinfo.split_whitespace() {
-        if token == "bmi2" {
-            has_bmi2 = true;
-        } else if token == "adx" {
-            has_adx = true;
-        }
-        if has_bmi2 && has_adx {
-            return true;
-        }
-    }
-    false
-}
-
-fn local_volume_capacity_from(
-    arch: &str,
-    volume_info: &Value,
-    cpuinfo: &str,
-    query_space: impl FnOnce(&std::path::Path) -> Option<DiskSpace>,
-) -> Option<Value> {
-    if volume_info["Driver"].as_str() != Some("local") {
-        return None;
-    }
-    if !volume_info["Options"].is_null() && volume_info["Options"] != json!({}) {
-        return None;
-    }
-    let mountpoint = volume_info["Mountpoint"]
-        .as_str()
-        .filter(|path| path.starts_with('/'))?;
-    let mount_path = std::path::Path::new(mountpoint);
-    let mut entries = std::fs::read_dir(mount_path).ok()?;
-    // Non-empty volumes must run `stack.check_volume` inside the container.
-    if entries.next().is_some() {
-        return None;
-    }
-    let space = query_space(mount_path)?;
-    Some(json!({
-        "free_bytes": space.free_bytes,
-        "total_bytes": space.total_bytes,
-        "cpu_compatible": x86_cpuinfo_has_bmi2_and_adx(arch, cpuinfo),
-    }))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DiskSpace {
-    free_bytes: u64,
-    total_bytes: u64,
-}
-
-fn is_vm_backed_docker(operating_system: &str, kernel_version: &str) -> bool {
-    let os_lower = operating_system.to_ascii_lowercase();
-    let kernel_lower = kernel_version.to_ascii_lowercase();
-    [
-        "docker desktop",
-        "orbstack",
-        "colima",
-        "lima",
-        "rancher desktop",
-    ]
-    .iter()
-    .any(|needle| os_lower.contains(needle))
-        || kernel_lower.contains("linuxkit")
-}
-
-fn parse_df_posix_kib(output: &str) -> Option<DiskSpace> {
-    let data_line = output.lines().nth(1)?;
-    let tokens: Vec<&str> = data_line.split_whitespace().collect();
-    // POSIX `df -Pk`: <fs> <1024-blocks> <used> <available> <capacity%> <mountpoint...>
-    for (idx, token) in tokens.iter().enumerate() {
-        if idx < 3 {
-            continue;
-        }
-        let is_percent = token
-            .strip_suffix('%')
-            .is_some_and(|pct| !pct.is_empty() && pct.bytes().all(|b| b.is_ascii_digit()));
-        if !is_percent {
-            continue;
-        }
-        let (Ok(total_kib), Ok(_used_kib), Ok(free_kib)) = (
-            tokens[idx - 3].parse::<u64>(),
-            tokens[idx - 2].parse::<u64>(),
-            tokens[idx - 1].parse::<u64>(),
-        ) else {
-            continue;
-        };
-        return Some(DiskSpace {
-            free_bytes: free_kib.checked_mul(1024)?,
-            total_bytes: total_kib.checked_mul(1024)?,
-        });
-    }
-    None
-}
-
-fn query_path_disk_space(path: &std::path::Path) -> Option<DiskSpace> {
-    let output = std::process::Command::new("df")
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .args(["-Pk", "--"])
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_df_posix_kib(&String::from_utf8(output.stdout).ok()?)
 }
