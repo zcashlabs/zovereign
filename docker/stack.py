@@ -37,6 +37,7 @@ ZTREAMER_EXTRACT_HEADROOM_FACTOR = 1.6
 ZTREAMER_DISK_PROBE_BYTES = 64 * 1024 * 1024
 ZTREAMER_MANIFEST_RE = re.compile(r"^manifests/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z\.json$")
 ZTREAMER_RANGE_RE = re.compile(r"^ranges/[0-9]+-[0-9a-f]{8}\.bin$")
+HTTP_USER_AGENT = "zovereign/1.10"
 RPC_URL = "http://127.0.0.1:8232"
 # Wallet server mode: Zakura's cookie, and the copy published for wallet servers.
 WALLET_RPC_DIR = Path("/wallet-rpc")
@@ -694,7 +695,7 @@ class PersistentRangeClient:
                     headers = {
                         "Range": f"bytes={start}-{end}",
                         "Connection": "keep-alive",
-                        "User-Agent": "zovereign/1.10",
+                        "User-Agent": HTTP_USER_AGENT,
                         "Accept": "*/*",
                     }
                     conn.request("GET", req_target, headers=headers)
@@ -1621,14 +1622,14 @@ class KeepAliveHttpFetcher:
         for attempt in range(2):
             conn = self.conn or self._connect()
             try:
-                conn.request("GET", req_path, headers={"Connection": "keep-alive"})
+                conn.request("GET", req_path, headers={"Connection": "keep-alive", "User-Agent": HTTP_USER_AGENT})
                 resp = conn.getresponse()
                 status_code = resp.status
                 location = resp.getheader("Location")
                 if status_code in (301, 302, 303, 307, 308) and location:
                     resp.read()
                     target_url = http_url(urljoin(f"{self.base_url}/", location))
-                    with urlopen(Request(target_url), timeout=self.timeout) as redirected:
+                    with urlopen(Request(target_url, headers={"User-Agent": HTTP_USER_AGENT}), timeout=self.timeout) as redirected:
                         return self._read_stream(redirected, stop_event, max_bytes)
                 if status_code != 200:
                     resp.read()
@@ -1795,7 +1796,9 @@ class ZtreamerPrestage:
 
             def _proxy_upstream(self, rel_path):
                 range_header = self.headers.get("Range")
-                headers = {"Range": range_header} if range_header else {}
+                headers = {"User-Agent": HTTP_USER_AGENT}
+                if range_header:
+                    headers["Range"] = range_header
                 upstream_url = f"{owner.upstream_base}/{rel_path}"
                 try:
                     with urlopen(Request(upstream_url, headers=headers), timeout=30) as response:
@@ -2666,7 +2669,8 @@ def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None):
         time.sleep(ZAKURA_POLL_SECONDS)
     effective_extra = list(extra_args)
     if prestager is not None and prestager.loopback_url:
-        prestager.handoff_to_consumer()
+        # Keep background pre-staging active while ztreamerd imports so remaining ranges continue
+        # caching ahead onto local storage once Zakura download bandwidth is free.
         effective_extra = override_replicate_from(effective_extra, prestager.loopback_url)
         log(f"Serving pre-staged Ztreamer snapshot cache via loopback ({prestager.cached_summary()})")
     index_data = index_dir / "data.mdb"

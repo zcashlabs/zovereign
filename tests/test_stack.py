@@ -68,7 +68,8 @@ def archive(entries, tar_format=tarfile.DEFAULT_FORMAT):
 
 @contextmanager
 def publisher():
-    state = {"files": {}, "requests": [], "truncate_once": False, "fail": False, "wrong_range": False,
+    state = {"files": {}, "requests": [], "user_agents": [], "reject_default_python_ua": False,
+             "truncate_once": False, "fail": False, "wrong_range": False,
              "ignore_range": False, "fail_ranges": set(), "hold_range": None, "hold_entered": threading.Event(),
              "hold_release": threading.Event()}
     request_lock = threading.Lock()
@@ -76,8 +77,13 @@ def publisher():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             byte_range = self.headers.get("Range")
+            user_agent = self.headers.get("User-Agent")
             with request_lock:
                 state["requests"].append((self.path, byte_range))
+                state["user_agents"].append((self.path, user_agent))
+            if state["reject_default_python_ua"] and (not user_agent or user_agent.startswith("Python-urllib")):
+                self.send_error(403)
+                return
             if state["fail"] or byte_range in state["fail_ranges"]:
                 self.send_error(503)
                 return
@@ -1749,6 +1755,9 @@ class SupervisorTests(unittest.TestCase):
             try:
                 stack.progress("syncing", "zakura", message="catching up")
                 manifest_rel, blobs, raw_latest, raw_manifest, _ = self._populate_ztreamer_snapshot(server)
+                # Cloudflare rejects Python-urllib's default User-Agent with HTTP 403 Forbidden;
+                # both background pre-staging and read-through cache misses must send HTTP_USER_AGENT.
+                server["reject_default_python_ua"] = True
                 blob_paths = sorted(blobs.keys())
 
                 with patch.dict(os.environ, {"ZTREAMER_REPLICATE_FROM": server["url"] + "/mainnet"}, clear=True):
@@ -1803,6 +1812,7 @@ class SupervisorTests(unittest.TestCase):
                             self.assertEqual(resp.status, 206)
                             self.assertEqual(resp.read(), blobs[miss_rel][8:32])
                         self.assertEqual(len([p for p, _ in server["requests"] if p.endswith(miss_rel)]), 2)
+                        self.assertTrue(all(ua == stack.HTTP_USER_AGENT for _, ua in server["user_agents"]))
 
                         # Unsafe or unexpected paths on loopback server must return 404.
                         for bad_path in ("/snapshot/../latest.json", "/snapshot/ranges/../../etc/passwd", "/other/latest.json"):
