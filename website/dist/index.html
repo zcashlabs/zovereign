@@ -138,27 +138,27 @@ zovereign status --watch</code></pre>
   <div class="wrap">
     <div class="sec-head">
       <h2 id="ev-title" class="h2">Performance</h2>
-      <p class="sec-intro">Mainnet startup with Zakura 1.9.0 and ztreamer v0.2.0 on <time datetime="2026-12-03">3 December 2026</time>, using a Linux amd64 server with 12 CPU threads, 31 GiB RAM and an NVMe SSD (<code>DOWNLOAD_WORKERS=8</code>).</p>
+      <p class="sec-intro">Mainnet startup with Zakura 1.10.0 (format 35) and ztreamer v0.4.4 on <time datetime="2026-12-24">24 December 2026</time>, using a Linux amd64 server with 12 CPU threads, 31 GiB RAM and an NVMe SSD (<code>DOWNLOAD_WORKERS=8</code>).</p>
     </div>
     <div class="performance-card">
       <dl class="performance-grid">
-        <div><dt>First startup</dt><dd>≈71 min</dd></div>
-        <div><dt>Zakura snapshot download</dt><dd>≈276 GB</dd></div>
-        <div><dt>Signed ztreamer snapshot</dt><dd>≈18.2 GB</dd></div>
+        <div><dt>First startup</dt><dd>≈54 min</dd></div>
+        <div><dt>Zakura snapshot download</dt><dd>≈277 GB</dd></div>
+        <div><dt>Signed ztreamer snapshot</dt><dd>≈18.3 GB</dd></div>
       </dl>
       <div class="timeline">
         <p class="tl-title">Startup breakdown</p>
-        <div class="tl-bar" role="img" aria-label="About 58 minutes downloading, verifying and restoring Zakura. About 12.7 minutes streaming, Ed25519-verifying and attesting the signed ztreamer snapshot into LMDB. Catching up 69,982 live blocks took 3.5 seconds.">
-          <span class="tl-seg dl" style="--w:81.8%"></span>
-          <span class="tl-seg rest" style="--w:17.8%"></span>
-          <span class="tl-seg tip" style="--w:0.4%"></span>
+        <div class="tl-bar" role="img" aria-label="About 40.3 minutes downloading, inline SHA-256 verifying and stream-extracting Zakura. About 12.9 minutes importing, Ed25519-verifying and attesting the pre-staged ztreamer snapshot into LMDB concurrently with Zakura P2P catch-up. Node handoff, indexing 2,230 live blocks and the health probe took 37 seconds.">
+          <span class="tl-seg dl" style="--w:74.9%"></span>
+          <span class="tl-seg rest" style="--w:23.9%"></span>
+          <span class="tl-seg tip" style="--w:1.2%"></span>
         </div>
         <ul class="tl-key">
-          <li><i class="k dl" aria-hidden="true"></i>Zakura download, verify &amp; restore: ≈58 min</li>
-          <li><i class="k rest" aria-hidden="true"></i>ztreamer signed snapshot import &amp; attest: ≈12.7 min</li>
-          <li><i class="k tip" aria-hidden="true"></i>Live catch-up (69,982 blocks): 3.5 sec</li>
+          <li><i class="k dl" aria-hidden="true"></i>Zakura download, inline verify &amp; streamed restore: ≈40.3 min</li>
+          <li><i class="k rest" aria-hidden="true"></i>ztreamer pre-staged snapshot import &amp; attest (overlapped P2P): ≈12.9 min</li>
+          <li><i class="k tip" aria-hidden="true"></i>Node handoff, live catch-up (2,230 blocks) &amp; health probe: 37 sec</li>
         </ul>
-        <p class="fine">One full mainnet acceptance run on Linux amd64 (cold restart to serving: 13.1 sec; on-disk LMDB index: 19.2 GB). Times vary with bandwidth, disk speed and snapshot age. No from-scratch comparison was measured.</p>
+        <p class="fine">One full mainnet acceptance run on Linux amd64 (53m 45s to Docker healthy; cold restart to serving: 8.5 sec; on-disk LMDB index: 19.1 GB). Times vary with bandwidth, disk speed and snapshot age. No from-scratch comparison was measured.</p>
       </div>
     </div>
   </div>
@@ -185,7 +185,7 @@ zovereign status --watch</code></pre>
         <li class="ok"><b>macOS</b> — Docker Desktop on Intel and Apple Silicon Macs. Apple Silicon uses the native ARM64 image.</li>
         <li class="ok"><b>Windows</b> — Docker Desktop with WSL 2 and Linux containers.</li>
       </ul>
-      <p class="compat-note">Give Docker the resources listed above. Both architectures are tested in CI; Mainnet NU8 (Zakura 1.10.0 + ztreamer v0.4.4) and private TLS were verified on Linux AMD64 on 18 December 2026 (timed benchmark above is from 3 December 2026). ARM64 and Docker Desktop full setup is still pending.</p>
+      <p class="compat-note">Give Docker the resources listed above. Both architectures are tested in CI; Mainnet NU8 (Zakura 1.10.0 + ztreamer v0.4.4) was verified on Linux AMD64 with private TLS on 18 December 2026 and full snapshot setup + restart acceptance on 24 December 2026. ARM64 and Docker Desktop full setup is still pending.</p>
     </div>
   </div>
 </section>
@@ -298,7 +298,7 @@ zovereign status --watch</code></pre>
     <div class="faq-list">
       <details>
         <summary>How long does the first start take?</summary>
-        <p>Hours, not minutes. It has to download roughly 294 GB total, hash and extract the Zakura snapshot, let Zakura catch up, and import ztreamer’s signed compact-block snapshot. On a fast SSD host with good bandwidth we estimate 1.5–3 hours end to end; our 3 December 2026 Linux amd64 acceptance run took about 71 minutes with <code>DOWNLOAD_WORKERS=8</code>. Slower disks or links take longer, and we don’t promise a fixed time.</p>
+        <p>About an hour on a fast connection and SSD, or a few hours on slower links. It downloads roughly 295 GB total while streaming SHA-256 verification and extraction concurrently, starts Zakura, and imports ztreamer’s pre-staged signed compact-block snapshot while Zakura finishes catching up; our 24 December 2026 Linux amd64 acceptance run reached Docker healthy in 53m 45s with <code>DOWNLOAD_WORKERS=8</code>. Slower disks or links take longer, and we don’t promise a fixed time.</p>
       </details>
       <details>
         <summary>And every start after that?</summary>
