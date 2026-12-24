@@ -233,29 +233,37 @@ verified on a clean bare-metal Linux amd64 server on **17–18 December 2026**:
   Vizor on iPhone, and confirmed `zovereign connect --remove` closed access
   immediately.
 
-The most recent timed benchmark breakdown is from the earlier runtime.
-On 3 December 2026, Zakura 1.9.0 + ztreamer v0.2.0 was built and verified on a
-clean Linux amd64 server (12 CPU threads, 31 GiB RAM, NVMe SSD) with
-`DOWNLOAD_WORKERS=8`. All 26 tests then in `tests/test_stack.py` (including real
-`zakurad` and `ztreamerd` binary checks), 6 tests in `tests/test_cli_progress.py`,
-and 11 real-Docker CLI tests in `tests/test_cli_docker.py` passed. The full
-mainnet acceptance run (`tests/accept_mainnet.py --restart`) recorded:
+The most recent timed full-Mainnet acceptance breakdown (`tests/accept_mainnet.py --restart`)
+ran on **24 December 2026** with **Zakura 1.10.0 (format 35) + Ztreamer v0.4.4**
+(commit `2685b61`, image `sha256:fa0396d5d5fe...`) on a clean bare-metal Linux
+amd64 server (Intel Xeon E-2286G, 12 CPU threads, 31 GiB RAM, 1 TB NVMe SSD,
+`DOWNLOAD_WORKERS=8`):
 
-- Downloaded, SHA-256 verified, and extracted the 275,969,288,805-byte Zakura
-  1.9.0 format-32 archive (height 3,636,601) in ~58 minutes and synced to the
-  live tip (`Nu7`).
-- Imported `ztreamerd`'s 18,215,559,806-byte Ed25519-signed mainnet snapshot
-  (409 epochs / 3,568 ranges through height 3,567,999, attested against local
-  Zakura RPC) in 12 minutes 39 seconds, resulting in a 19.22 GB LMDB index in
-  `/data/ztreamer-index`.
-- Caught up the remaining 69,982 blocks (1.30 GB) from local Zakura in 3.49
-  seconds, reaching `SERVING` and Docker `healthy` at height 3,638,081.
+- Downloaded, inline SHA-256 verified, and stream-extracted the
+  `277,085,503,473`-byte (`258.06 GiB`) Zakura format-35 archive (height
+  `3,709,687`) in **40 minutes 17 seconds** (`40m 11s` download at
+  `109.6 MiB/s`, `1.5s` final SHA-256 tail check, `3.6s` extraction finalize).
+- Started Zakura (RPC ready in `6.3s`), launched `ztreamerd` concurrently once
+  Zakura reached `3,709,047 >= 3,708,999` (`34.3s` after Zakura start), and
+  imported `ztreamerd`'s `18,331,581,432`-byte (`17.07 GiB`) Ed25519-signed
+  mainnet snapshot (`423` epochs / `3,709` ranges through height `3,708,999`,
+  pre-staged via local loopback cache and attested against local Zakura RPC) in
+  **12 minutes 52 seconds** while Zakura completed its remaining `1m 16s` P2P
+  sync to tip in parallel, producing a `17.83 GiB` (`19.14 GB`) LMDB index in
+  `/data/ztreamer-index` (`288 GiB` total `/data` footprint).
+- Indexed the remaining `2,230` blocks (`3,709,000 → 3,711,229`) from local
+  Zakura in `0.14` seconds, reaching gRPC `SERVING` in **53 minutes 43 seconds**
+  and Docker `healthy` in **53 minutes 45 seconds** (`RestartCount: 0`,
+  matched `NU8` consensus `42e13092`, compact block `3,711,228` served).
 - Passed `tests/accept_mainnet.py --restart` (`passed: true`,
-  `restart_without_download: true`), reusing `/data/zakura` and
-  `/data/ztreamer-index` and returning
-  to gRPC serving in 13.14 seconds (Docker `healthy` in 18.27 seconds).
-- Verified non-destructive reuse when a pre-existing `/data/lightwalletd`
-  directory is present on the same volume.
+  `restart_without_download: true`, `leftover_archives: []`), reusing
+  `/data/zakura` and `/data/ztreamer-index` without re-downloading and returning
+  to gRPC `SERVING` in **8.49 seconds** (Docker `healthy` in **10.46 seconds**).
+- See [benchmarks/2026-12-24-mainnet-setup.md](../benchmarks/2026-12-24-mainnet-setup.md)
+  for the full phase-by-phase breakdown and historical comparison against the
+  21 December (`1h 30m 27s`) and 22 December (`1h 06m 30s`) runs. Prior
+  3 December 2026 acceptance (`Zakura 1.9.0 + ztreamer v0.2.0`) also verified
+  non-destructive reuse when a legacy `/data/lightwalletd` directory is present.
 
 The current runtime is checked with the same script; the [NU8 test guide](testing/nu8.md) covers updating and accepting a 1.9.3 node.
 Full-mainnet acceptance on ARM64 and Docker Desktop remains pending.
