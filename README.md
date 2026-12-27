@@ -138,10 +138,10 @@ See the [NU8 test guide](docs/testing/nu8.md#5-run-public-testnet-independently)
 
 ## First-setup benchmark
 
-On a fresh bare-metal Linux `x86_64` host (Intel Xeon E-2286G 12T, 31 GiB RAM, 1 TB NVMe, ~112 MiB/s download, measured **22 December 2026** on Zakura `1.10.0` + Ztreamer `v0.4.4`, commit `3003992`), a full Mainnet bootstrap from published snapshots reached gRPC serving in **1h 06m 26s** and passed Docker health checks in **1h 06m 30s** (`289 GiB` final disk usage) — down **26.5%** (`23m 57s`) from the `1h 30m 27s` baseline on 21 December 2026, with non-download local work cut by **44.5%** (`48m 46s → 27m 05s`):
+On a fresh bare-metal Linux `x86_64` host (Intel Xeon E-2286G 12T, 31 GiB RAM, 1 TB NVMe, ~110 MiB/s download, measured **24 December 2026** on Zakura `1.10.0` + Ztreamer `v0.4.4`, commit `2685b61`), a full Mainnet bootstrap from published snapshots reached gRPC serving in **53m 43s** and passed Docker health checks in **53m 45s** (`288 GiB` final disk usage, `8.5s` cold restart to gRPC serving) — down **40.6%** (`36m 42s`) from the `1h 30m 27s` baseline on 21 December 2026, with non-download local work cut by **72.2%** (`48m 46s → 13m 34s`):
 
-![Fresh Mainnet snapshot setup timing breakdown (2026-12-22)](benchmarks/assets/mainnet-setup-2026-12-22.png)
+![Fresh Mainnet snapshot setup timing breakdown (2026-12-24)](benchmarks/assets/mainnet-setup-2026-12-24.png)
 
-Full phase-by-phase breakdown, historical runs, and structured JSON data for progression analysis live in [benchmarks/2026-12-22-mainnet-setup.md](benchmarks/2026-12-22-mainnet-setup.md), [benchmarks/README.md](benchmarks/README.md), and [benchmarks/mainnet-setup-history.json](benchmarks/mainnet-setup-history.json). Actual times vary with network bandwidth and SSD throughput.
+Full phase-by-phase breakdown, historical runs, and structured JSON data for progression analysis live in [benchmarks/2026-12-24-mainnet-setup.md](benchmarks/2026-12-24-mainnet-setup.md), [benchmarks/README.md](benchmarks/README.md), and [benchmarks/mainnet-setup-history.json](benchmarks/mainnet-setup-history.json). Actual times vary with network bandwidth and SSD throughput.
 
 [Node commands](docs/cli.md#commands) · [Benchmarks](benchmarks/README.md) · [Project website](https://zcashlabs.github.io/zovereign/) · [Contributing](CONTRIBUTING.md)

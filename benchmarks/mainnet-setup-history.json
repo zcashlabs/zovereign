@@ -117,6 +117,70 @@
         "ztreamer_import_avg": 24.1
       },
       "final_disk_gib": 289
+    },
+    {
+      "id": "2026-12-24-mainnet-setup",
+      "date": "2026-12-24",
+      "report": "benchmarks/2026-12-24-mainnet-setup.md",
+      "chart": "benchmarks/assets/mainnet-setup-2026-12-24.png",
+      "commit": "2685b61",
+      "image_digest": "sha256:fa0396d5d5fe8285589ab3863d67c32a274d32f5e572b0f2953ee2c0bc190eea",
+      "label": "PRs #72-#77 & #82-#85 (streamed tar extract, keep-alive range pool, concurrent ztreamerd launch)",
+      "prs": [72, 73, 74, 75, 76, 77, 82, 83, 84, 85],
+      "runtime": {
+        "zakura": "1.10.0",
+        "zakura_db_major": 35,
+        "ztreamer": "v0.4.4"
+      },
+      "host": {
+        "os": "Ubuntu 22.04.5 LTS",
+        "arch": "x86_64",
+        "cpu": "Intel Xeon E-2286G (12T @ 4.00 GHz)",
+        "ram_gib": 31,
+        "storage": "1 TB NVMe SSD (Micron_2200_MTFDHBA1T0TCK)"
+      },
+      "config": {
+        "download_connections": 8,
+        "persistent_keep_alive_ranges": true,
+        "inline_sha256": true,
+        "streamed_tar_extract": true,
+        "native_rust_tar": true,
+        "ztreamer_prestage": true,
+        "concurrent_ztreamer_catchup_launch": true,
+        "health_interval_seconds": 15
+      },
+      "snapshots": {
+        "zakura_archive": "zakura-mainnet-20261224T065151Z-3709687.tar.zst",
+        "zakura_height": 3709687,
+        "zakura_bytes": 277085503473,
+        "ztreamer_epochs": 423,
+        "ztreamer_ranges": 3709,
+        "ztreamer_end_height": 3708999,
+        "ztreamer_bytes": 18331581432
+      },
+      "phases_seconds": {
+        "zakura_download": 2411.44,
+        "sha256_verify": 1.47,
+        "zstd_extract_install": 3.63,
+        "zakura_startup_rpc": 34.33,
+        "ztreamer_import": 771.7,
+        "ztreamer_catchup": 0.14,
+        "health_settle": 2.79
+      },
+      "totals_seconds": {
+        "to_grpc_serving": 3222.7,
+        "to_docker_healthy": 3225.5,
+        "non_download_work": 814.06,
+        "cold_restart_to_grpc_serving": 8.49,
+        "cold_restart_to_docker_healthy": 10.46
+      },
+      "throughput_mib_s": {
+        "zakura_download_avg": 109.6,
+        "sha256_verify_avg": null,
+        "ztreamer_import_avg": 22.7
+      },
+      "peak_data_gib": 526.4,
+      "final_disk_gib": 288
     }
   ]
 }
