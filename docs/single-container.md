@@ -1,7 +1,7 @@
 # Node runtime reference
 
 `zovereign up` runs the Zakura archive node and ztreamer in one Docker container.
-The current runtime pairs Zakura 1.10.0 (database format 35) with Ztreamer v0.4.4.
+The current runtime pairs Zakura 1.11.0 (database format 35) with Ztreamer v0.4.5.
 For first-time setup, follow the [node guide](../README.md#run-a-node-and-local-wallet) and the [wallet guide](wallet.md).
 This reference explains what happens to your data during startup, recovery and upgrades.
 
@@ -184,7 +184,7 @@ recursively change ownership of unrelated host files.
 ## Upgrading an existing archive
 
 New installations require a format-35 Mainnet archive.
-Installations on Zakura 1.9.3 and Ztreamer v0.4.3-nu8 also use format 35, so `zovereign update` replaces them in place on the same volume.
+Installations on Zakura 1.10.0 (Ztreamer v0.4.4) or Zakura 1.9.3 (Ztreamer v0.4.3-nu8) also use format 35, so `zovereign update` replaces them in place on the same volume.
 Older installations with Zakura 1.9.0 and Ztreamer v0.2.0 (format 32) use the [offline copy procedure](testing/nu8.md).
 The original database, identity and index stay on their source volumes.
 The copy includes a separately mounted Ztreamer index.
@@ -217,7 +217,7 @@ ztreamer snapshot is additionally signed with an Ed25519 key baked into
 the need for a remote RPC backend, but does not turn imported Zakura snapshot
 history into a from-genesis independent verification.
 
-The current runtime (**Zakura 1.10.0 / format 35 + Ztreamer v0.4.4**) was
+The **Zakura 1.10.0 / format 35 + Ztreamer v0.4.4** runtime was
 verified on a clean bare-metal Linux amd64 server on **17–18 December 2026**:
 
 - Passed all Rust workspace tests, 39 tests in `tests/test_stack.py`,
@@ -265,7 +265,7 @@ amd64 server (Intel Xeon E-2286G, 12 CPU threads, 31 GiB RAM, 1 TB NVMe SSD,
   3 December 2026 acceptance (`Zakura 1.9.0 + ztreamer v0.2.0`) also verified
   non-destructive reuse when a legacy `/data/lightwalletd` directory is present.
 
-The current runtime is checked with the same script; the [NU8 test guide](testing/nu8.md) covers updating and accepting a 1.9.3 node.
+The current runtime (**Zakura 1.11.0 / format 35 + Ztreamer v0.4.5**) keeps the same database format and is checked with the same script; the [NU8 test guide](testing/nu8.md) covers updating and accepting an existing format-35 node.
 Full-mainnet acceptance on ARM64 and Docker Desktop remains pending.
 
 For the commands and pass criteria, see [mainnet acceptance on a test host](testing/test-cli-on-a-vm.md#b-test-a-real-mainnet-node).

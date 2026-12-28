@@ -7,10 +7,10 @@ Later sections describe **separate** public Testnet and Mainnet tests.
 You can run either one first.
 Use disposable Testnet funds only.
 
-[Zakura 1.10.0](https://github.com/zakura-core/zakura/releases/tag/v1.10.0) activates NU8 on Mainnet at **3,685,000** and supports Mainnet through **3,728,739**.
-Ztreamer v0.4.4 is built from its release commit ([zcashlabs/ztreamer#455](https://github.com/zcashlabs/ztreamer/pull/455)) and embeds Zakura 1.10.0.
+[Zakura 1.11.0](https://github.com/zakura-core/zakura/releases/tag/v1.11.0) extends Mainnet support through **3,752,904** (NU8 activated on Mainnet at **3,685,000**).
+Ztreamer v0.4.5 is built from its release commit ([zcashlabs/ztreamer#484](https://github.com/zcashlabs/ztreamer/pull/484)) and embeds Zakura 1.11.0.
 [ZIP 280](https://zips.z.cash/zip-0280) sets public Testnet activation at **4,726,000**, branch **42e13092**.
-Zakura 1.9.3 stops following Mainnet after **3,678,627**, before activation.
+Zakura 1.10.0 stops following Mainnet after **3,728,739**, and Zakura 1.9.3 stops after **3,678,627**.
 Check the latest upstream release and live height before scheduling Mainnet downtime.
 If the chain is at or beyond the support limit, keep the original data and test on Testnet only.
 A release cutoff and a network activation are different events.
@@ -35,7 +35,7 @@ docker image inspect "$IMAGE" --format '{{range .Config.Env}}{{println .}}{{end}
   grep -E '^(ZAKURA_VERSION|ZAKURA_DB_MAJOR|ZTREAMER_VERSION)='
 ```
 
-Expect `1.10.0`, `35` and `v0.4.4`.
+Expect `1.11.0`, `35` and `v0.4.5`.
 Stop at any unexpected failure.
 Use the local image explicitly.
 The candidate is excluded from stable promotion.
@@ -96,9 +96,9 @@ Missing capability fields mean unknown.
 The normal update check must show `compatible: false` for a format change.
 It must leave the node alone.
 
-### Update a 1.9.3 installation in place
+### Update a format-35 installation in place
 
-A 1.9.3 / 35 / v0.4.3-nu8 installation keeps database format 35, so `update` replaces it without a copy migration.
+A 1.10.0 / 35 / v0.4.4 or 1.9.3 / 35 / v0.4.3-nu8 installation keeps database format 35, so `update` replaces it without a copy migration.
 
 ```bash
 zv update --check --local-image --image "$IMAGE"
@@ -109,9 +109,9 @@ zv --json status | jq .readiness
 
 The check must show `compatible: true`.
 The update keeps the old container stopped for rollback and reuses the same data volume.
-Readiness must show Zakura `1.10.0` with `last_supported_block` `3728739`.
-The node must sync past 3,678,627 and, after activation, past 3,685,000.
-`zv update --rollback` restores the retained 1.9.3 container, which cannot follow Mainnet past 3,678,627.
+Readiness must show Zakura `1.11.0` with `last_supported_block` `3752904`.
+The node must sync past its predecessor's support cutoff (3,728,739 for 1.10.0; 3,678,627 for 1.9.3).
+`zv update --rollback` restores the retained predecessor container, which cannot follow Mainnet past its own support cutoff.
 After verification, `zv update --accept` removes only the retained container.
 
 ## 3. Check space before migrating Mainnet

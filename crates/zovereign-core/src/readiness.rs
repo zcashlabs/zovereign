@@ -26,6 +26,7 @@ impl Manager {
             ("mainnet", "1.9.0") => Some(3_660_343),
             ("mainnet", "1.9.3") => Some(3_678_627),
             ("mainnet", "1.10.0") => Some(3_728_739),
+            ("mainnet", "1.11.0") => Some(3_752_904),
             _ => None,
         };
         let saved = self.store().root().join("last-height.json");
