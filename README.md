@@ -1,36 +1,17 @@
-# Zovereign
+![zovereign by Zcash Labs: run your own Zcash infrastructure](./banner.png)
 
-<img src="assets/zovereign-logo.png" alt="Zovereign logo" width="396">
+# zovereign [![GitHub Actions][gha-badge]][gha] [![X][x-badge]][x]
 
-Run your own Zcash archive node and light-wallet server in one Docker container.
-Zovereign pairs **Zakura 1.10.0** (full node, format 35) with **Ztreamer v0.4.4**
-(ZIP 307 compact-block server), bootstrapping from published snapshots in hours
-instead of days from genesis.
+[gha]: https://github.com/zcashlabs/zovereign/actions/workflows/container-test.yml
+[gha-badge]: https://github.com/zcashlabs/zovereign/actions/workflows/container-test.yml/badge.svg?branch=main
+[x]: https://x.com/zcashlabs
+[x-badge]: https://img.shields.io/twitter/follow/zcashlabs
 
-**Why run your own stack?** Shielded Zcash wallets encrypt sender, receiver,
-amount, and memos, but a third-party light-wallet server still sees your IP
-address, sync timing, broadcast timing, and transparent queries. Running your
-own Zakura + Ztreamer stack keeps those queries on your own machine while your
-wallet validates blocks independently. Keep spending keys on your personal
-computer or phone (never on a remote node server) and use shielded Unified
-Addresses. [Learn how Zcash nodes and light wallets work](https://z.cash/learn/)
+Zovereign makes you sovereign over your own Zcash infrastructure: a full [Zcash](https://z.cash) archive node and a light-wallet server, running on your machine in one Docker container. Built by [Zcash Labs](https://zcashlabs.com), it pairs [Zakura](https://github.com/zakura-core/zakura) with [ztreamer](https://github.com/zcashlabs/ztreamer) and starts from published snapshots, so setup takes hours instead of days.
 
-> **NU8 (active on Mainnet):** Zakura 1.10.0 activates NU8 at Mainnet block
-> **3,685,000** (public Testnet **4,726,000**) and supports Mainnet through
-> block **3,728,739**. Updating a 1.9.3 node runs in place with `zovereign update`
-> (format 35 kept on the same volume); format-32 nodes use the
-> [NU8 upgrade guide](docs/testing/nu8.md).
+**Why run your own?** Shielded Zcash hides the sender, receiver, amount and memo. But if your wallet uses someone else's server, that server still sees your IP address, when you sync and broadcast, and your transparent queries. With Zovereign, your wallet asks your own node.
 
-**New node?** Follow [the setup steps](#run-a-node-and-local-wallet). **Already healthy?** Choose where your wallet runs. **Want a smaller developer sandbox first?** Try [public Testnet](#try-public-testnet-60-gib) (60 GiB).
-
-Zovereign works with any Zcash wallet that can use your own server.
-
-| Where is your wallet? | What to do |
-| --- | --- |
-| Same computer as the node | On the node host, run `zovereign connect --device local` and enter the printed address in your wallet's custom server settings. [Local wallet setup](docs/wallet.md#wallet-on-the-node-host) |
-| Another Mac or Linux computer | Open an SSH tunnel from that computer to the node's wallet port, then use the tunnel's local address in your wallet. [Remote wallet setup](docs/wallet.md#wallet-on-another-mac-or-linux-computer) |
-| Phone | Select your phone with `zovereign connect --device private` and verify the connection in the wallet app. [Private phone setup](docs/wallet.md#connect-a-phone-wallet) |
-| Wallet server, such as zipherd | On the node host, run `zovereign connect --device server` to give it authenticated access to the node RPC. [Run a wallet server](docs/wallet-server.md) |
+**[Set up a node](#set-up-your-node)** · [Connect a wallet](#4-connect-your-wallet) · [Try Testnet (60 GiB)](#try-public-testnet-60-gib) · [Update for NU8](#nu8-and-updates) · [Command reference](docs/cli.md#commands)
 
 <a id="quick-start"></a>
 <a id="set-up-a-node-and-connect-your-wallet"></a>
@@ -38,41 +19,27 @@ Zovereign works with any Zcash wallet that can use your own server.
 
 ## Set up your node
 
-You can run the node on a Linux host or a Mac with Docker Desktop.
-Keep your wallet keys on your personal computer or phone — the node host only
-needs Docker and storage for the chain.
-We used a bare-metal Linux server because our test Mac lacked the required 700 GiB free on the Docker data volume.
-[Connect a wallet from another computer](docs/wallet.md#wallet-on-another-mac-or-linux-computer)
+Run these steps on the **node host**: a Linux machine, or a Mac with Docker Desktop. Your wallet and its spending keys stay on your own computer or phone, never on a remote node server.
 
 ### 1. Check your machine
 
-These requirements apply to the **node host**. If the node is already healthy, go straight to [connecting your wallet](#4-connect-your-wallet).
+| | Minimum | Notes |
+| --- | --- | --- |
+| CPU | 4 CPUs, AMD64 or ARM64 | Intel and AMD CPUs need BMI2 and ADX |
+| Memory | 15 GiB available to Docker | Plan for 16 GiB or more |
+| Storage | 700 GiB **free on the Docker data volume** | Plan for a 1 TB SSD |
+| Network | About 300 GB for the first download | Allow several hours |
 
-| You need | What to check |
-| --- | --- |
-| CPU | At least 4 CPUs available to Docker, AMD64 or ARM64. Intel and AMD CPUs need BMI2 and ADX. |
-| Memory | At least 15 GiB available to Docker. Plan for 16 GiB or more. |
-| Storage | At least 700 GiB **free on the Docker data volume** before first setup. Plan for a 1 TB SSD. |
-| Network | A reliable internet connection. The first download is roughly 300 GB (Zakura archive plus compact-block snapshot). Allow several hours. |
+Start Docker, then run `docker info` as the account that will own the node. You should see a **Server** section. [Install Docker on Linux](https://docs.docker.com/engine/install/) · [Docker Desktop on Mac](https://docs.docker.com/desktop/setup/install/mac-install/)
 
-Start Docker and run `docker info` as the account that will own the node. You
-should see a **Server** section. On Docker Desktop, allocate the CPU, memory,
-and disk to its Linux VM. On a public Linux server, allow only SSH (`22/tcp`)
-and Zcash P2P (`8233/tcp`) publicly; keep wallet gRPC (`9067`) and node RPC
-(`8232`) on host loopback, and allow `8443/tcp` on `tailscale0` only when using
-private phone TLS. [Install Docker on Linux](https://docs.docker.com/engine/install/) · [Docker Desktop on Mac](https://docs.docker.com/desktop/setup/install/mac-install/)
+- **Docker Desktop:** give its Linux VM the CPU, memory and disk listed above.
+- **Public server:** open only SSH (`22/tcp`) and Zcash P2P (`8233/tcp`) to the internet. See [Ports](#ports).
 
 <a id="install-the-cli-on-macos-or-linux"></a>
 
 ### 2. Install Zovereign
 
-Build the CLI from source. You need Git, a C compiler and stable Rust with Cargo.
-On Ubuntu, `sudo apt install git build-essential` provides Git and the compiler.
-On macOS, install the Xcode Command Line Tools with `xcode-select --install`.
-[Install Rust and Cargo](https://rustup.rs/)
-
-From a fresh terminal, run the following. If you already have this repository,
-open its directory and start at the `cargo install` line.
+Build the CLI from source with Git, a C compiler and [Rust 1.89 or later](https://rustup.rs/). For Git and the compiler, run `sudo apt install git build-essential` on Ubuntu or `xcode-select --install` on macOS.
 
 ```sh
 git clone https://github.com/zcashlabs/zovereign.git
@@ -82,51 +49,65 @@ export PATH="$HOME/.local/bin:$PATH"
 zovereign --version
 ```
 
-Add the same `export PATH` line to your shell’s login file once so the command
-works after you log back in. For Bash, use the first existing file among
-`~/.bash_profile`, `~/.bash_login` and `~/.profile` (create `~/.profile` if needed).
-For Zsh, use `~/.zprofile` (or `$ZDOTDIR/.zprofile` if you set `ZDOTDIR`).
+To keep the command after you log out, add the `export PATH` line to your shell's login file.
+
+<details>
+<summary>Which login file?</summary>
+
+- **Bash:** the first of `~/.bash_profile`, `~/.bash_login` and `~/.profile` that exists. If none does, create `~/.profile`.
+- **Zsh:** `~/.zprofile`, or `$ZDOTDIR/.zprofile` if you set `ZDOTDIR`.
+
+</details>
+
+A signed CLI release with a one-line installer is planned. Until then, build from source.
+
+<!--
+WHEN THE SIGNED CLI RELEASE IS PUBLISHED: put this block first in step 2, move the
+source build into a <details> block below it, and delete the "is planned" sentence.
+
+```sh
+installer=$(curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/zcashlabs/zovereign/main/scripts/install-cli.sh) && /bin/sh -c "$installer"
+```
+
+The installer checks the release's Sigstore signature and the binary's SHA-256.
+-->
 
 ### 3. Start the node
 
+Run these one at a time:
+
 ```sh
-zovereign check
-zovereign up
-zovereign status --watch
+zovereign check            # Docker, CPU count and memory should report Ready
+zovereign up               # checks disk and CPU features, then downloads the chain
+zovereign status --watch   # follow progress until it shows Ready
 ```
 
-Run these one at a time. Continue when `check` reports **Ready** for
-Docker, CPU count and memory. `up` checks the CPU instructions
-and free disk space, then starts downloading the node data. When the watch
-shows **Ready**, press Ctrl+C to leave it. The node keeps running. Restarts
-reuse the data on the same volume. The initial chain history comes from the
-snapshot publishers. [How snapshots are verified](docs/single-container.md#trust-and-validation-boundary)
-
-Already running a CLI-managed node? Skip `up`. If you started a compatible node with
-Docker or Compose yourself, run `zovereign adopt --container zovereign` using
-your container’s name. Then check readiness.
+Press Ctrl+C to leave the watch. The node keeps running, and restarts reuse the same data. Confirm that it can serve a wallet:
 
 ```sh
 zovereign health
 ```
 
-Look for **Ready**. Your node has served a recent Zcash block to a wallet client.
+**Ready** means your node has served a recent Zcash block to a wallet client.
 
-You can test the CLI locally with small Docker containers. On any supported
-host that meets the requirements above, you can also verify mainnet sync and
-data reuse after a restart. [Test the CLI and node](docs/testing/test-cli-on-a-vm.md)
+Already run a compatible node with Docker or Compose? Use `zovereign adopt --container zovereign` with your container's name instead of `up`.
 
 ### 4. Connect your wallet
 
-Run `zovereign connect --device local` to test the wallet service and print its address.
-Enter that address in your wallet's custom server settings.
-For a wallet server such as zipherd, run `zovereign connect --device server` instead.
+Zovereign works with any Zcash wallet that lets you choose your own server. Pick the row that matches where your wallet runs:
 
-[Connect a wallet app on this computer](docs/wallet.md#wallet-on-the-node-host) · [Connect a phone privately](docs/wallet.md#connect-a-phone-wallet) · [Run a wallet server](docs/wallet-server.md)
+| Your wallet is on | Do this | Guide |
+| --- | --- | --- |
+| The node host | Run `zovereign connect --device local` and enter the printed address in your wallet | [Local wallet](docs/wallet.md#wallet-on-the-node-host) |
+| Another Mac or Linux computer | Open an SSH tunnel to the node, then use the tunnel's local address | [Remote wallet](docs/wallet.md#wallet-on-another-mac-or-linux-computer) |
+| A phone | Run `zovereign connect --device private` and select your phone. Uses private TLS over Tailscale | [Phone wallet](docs/wallet.md#connect-a-phone-wallet) |
+| A wallet server, such as zipherd | Run `zovereign connect --device server` for cookie-authenticated node RPC | [Wallet server](docs/wallet-server.md) |
 
-### Try public Testnet (60 GiB)
+Use shielded Unified Addresses where you can. [How Zcash nodes and light wallets work](https://z.cash/learn/)
 
-Want to test Zovereign on a laptop or smaller VM before provisioning 1 TB for Mainnet? Run an isolated public Testnet node alongside or without Mainnet (requires 60 GiB free; syncs from peers on container `zovereign-testnet`, port `19067`):
+## Try public Testnet (60 GiB)
+
+Testnet runs on a laptop or small VM with 60 GiB free. It syncs from peers in its own container, `zovereign-testnet`, on port `19067`, with or without a Mainnet node beside it.
 
 ```sh
 zovereign --testnet check
@@ -134,14 +115,80 @@ zovereign --testnet up
 zovereign --testnet status --watch
 ```
 
-See the [NU8 test guide](docs/testing/nu8.md#5-run-public-testnet-independently) for Testnet verification checks.
+[Verify a Testnet node](docs/testing/nu8.md#5-run-public-testnet-independently)
 
-## First-setup benchmark
+## How it works
 
-On a fresh bare-metal Linux `x86_64` host (Intel Xeon E-2286G 12T, 31 GiB RAM, 1 TB NVMe, ~110 MiB/s download, measured **24 December 2026** on Zakura `1.10.0` + Ztreamer `v0.4.4`, commit `2685b61`), a full Mainnet bootstrap from published snapshots reached gRPC serving in **53m 43s** and passed Docker health checks in **53m 45s** (`288 GiB` final disk usage, `8.5s` cold restart to gRPC serving) — down **40.6%** (`36m 42s`) from the `1h 30m 27s` baseline on 21 December 2026, with non-download local work cut by **72.2%** (`48m 46s → 13m 34s`):
+```text
+              ┌─────────────── zovereign container ───────────────┐
+Zcash peers ──┤► Zakura 1.10.0 ─── private RPC ──► ztreamer v0.4.4 ├──► your wallet
+        :8233 │  full archive node                compact blocks  │ :9067
+              └──────────────── one data volume ──────────────────┘
+```
 
-![Fresh Mainnet snapshot setup timing breakdown (2026-12-24)](benchmarks/assets/mainnet-setup-2026-12-24.png)
+One supervisor starts both services, restores the snapshots, and checks health by serving a real compact block. If either service stops, the container restarts and reuses its data.
 
-Full phase-by-phase breakdown, historical runs, and structured JSON data for progression analysis live in [benchmarks/2026-12-24-mainnet-setup.md](benchmarks/2026-12-24-mainnet-setup.md), [benchmarks/README.md](benchmarks/README.md), and [benchmarks/mainnet-setup-history.json](benchmarks/mainnet-setup-history.json). Actual times vary with network bandwidth and SSD throughput.
+### Ports
 
-[Node commands](docs/cli.md#commands) · [Benchmarks](benchmarks/README.md) · [Project website](https://zcashlabs.github.io/zovereign/) · [Contributing](CONTRIBUTING.md)
+| Port | Serves | Reachable from |
+| --- | --- | --- |
+| `8233` | Zcash P2P | The internet |
+| `9067` | Wallet gRPC | The node host only. Use an SSH tunnel or private TLS for other devices |
+| `8232` | Node RPC | Inside the container only. [Wallet server mode](docs/wallet-server.md) publishes it on the host's loopback and requires a cookie |
+| `8443` | Private phone TLS | Your Tailscale network, only when you turn it on. Allow it on `tailscale0`, never publicly |
+
+### Platforms
+
+Docker selects the native AMD64 or ARM64 image automatically.
+
+| Host | How it runs | Full Mainnet setup |
+| --- | --- | --- |
+| Linux AMD64 | Docker | Verified 24 December 2026 |
+| Linux ARM64 | Docker | Not yet verified. CI builds and tests the image natively |
+| macOS, Intel or Apple silicon | Docker Desktop, Linux containers | Not yet verified |
+| Windows | Docker Desktop with WSL 2, Linux containers. The CLI supports macOS and Linux only, so [run the image directly](docs/single-container.md#run-the-published-image-directly) | Not yet verified |
+
+### What you trust
+
+Snapshots save days of syncing, but the chain history in them comes from their publishers.
+
+- **Zakura snapshot:** SHA-256 catches a corrupted download. It can't catch a publisher who replaces both the archive and its manifest.
+- **ztreamer snapshot:** signed with an Ed25519 key built into `ztreamerd`, then sampled against your own node.
+- **After setup:** your node follows the network itself and needs no remote RPC. That doesn't turn the imported history into an independent check from genesis.
+
+[Full trust and validation boundary](docs/single-container.md#trust-and-validation-boundary)
+
+## NU8 and updates
+
+NU8 has been active on Mainnet since block **3,685,000** and on public Testnet since block **4,726,000**. The current runtime, Zakura 1.10.0 (database format 35), supports Mainnet through block **3,728,739**.
+
+| Your node | Do this |
+| --- | --- |
+| Zakura 1.9.3 (format 35) | Run `zovereign update`. It updates in place on the same volume |
+| Database format 32 | Follow the [NU8 upgrade guide](docs/testing/nu8.md) |
+
+## Benchmarks
+
+A fresh Mainnet setup from published snapshots, measured on **24 December 2026**:
+
+| Metric | Result |
+| --- | ---: |
+| Empty disk to serving wallets (gRPC) | 53m 43s |
+| Empty disk to Docker `healthy` | 53m 45s |
+| Final size of `/data` | 288 GiB |
+| Cold restart to serving wallets | 8.5 s |
+
+This run used Zakura 1.10.0 and ztreamer v0.4.4 (commit `2685b61`) on a bare-metal Linux AMD64 server: Intel Xeon E-2286G, 31 GiB RAM, 1 TB NVMe, about 110 MiB/s download. Download speed accounts for most of the time, so your result will vary. [Phase breakdown](benchmarks/2026-12-24-mainnet-setup.md) · [All runs](benchmarks/README.md)
+
+## Documentation
+
+| Guide | Covers |
+| --- | --- |
+| [CLI reference](docs/cli.md) | Commands, updates, monitoring and repair |
+| [Wallet guide](docs/wallet.md) | Local, remote and phone wallets |
+| [Wallet server guide](docs/wallet-server.md) | Authenticated node RPC for zipherd and similar |
+| [Runtime reference](docs/single-container.md) | Startup, recovery, configuration and trust |
+| [Test on your own VM](docs/testing/test-cli-on-a-vm.md) | CLI checks and Mainnet acceptance |
+| [Contributing](CONTRIBUTING.md) | Development, CI and releases |
+
+[Project website](https://zcashlabs.github.io/zovereign/)
