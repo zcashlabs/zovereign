@@ -86,26 +86,31 @@ and builds the wallet index locally. Use the separate Testnet profile in the
 5. Write provenance to `.bootstrap.json`, rename staging to `/data/zakura`,
    and remove the compressed archive.
 6. Start Zakura in mainnet archive mode. Wait for a working RPC response whose
-   height covers the pre-staged Ztreamer snapshot's `sealed_through` tip (or is
+   height covers the pre-staged Ztreamer snapshot's `sealed_through` tip — or is
+   actively advancing across polls at a rate projected to cover `sealed_through`
+   within three minutes (well before `ztreamerd` reaches the tail epochs), or is
    within five blocks of its estimated network tip when not importing a
-   pre-staged snapshot), allowing `ztreamerd`'s snapshot import to run
+   pre-staged snapshot — allowing `ztreamerd`'s snapshot import to run
    concurrently with Zakura's remaining P2P catch-up.
 7. Start `ztreamerd` in `--remote-rpc` mode against `http://127.0.0.1:8232` (with Zakura's cookie in wallet server mode),
    pointing at `/data/ztreamer-index`. On first startup (when the index is not
    yet initialized and replication uses an HTTP(S) snapshot URL rather than a
    `host:port` gRPC peer), `ztreamerd` reads pre-staged blobs from the local
-   read-through loopback cache (streaming any uncached tail blobs transparently
+   read-through loopback cache (using zero-copy Linux `sendfile` for cached blobs
+   and streaming any uncached tail blobs transparently
    from `https://snapshot.ztreamer.sh/mainnet` or `ZTREAMER_REPLICATE_FROM`),
    verifies `latest.json` and the manifest `.sig` with its built-in Ed25519 key
    (or `ZTREAMER_SNAPSHOT_KEY`), verifies BLAKE3 digests on every range blob,
    attests and samples the imported state against your local Zakura RPC, seals
    the index, and catches up any remaining live blocks. When
-   `ZOVEREIGN_DEFER_IMPORT_FSYNC=1` is set on virtualized or network-attached
-   storage, this initial unsealed import runs in a quarantined staging directory
-   (`/data/ztreamer-index/.staging-import`) under `eatmydata`, then cleanly stops,
-   `fsync`s `data.mdb` and directory metadata, atomically promotes
-   `/data/ztreamer-index/data.mdb`, and restarts `ztreamerd` with normal
-   synchronous LMDB durability before reporting `ready`. Once the health probe
+   `ZOVEREIGN_DEFER_IMPORT_FSYNC=1` is set (or automatically on virtualized or
+   network-attached storage whose median `fdatasync` latency is at least `20 ms`,
+   disableable with `ZOVEREIGN_DEFER_IMPORT_FSYNC=0`), this initial unsealed
+   import runs in a quarantined staging directory
+   (`/data/ztreamer-index/.staging-import`) under `eatmydata ztreamerd --index-only`
+   without opening `:9067`, then `fsync`s `data.mdb` and directory metadata,
+   atomically promotes `/data/ztreamer-index/data.mdb`, and launches `ztreamerd`
+   with normal synchronous LMDB durability before reporting `ready`. Once the health probe
    confirms Zakura is within five blocks of estimated tip and compact blocks are
    served near tip, the loopback cache shuts down and
    `/data/bootstrap/ztreamer-cache` is deleted. On restart `ztreamerd`
@@ -162,7 +167,7 @@ exit, not to an `unhealthy` status.
 | `DOWNLOAD_WORKERS` | `8` | Parallel range requests, from 1 to 16. Completed ranges (including out-of-order ranges) persist across restarts; only unfinished in-flight ranges retry. |
 | `DISK_RESERVE_GIB` | `20` | Free space retained during Zakura bootstrap. |
 | `ZOVEREIGN_SPARSE_RECLAIM` | unset | `1` progressively punches holes (`FALLOC_FL_PUNCH_HOLE`) in already-hashed-and-extracted `.part` blocks on Linux during streaming bootstrap to reduce peak disk usage on smaller volumes (interrupted downloads restart from byte 0 instead of resuming `.part`). |
-| `ZOVEREIGN_DEFER_IMPORT_FSYNC` | unset | `1` stages first-time Mainnet Ztreamer snapshot imports in `/data/ztreamer-index/.staging-import` under `eatmydata`, then `fsync`s, atomically promotes `/data/ztreamer-index/data.mdb`, and restarts `ztreamerd` with full synchronous LMDB durability before reporting `ready`. Useful on cloud block storage or Docker Desktop (`virtiofs`) with high per-commit `fdatasync` latency. |
+| `ZOVEREIGN_DEFER_IMPORT_FSYNC` | `auto` | Stages first-time Mainnet Ztreamer snapshot imports in `/data/ztreamer-index/.staging-import` under `eatmydata ztreamerd --index-only`, then `fsync`s, atomically promotes `/data/ztreamer-index/data.mdb`, and starts `ztreamerd` with full synchronous LMDB durability before reporting `ready`. When unset or `auto`, activates automatically when median `fdatasync` latency on `/data` is `>= 20 ms` (e.g. cloud block storage or Docker Desktop `virtiofs`); set `1` to force on or `0` to force off. |
 | `RPC_READY_TIMEOUT` | `86400` | Seconds allowed for Zakura RPC startup and catch-up. |
 | `TLS_CERT`, `TLS_KEY` | unset | Paths to a readable PEM certificate and private key inside the container. Set both. |
 | `ZOVEREIGN_WALLET_RPC` | unset | `1` turns on [wallet server mode](wallet-server.md): Zakura's RPC listens on all container interfaces with cookie authentication, and a copy of the cookie is kept in `/wallet-rpc`. Set by `zovereign connect --device server`. |

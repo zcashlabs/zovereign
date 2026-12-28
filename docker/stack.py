@@ -33,8 +33,11 @@ ZTREAMER_SNAPSHOT = "https://snapshot.ztreamer.sh/mainnet"
 ZTREAMER_CACHE_DIR = "ztreamer-cache"
 ZTREAMER_STAGING_DIR = ".staging-import"
 ZTREAMER_PRESTAGE_WORKERS = 8
-ZTREAMER_EXTRACT_HEADROOM_FACTOR = 1.6
+ZTREAMER_EXTRACT_HEADROOM_FACTOR = 1.25
 ZTREAMER_DISK_PROBE_BYTES = 64 * 1024 * 1024
+ZTREAMER_EARLY_LAUNCH_ETA_SECONDS = 180.0
+ZTREAMER_MIN_SYNC_SAMPLES = 2
+DEFER_FSYNC_AUTO_THRESHOLD_SECONDS = 0.020
 ZTREAMER_MANIFEST_RE = re.compile(r"^manifests/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z\.json$")
 ZTREAMER_RANGE_RE = re.compile(r"^ranges/[0-9]+-[0-9a-f]{8}\.bin$")
 HTTP_USER_AGENT = "zovereign/1.11"
@@ -420,11 +423,52 @@ def sparse_reclaim_enabled():
     return value == "1"
 
 
-def defer_import_fsync_enabled():
-    value = os.environ.get("ZOVEREIGN_DEFER_IMPORT_FSYNC", "").strip()
-    if value not in ("", "0", "1"):
-        raise StackError("ZOVEREIGN_DEFER_IMPORT_FSYNC must be 0 or 1")
-    return value == "1"
+def defer_import_fsync_mode():
+    value = os.environ.get("ZOVEREIGN_DEFER_IMPORT_FSYNC", "").strip().lower()
+    if value not in ("", "0", "1", "auto"):
+        raise StackError("ZOVEREIGN_DEFER_IMPORT_FSYNC must be 0 or 1 (or auto)")
+    return value
+
+
+def probe_fsync_median_seconds(directory, samples=5):
+    """Measure median 4 KiB write + fdatasync latency in `directory`."""
+    probe_path = Path(directory) / f".fsync-probe.{os.getpid()}.tmp"
+    sync_fn = getattr(os, "fdatasync", os.fsync)
+    payload = b"\x5a" * 4096
+    durations = []
+    fd = os.open(probe_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        for idx in range(samples):
+            t0 = time.perf_counter()
+            os.pwrite(fd, payload, idx * 4096)
+            sync_fn(fd)
+            durations.append(max(0.0, time.perf_counter() - t0))
+    finally:
+        os.close(fd)
+        probe_path.unlink(missing_ok=True)
+    durations.sort()
+    return durations[len(durations) // 2]
+
+
+def defer_import_fsync_enabled(probe_dir=None, auto_probe_allowed=True):
+    mode = defer_import_fsync_mode()
+    if mode == "0":
+        return False
+    if mode == "1":
+        return True
+    if probe_dir is None or (mode == "" and not auto_probe_allowed):
+        return False
+    try:
+        median_s = probe_fsync_median_seconds(probe_dir)
+    except OSError:
+        return False
+    if median_s >= DEFER_FSYNC_AUTO_THRESHOLD_SECONDS:
+        log(
+            f"Detected high storage fsync latency ({median_s * 1000:.1f} ms median >= "
+            f"{DEFER_FSYNC_AUTO_THRESHOLD_SECONDS * 1000:.0f} ms); enabling staged Ztreamer import"
+        )
+        return True
+    return False
 
 
 _LIBC_FALLOCATE = None
@@ -996,6 +1040,13 @@ def download(
                         with hash_cond:
                             ram_budget_used = max(0, ram_budget_used - (end_off - hashed_offset))
                             hashed_offset = end_off
+                            committed_snap = committed_bytes
+                            notify_prestage = prestager is not None and prestage_started
+                        if notify_prestage:
+                            prestager.update_extraction_progress(
+                                compressed_bytes_fed=end_off,
+                                archive_bytes_written=committed_snap,
+                            )
                         maybe_reclaim_punched(end_off)
                     elif pread_end > hashed_offset:
                         data = os.pread(archive_fd, pread_end - hashed_offset, hashed_offset)
@@ -1008,6 +1059,13 @@ def download(
                         with hash_cond:
                             hashed_offset += len(data)
                             new_off = hashed_offset
+                            committed_snap = committed_bytes
+                            notify_prestage = prestager is not None and prestage_started
+                        if notify_prestage:
+                            prestager.update_extraction_progress(
+                                compressed_bytes_fed=new_off,
+                                archive_bytes_written=committed_snap,
+                            )
                         maybe_reclaim_punched(new_off)
             except BaseException as error:
                 with hash_cond:
@@ -1092,7 +1150,7 @@ def download(
                             claimed = todo.popleft()
                         if not todo and prestager is not None and not prestage_started:
                             prestage_started = True
-                            trigger_prestage = True
+                            trigger_prestage = (hashed_offset, committed_bytes)
                         if claimed is None:
                             candidates = [
                                 (rng, info)
@@ -1115,7 +1173,13 @@ def download(
                                 wait_seconds = min(0.2, STRAGGLER_HEDGE_SECONDS - elapsed_inflight)
                                 hash_cond.wait(timeout=max(0.01, wait_seconds))
                     if trigger_prestage:
-                        prestager.begin_during_extraction(0 if reclaim_archive else size)
+                        fed_now, written_now = trigger_prestage
+                        prestager.begin_during_extraction(
+                            size,
+                            compressed_bytes_fed=fed_now,
+                            archive_bytes_written=written_now,
+                            reclaim_archive=reclaim_archive,
+                        )
                     if wait_seconds is not None:
                         continue
 
@@ -1600,14 +1664,18 @@ class StreamExtractor:
             self.fallback_thread = None
 
 
-def extract(kind, archive, destination, reserve_bytes):
+def extract(kind, archive, destination, reserve_bytes, prestager=None):
     """Accept regular database files/directories only, inside a staging tree."""
     stream = StreamExtractor(kind, destination, reserve_bytes)
     stream.start()
+    fed_bytes = 0
     try:
         with Path(archive).open("rb") as source:
             while chunk := source.read(HASH_READ_BYTES):
                 stream.write(chunk)
+                fed_bytes += len(chunk)
+                if prestager is not None:
+                    prestager.update_extraction_progress(compressed_bytes_fed=fed_bytes)
         stream.finish()
     finally:
         stream.abort()
@@ -1753,9 +1821,12 @@ class ZtreamerPrestage:
         self.wake_event = threading.Event()
         self.prefetch_paused = False
         self.extract_active = False
-        self.extract_surplus_bytes = 0
-        self.extract_written_bytes = 0
+        self.extract_total_compressed = 0
+        self.extract_fed_compressed = 0
+        self.extract_archive_written = 0
+        self.extract_reclaim_archive = False
         self.cached_free_bytes = 0
+        self.last_disk_probe_at = 0.0
         self.bytes_since_disk_probe = ZTREAMER_DISK_PROBE_BYTES
         self.cached_bytes = 0
         self.total_bytes = 0
@@ -1832,7 +1903,25 @@ class ZtreamerPrestage:
                         self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
                     self.send_header("Content-Length", str(length))
                     self.end_headers()
+                    self.wfile.flush()
+                    offset = start
                     remaining = length
+                    if remaining > 0 and sys.platform == "linux" and hasattr(os, "sendfile"):
+                        try:
+                            sock_fd = self.connection.fileno()
+                            in_fd = handle.fileno()
+                            while remaining > 0:
+                                sent = os.sendfile(sock_fd, in_fd, offset, min(16 * 1024 * 1024, remaining))
+                                if sent == 0:
+                                    break
+                                offset += sent
+                                remaining -= sent
+                        except (BrokenPipeError, ConnectionResetError):
+                            return True
+                        except OSError:
+                            pass
+                        if remaining > 0:
+                            handle.seek(offset)
                     while remaining > 0:
                         chunk = handle.read(min(262144, remaining))
                         if not chunk:
@@ -1912,17 +2001,55 @@ class ZtreamerPrestage:
         )
         self.server_thread.start()
 
-    def begin_during_extraction(self, compressed_archive_bytes):
+    def _remaining_extraction_headroom_locked(self):
+        if not self.extract_active:
+            return 0
+        rem_archive = (
+            0
+            if self.extract_reclaim_archive
+            else max(0, self.extract_total_compressed - self.extract_archive_written)
+        )
+        rem_extract = int(
+            max(0, self.extract_total_compressed - self.extract_fed_compressed)
+            * ZTREAMER_EXTRACT_HEADROOM_FACTOR
+        )
+        return rem_archive + rem_extract
+
+    def begin_during_extraction(
+        self,
+        compressed_archive_bytes,
+        compressed_bytes_fed=0,
+        archive_bytes_written=None,
+        reclaim_archive=False,
+    ):
         free_now = shutil.disk_usage(self.cache_dir).free
-        extract_budget = int(compressed_archive_bytes * ZTREAMER_EXTRACT_HEADROOM_FACTOR)
-        surplus = free_now - (extract_budget + self.reserve_bytes)
+        written_archive = compressed_archive_bytes if archive_bytes_written is None else archive_bytes_written
         with self.lock:
             self.extract_active = True
-            self.extract_surplus_bytes = max(0, surplus)
-            self.extract_written_bytes = 0
+            self.extract_total_compressed = max(0, int(compressed_archive_bytes))
+            self.extract_fed_compressed = max(0, int(compressed_bytes_fed))
+            self.extract_archive_written = max(0, int(written_archive))
+            self.extract_reclaim_archive = bool(reclaim_archive)
             self.cached_free_bytes = free_now
+            self.last_disk_probe_at = time.monotonic()
             self.bytes_since_disk_probe = 0
         self._ensure_prefetch_started()
+
+    def update_extraction_progress(self, compressed_bytes_fed=None, archive_bytes_written=None):
+        should_wake = False
+        with self.lock:
+            if not self.extract_active:
+                return
+            prev_headroom = self._remaining_extraction_headroom_locked()
+            if compressed_bytes_fed is not None:
+                self.extract_fed_compressed = max(self.extract_fed_compressed, int(compressed_bytes_fed))
+            if archive_bytes_written is not None:
+                self.extract_archive_written = max(self.extract_archive_written, int(archive_bytes_written))
+            new_headroom = self._remaining_extraction_headroom_locked()
+            if new_headroom < prev_headroom and self.cached_free_bytes >= self.reserve_bytes + new_headroom:
+                should_wake = True
+        if should_wake:
+            self.wake_event.set()
 
     def notify_extraction_complete(self):
         with self.lock:
@@ -2008,13 +2135,14 @@ class ZtreamerPrestage:
             pass
 
     def _reserve_disk_for_blob(self, blob_len):
-        """Return True if writing `blob_len` respects extraction headroom + DISK_RESERVE_GIB."""
+        """Return True if writing `blob_len` respects remaining extraction headroom + DISK_RESERVE_GIB."""
         probe_needed = False
+        now = time.monotonic()
         with self.lock:
-            if self.extract_active and self.extract_written_bytes + blob_len > self.extract_surplus_bytes:
-                return False
-            required = blob_len + self.reserve_bytes
-            if self.cached_free_bytes < required or self.bytes_since_disk_probe >= ZTREAMER_DISK_PROBE_BYTES:
+            required = blob_len + self.reserve_bytes + self._remaining_extraction_headroom_locked()
+            if self.bytes_since_disk_probe >= ZTREAMER_DISK_PROBE_BYTES or (
+                self.cached_free_bytes < required and now - self.last_disk_probe_at >= 0.25
+            ):
                 probe_needed = True
         if probe_needed:
             try:
@@ -2023,23 +2151,19 @@ class ZtreamerPrestage:
                 return False
             with self.lock:
                 self.cached_free_bytes = free_now
+                self.last_disk_probe_at = time.monotonic()
                 self.bytes_since_disk_probe = 0
         with self.lock:
-            if self.extract_active and self.extract_written_bytes + blob_len > self.extract_surplus_bytes:
-                return False
-            if self.cached_free_bytes < blob_len + self.reserve_bytes:
+            required = blob_len + self.reserve_bytes + self._remaining_extraction_headroom_locked()
+            if self.cached_free_bytes < required:
                 return False
             self.cached_free_bytes = max(0, self.cached_free_bytes - blob_len)
             self.bytes_since_disk_probe += blob_len
-            if self.extract_active:
-                self.extract_written_bytes += blob_len
             return True
 
-    def _refund_disk_reservation(self, blob_len, during_extract):
+    def _refund_disk_reservation(self, blob_len):
         with self.lock:
             self.cached_free_bytes += blob_len
-            if during_extract:
-                self.extract_written_bytes = max(0, self.extract_written_bytes - blob_len)
 
     def _load_or_fetch_manifest(self, fetcher):
         latest_file = self.cache_dir / "latest.json"
@@ -2162,7 +2286,6 @@ class ZtreamerPrestage:
                     with self.lock:
                         if self.prefetch_paused:
                             return
-                        during_extract = self.extract_active
                     with queue_lock:
                         if not todo:
                             return
@@ -2204,7 +2327,7 @@ class ZtreamerPrestage:
                         pass
                     finally:
                         if not succeeded:
-                            self._refund_disk_reservation(blob_len, during_extract)
+                            self._refund_disk_reservation(blob_len)
                         with self.lock:
                             self.inflight.pop(rel_path, None)
                         done_event.set()
@@ -2343,7 +2466,7 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes, prestager=No
                 prestager.begin_during_extraction(archive.stat().st_size)
             progress("restoring", kind)
             log(f"Extracting verified {kind} archive")
-            extract(kind, archive, staging, reserve_bytes)
+            extract(kind, archive, staging, reserve_bytes, prestager=prestager)
         write_json(staging / ".bootstrap.json", item)
         staging.rename(target)
         fsync_directory(root)
@@ -2439,17 +2562,21 @@ def near_tip(info):
     return int(info.get("blocks", 0)) > 0 and int(info.get("estimatedheight", 2**32)) - int(info["blocks"]) <= 5
 
 
-def ztreamer_ready_to_start(info, prestager=None):
+def ztreamer_ready_to_start(info, prestager=None, sync_rate_bps=0.0, progress_samples=0):
     if near_tip(info):
         return True
     if prestager is None:
         return False
     sealed_height = prestager.target_sealed_height()
-    return (
-        sealed_height is not None
-        and int(info.get("blocks", 0)) > 0
-        and int(info["blocks"]) >= sealed_height
-    )
+    blocks = int(info.get("blocks", 0))
+    if sealed_height is None or blocks <= 0:
+        return False
+    if blocks >= sealed_height:
+        return True
+    if progress_samples >= ZTREAMER_MIN_SYNC_SAMPLES and sync_rate_bps > 0:
+        projected_eta = (sealed_height - blocks) / sync_rate_bps
+        return projected_eta <= ZTREAMER_EARLY_LAUNCH_ETA_SECONDS
+    return False
 
 
 def grpc(method, data=None):
@@ -2656,7 +2783,7 @@ def zakura_environment(root):
     return env
 
 
-def ztreamer_command(root, max_rpcs, max_scans, extra_args=(), index_dir=None):
+def ztreamer_command(root, max_rpcs, max_scans, extra_args=(), index_dir=None, index_only=False):
     tls_cert = os.environ.get("TLS_CERT")
     tls_key = os.environ.get("TLS_KEY")
     if bool(tls_cert) != bool(tls_key):
@@ -2673,6 +2800,8 @@ def ztreamer_command(root, max_rpcs, max_scans, extra_args=(), index_dir=None):
         "--log-format", "text",
         *extra_args,
     ]
+    if index_only:
+        args.append("--index-only")
     if tls_cert:
         args.extend(["--tls-cert", tls_cert, "--tls-key", tls_key])
     if wallet_rpc():
@@ -2700,14 +2829,57 @@ def promote_staged_ztreamer_index(index_dir, staged_index):
     fsync_directory(index_dir)
 
 
+def wait_for_zakura_height(zakura, target_height, waiting_since, timeout):
+    next_progress = time.monotonic()
+    next_log = next_progress
+    while True:
+        if zakura.poll() is not None:
+            raise StackError(f"Zakura exited during startup ({zakura.returncode})")
+        try:
+            info = blockchain_info()
+            if wallet_rpc():
+                publish_cookie()
+            blocks = int(info.get("blocks", 0))
+            if near_tip(info) or blocks >= target_height:
+                return info
+            status_msg = f"Zakura catch-up: height {blocks}, target snapshot {target_height}"
+        except (OSError, ValueError, StackError) as error:
+            status_msg = f"Waiting for Zakura RPC: {error}"
+        now = time.monotonic()
+        if now >= next_progress:
+            progress("syncing", "zakura", message=status_msg)
+            next_progress = now + ZAKURA_PROGRESS_INTERVAL
+        if now >= next_log:
+            log(status_msg)
+            next_log = now + ZAKURA_LOG_INTERVAL
+        if now - waiting_since > timeout:
+            raise StackError("Zakura did not reach RPC readiness before RPC_READY_TIMEOUT")
+        time.sleep(ZAKURA_POLL_SECONDS)
+
+
 def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None, cleanup_task=None):
+    try:
+        return _supervise_inner(
+            root,
+            max_rpcs,
+            max_scans,
+            extra_args=extra_args,
+            prestager=prestager,
+            cleanup_task=cleanup_task,
+        )
+    finally:
+        if prestager is not None:
+            prestager.close(remove_cache=False)
+
+
+def _supervise_inner(root, max_rpcs, max_scans, extra_args=(), prestager=None, cleanup_task=None):
     if prestager is not None and cleanup_task is None:
         prestager.notify_extraction_complete()
     index_dir = root / "ztreamer-index"
     staging_candidate = index_dir / ZTREAMER_STAGING_DIR
     if staging_candidate.exists():
         shutil.rmtree(staging_candidate)
-    defer_fsync = defer_import_fsync_enabled()
+    fsync_mode = defer_import_fsync_mode()
     env = zakura_environment(root)
     if wallet_rpc():
         # A cookie from an earlier start is invalid; wait for Zakura's new one.
@@ -2722,6 +2894,12 @@ def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None, cleanup_
     next_log = waiting_since
     last_sync_phase = None
     zakura_at_tip = False
+    first_sync_sample = None
+    last_observed_blocks = None
+    sync_progress_samples = 0
+    sync_rate_bps = 0.0
+    sealed_height = None
+    early_unsealed_retry_allowed = False
     timeout = positive_int(os.environ.get("RPC_READY_TIMEOUT", "86400"), "RPC_READY_TIMEOUT")
     while True:
         if zakura.poll() is not None:
@@ -2730,14 +2908,42 @@ def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None, cleanup_
             info = blockchain_info()
             if wallet_rpc():
                 publish_cookie()
+            sample_time = time.monotonic()
+            current_blocks = int(info.get("blocks", 0))
+            if current_blocks > 0:
+                if first_sync_sample is None or current_blocks < (last_observed_blocks or 0):
+                    first_sync_sample = (sample_time, current_blocks)
+                    sync_progress_samples = 0
+                    sync_rate_bps = 0.0
+                elif current_blocks > last_observed_blocks:
+                    sync_progress_samples += 1
+                    elapsed_sync = sample_time - first_sync_sample[0]
+                    if elapsed_sync > 0:
+                        sync_rate_bps = (current_blocks - first_sync_sample[1]) / elapsed_sync
+                last_observed_blocks = current_blocks
             zakura_at_tip = near_tip(info)
-            if ztreamer_ready_to_start(info, prestager):
+            if ztreamer_ready_to_start(
+                info,
+                prestager,
+                sync_rate_bps=sync_rate_bps,
+                progress_samples=sync_progress_samples,
+            ):
                 if not zakura_at_tip:
-                    log(
-                        f"Zakura height {info['blocks']} covers Ztreamer snapshot "
-                        f"({prestager.target_sealed_height()}); launching ztreamerd concurrently "
-                        f"with Zakura catch-up (estimated tip {info.get('estimatedheight')})"
-                    )
+                    sealed_height = prestager.target_sealed_height() if prestager is not None else None
+                    if sealed_height is not None and current_blocks < sealed_height:
+                        early_unsealed_retry_allowed = True
+                        eta_s = (sealed_height - current_blocks) / sync_rate_bps
+                        log(
+                            f"Zakura height {current_blocks} advancing at {sync_rate_bps:.1f} blocks/s toward "
+                            f"Ztreamer snapshot ({sealed_height}, ETA {eta_s:.0f}s); launching ztreamerd "
+                            f"concurrently with Zakura catch-up (estimated tip {info.get('estimatedheight')})"
+                        )
+                    else:
+                        log(
+                            f"Zakura height {info['blocks']} covers Ztreamer snapshot "
+                            f"({sealed_height}); launching ztreamerd concurrently "
+                            f"with Zakura catch-up (estimated tip {info.get('estimatedheight')})"
+                        )
                 break
             sync_phase = "catch_up"
             sync_status = f"Zakura catch-up: height {info['blocks']}, estimated tip {info.get('estimatedheight')}"
@@ -2771,23 +2977,78 @@ def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None, cleanup_
     has_existing_index = index_data.is_file() and index_data.stat().st_size > 0
     staged_index = None
     eatmydata_bin = None
-    if defer_fsync and network() == "mainnet" and not has_existing_index:
+    if network() == "mainnet" and not has_existing_index:
         eatmydata_bin = shutil.which("eatmydata")
-        if eatmydata_bin:
+        if fsync_mode == "1" and not eatmydata_bin:
+            log("ZOVEREIGN_DEFER_IMPORT_FSYNC=1 requested, but eatmydata is not installed; using synchronous LMDB writes")
+        elif eatmydata_bin and defer_import_fsync_enabled(
+            probe_dir=index_dir,
+            auto_probe_allowed=prestager is not None,
+        ):
             staged_index = staging_candidate
             staged_index.mkdir(parents=True, exist_ok=True)
-        else:
-            log("ZOVEREIGN_DEFER_IMPORT_FSYNC=1 requested, but eatmydata is not installed; using synchronous LMDB writes")
-    args = ztreamer_command(root, max_rpcs, max_scans, effective_extra, index_dir=staged_index)
+    args = ztreamer_command(
+        root,
+        max_rpcs,
+        max_scans,
+        effective_extra,
+        index_dir=staged_index,
+        index_only=staged_index is not None,
+    )
     if staged_index is not None:
         args = [eatmydata_bin, *args]
-        log("Staging initial Ztreamer snapshot import with deferred fsync (ZOVEREIGN_DEFER_IMPORT_FSYNC=1)")
+        log("Staging initial Ztreamer snapshot import with deferred fsync (--index-only)")
     progress("starting", "ztreamer")
     log(f"Starting ztreamerd against the bundled {network()} Zakura RPC")
     ztreamer = spawn(args)
     log("Both processes started; Docker health becomes healthy when compact blocks can be served near the node tip")
     next_health = time.monotonic() + INITIAL_HEALTH_DELAY
-    while zakura.poll() is None and ztreamer.poll() is None:
+    while True:
+        if zakura.poll() is not None:
+            raise StackError("Zakura exited; stopping the other service so Docker can restart the complete stack")
+        ztreamer_rc = ztreamer.poll()
+        if ztreamer_rc is not None:
+            if staged_index is not None and ztreamer_rc == 0:
+                stop(ztreamer)
+                log("Flushing staged Ztreamer index and restarting ztreamerd with synchronous LMDB durability")
+                promote_staged_ztreamer_index(index_dir, staged_index)
+                staged_index = None
+                early_unsealed_retry_allowed = False
+                durable_args = ztreamer_command(root, max_rpcs, max_scans, effective_extra)
+                progress("starting", "ztreamer")
+                ztreamer = spawn(durable_args)
+                next_health = time.monotonic() + INITIAL_HEALTH_DELAY
+                continue
+            if early_unsealed_retry_allowed and sealed_height is not None:
+                current_height = 0
+                try:
+                    current_height = int(blockchain_info().get("blocks", 0))
+                except (OSError, ValueError, StackError):
+                    pass
+                if current_height < sealed_height:
+                    early_unsealed_retry_allowed = False
+                    stop(ztreamer)
+                    log(
+                        f"ztreamerd exited ({ztreamer_rc}) while Zakura height {current_height} is below "
+                        f"Ztreamer snapshot ({sealed_height}); waiting for Zakura catch-up before resuming import"
+                    )
+                    wait_for_zakura_height(zakura, sealed_height, waiting_since, timeout)
+                    respawn_args = ztreamer_command(
+                        root,
+                        max_rpcs,
+                        max_scans,
+                        effective_extra,
+                        index_dir=staged_index,
+                        index_only=staged_index is not None,
+                    )
+                    if staged_index is not None:
+                        respawn_args = [eatmydata_bin, *respawn_args]
+                    progress("starting", "ztreamer")
+                    log(f"Resuming ztreamerd once Zakura covered Ztreamer snapshot ({sealed_height})")
+                    ztreamer = spawn(respawn_args)
+                    next_health = time.monotonic() + INITIAL_HEALTH_DELAY
+                    continue
+            raise StackError("ztreamerd exited; stopping the other service so Docker can restart the complete stack")
         now = time.monotonic()
         if not zakura_at_tip and now - waiting_since > timeout:
             try:
@@ -2797,21 +3058,21 @@ def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None, cleanup_
             if not zakura_at_tip:
                 raise StackError("Zakura did not reach RPC readiness before RPC_READY_TIMEOUT")
         if now >= next_health:
-            try:
-                if wallet_rpc():
-                    publish_cookie()
-                served = health()
-                zakura_at_tip = True
-                if staged_index is not None:
-                    log("Flushing staged Ztreamer index and restarting ztreamerd with synchronous LMDB durability")
-                    stop(ztreamer, grace=30)
-                    promote_staged_ztreamer_index(index_dir, staged_index)
-                    staged_index = None
-                    durable_args = ztreamer_command(root, max_rpcs, max_scans, effective_extra)
-                    progress("starting", "ztreamer")
-                    ztreamer = spawn(durable_args)
-                    interval = INITIAL_HEALTH_DELAY
-                else:
+            if staged_index is not None:
+                try:
+                    if wallet_rpc():
+                        publish_cookie()
+                except (OSError, StackError):
+                    pass
+                progress("syncing", "ztreamer", message="Staging initial Ztreamer snapshot import")
+                interval = STARTUP_HEALTH_INTERVAL
+            else:
+                try:
+                    if wallet_rpc():
+                        publish_cookie()
+                    served = health()
+                    zakura_at_tip = True
+                    early_unsealed_retry_allowed = False
                     if cleanup_task is not None:
                         cleanup_task.join()
                         cleanup_task = None
@@ -2820,13 +3081,12 @@ def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None, cleanup_
                         prestager = None
                     progress("ready", compact_block_height=served)
                     interval = STEADY_HEALTH_INTERVAL
-            except (OSError, ValueError, StackError) as error:
-                progress("syncing", "ztreamer", message=str(error))
-                interval = STARTUP_HEALTH_INTERVAL
+                except (OSError, ValueError, StackError) as error:
+                    progress("syncing", "ztreamer", message=str(error))
+                    interval = STARTUP_HEALTH_INTERVAL
             next_health = time.monotonic() + interval
-        time.sleep(min(1.0, max(0.05, next_health - time.monotonic())))
-    failed = "Zakura" if zakura.poll() is not None else "ztreamerd"
-    raise StackError(f"{failed} exited; stopping the other service so Docker can restart the complete stack")
+        sleep_cap = 0.2 if staged_index is not None else 1.0
+        time.sleep(min(sleep_cap, max(0.05, next_health - time.monotonic())))
 
 
 def run():
