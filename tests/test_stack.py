@@ -2154,6 +2154,114 @@ class SupervisorTests(unittest.TestCase):
                         process.terminate()
                         process.wait(timeout=15)
 
+    def test_progress_skips_fsync_and_write_json_is_thread_safe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fsync_fds = []
+            real_fsync = os.fsync
+
+            def track_fsync(fd):
+                fsync_fds.append(fd)
+                return real_fsync(fd)
+
+            prev_status_root = stack.STATUS_ROOT
+            stack.STATUS_ROOT = root
+            try:
+                with patch.object(stack.os, "fsync", side_effect=track_fsync):
+                    stack.progress("downloading", "zakura", completed_bytes=512, total_bytes=1024)
+                    self.assertEqual(len(fsync_fds), 0, "advisory status.json writes must not fsync")
+                    durable = root / "checkpoint.json"
+                    stack.write_json(durable, {"ok": True})
+                    self.assertEqual(len(fsync_fds), 1, "durable checkpoints must still fsync")
+
+                # Concurrent threads writing to the same path must never collide on a shared .tmp path.
+                errors = []
+                shared = root / "concurrent.json"
+
+                def writer(worker_id):
+                    try:
+                        for step in range(25):
+                            stack.write_json(shared, {"worker": worker_id, "step": step}, fsync=False)
+                    except BaseException as err:
+                        errors.append(err)
+
+                workers = [threading.Thread(target=writer, args=(idx,)) for idx in range(6)]
+                for thread in workers:
+                    thread.start()
+                for thread in workers:
+                    thread.join()
+                self.assertEqual(errors, [])
+                self.assertIn("worker", json.loads(shared.read_text()))
+                leftovers = [p.name for p in root.iterdir() if ".tmp" in p.name]
+                self.assertEqual(leftovers, [])
+            finally:
+                stack.STATUS_ROOT = prev_status_root
+
+    def test_async_bootstrap_cleanup_overlaps_archive_reclaim_and_joins_before_ready(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "bootstrap").mkdir(parents=True)
+            with publisher() as server:
+                fixtures(server)
+                manifest_url = f"{server['url']}/node.json"
+
+                sync_entered = threading.Event()
+                allow_sync_finish = threading.Event()
+
+                def slow_sync(_path):
+                    sync_entered.set()
+                    allow_sync_finish.wait(timeout=5)
+
+                with patch.object(stack, "sync_filesystem", side_effect=slow_sync):
+                    cleanup_task = stack.bootstrap("zakura", root, manifest_url, 2048, 0, async_cleanup=True)
+                    self.assertIsNotNone(cleanup_task)
+                    self.assertTrue(sync_entered.wait(timeout=3))
+                    # Target database is already promoted and .tar.zst.part is gone while sync_filesystem runs.
+                    self.assertTrue((root / "zakura/.bootstrap.json").is_file())
+                    self.assertFalse((root / "bootstrap/zakura.tar.zst.part").exists())
+                    self.assertTrue(cleanup_task.is_alive())
+                    allow_sync_finish.set()
+                    cleanup_task.join(timeout=5)
+                    self.assertFalse(cleanup_task.is_alive())
+                    self.assertEqual([p.name for p in (root / "bootstrap").iterdir()], [])
+
+    def test_supervise_polls_zakura_rpc_at_subsecond_warmup_cadence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            clock = [0.0]
+            sleeps = []
+
+            class FakeChild:
+                def __init__(self, code=None):
+                    self.code = code
+
+                def poll(self):
+                    return self.code
+
+            def fake_sleep(seconds):
+                sleeps.append(seconds)
+                clock[0] += seconds
+
+            def fake_blockchain_info():
+                if clock[0] < 1.5:
+                    raise OSError("connection refused")
+                return {"chain": "main", "pruned": False, "blocks": 200, "estimatedheight": 200}
+
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(stack.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(stack.time, "sleep", side_effect=fake_sleep), \
+                    patch.object(stack, "spawn", side_effect=[FakeChild(None), FakeChild(1)]), \
+                    patch.object(stack, "stop"), \
+                    patch.object(stack, "progress"), \
+                    patch.object(stack, "log"), \
+                    patch.object(stack, "blockchain_info", side_effect=fake_blockchain_info):
+                with self.assertRaisesRegex(stack.StackError, "ztreamerd exited"):
+                    stack.supervise(root, 32, 4)
+
+            # Warmup RPC connection-refused retries use 0.5s polls (reaching RPC ready at t=1.5s, not 2.0s).
+            self.assertEqual(sleeps[:3], [0.5, 0.5, 0.5])
+            self.assertEqual(clock[0], 1.5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

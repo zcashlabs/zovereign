@@ -43,6 +43,8 @@ RPC_URL = "http://127.0.0.1:8232"
 WALLET_RPC_DIR = Path("/wallet-rpc")
 COOKIE_NAME = ".cookie"
 RUNTIME_UID = 10001
+ZAKURA_WARMUP_POLL_SECONDS = 0.5
+ZAKURA_WARMUP_WINDOW = 30.0
 ZAKURA_POLL_SECONDS = 2
 ZAKURA_PROGRESS_INTERVAL = 5
 ZAKURA_LOG_INTERVAL = 30
@@ -72,6 +74,9 @@ LOG_LOCK = threading.Lock()
 VOLUME_LOCK = None
 STATUS_ROOT = None
 PROGRESS = {}
+PROGRESS_LOCK = threading.Lock()
+_TEMP_SEQ = 0
+_TEMP_SEQ_LOCK = threading.Lock()
 
 
 class StackError(Exception):
@@ -191,27 +196,45 @@ def shutdown(_number, _frame):
     raise Shutdown()
 
 
-def write_json(path, value):
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w") as output:
-        json.dump(value, output, indent=2)
-        output.write("\n")
-        output.flush()
-        os.fsync(output.fileno())
-    temporary.replace(path)
+def _next_temp_path(path):
+    global _TEMP_SEQ
+    with _TEMP_SEQ_LOCK:
+        _TEMP_SEQ += 1
+        seq = _TEMP_SEQ
+    return path.with_name(f".{path.name}.tmp-{os.getpid()}-{threading.get_ident()}-{seq}")
+
+
+def write_json(path, value, fsync=True):
+    temporary = _next_temp_path(path)
+    try:
+        with temporary.open("w") as output:
+            json.dump(value, output, indent=2)
+            output.write("\n")
+            output.flush()
+            if fsync:
+                os.fsync(output.fileno())
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def progress(phase, service=None, **fields):
-    """Publish durable progress for CLI/desktop readers; probes never write it."""
+    """Publish progress for CLI/desktop readers without fsync stalls; probes never write it."""
     if STATUS_ROOT is None:
         return
-    PROGRESS.clear()
-    PROGRESS.update(schema_version=1, phase=phase, service=service,
-                    updated_at=int(time.time()), **fields)
-    try:
-        write_json(STATUS_ROOT / "status.json", PROGRESS)
-    except OSError as error:
-        log(f"Could not publish progress: {error}")
+    with PROGRESS_LOCK:
+        PROGRESS.clear()
+        PROGRESS.update(schema_version=1, phase=phase, service=service,
+                        updated_at=int(time.time()), **fields)
+        snapshot = dict(PROGRESS)
+        root = STATUS_ROOT
+        if root is None:
+            return
+        try:
+            write_json(root / "status.json", snapshot, fsync=False)
+        except OSError as error:
+            log(f"Could not publish progress: {error}")
 
 
 def status(root):
@@ -406,6 +429,31 @@ def defer_import_fsync_enabled():
 
 _LIBC_FALLOCATE = None
 _LIBC_FALLOCATE_PROBED = False
+_LIBC_SYNCFS = None
+_LIBC_SYNCFS_PROBED = False
+
+
+def sync_filesystem(path):
+    """Flush dirty filesystem buffers for `path` (Linux syncfs, falling back to directory fsync)."""
+    global _LIBC_SYNCFS, _LIBC_SYNCFS_PROBED
+    if sys.platform == "linux" and not _LIBC_SYNCFS_PROBED:
+        _LIBC_SYNCFS_PROBED = True
+        try:
+            libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+            fn = getattr(libc, "syncfs", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_int]
+                fn.restype = ctypes.c_int
+                _LIBC_SYNCFS = fn
+        except OSError:
+            _LIBC_SYNCFS = None
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if _LIBC_SYNCFS is not None and _LIBC_SYNCFS(fd) == 0:
+            return
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def punch_archive_hole(fd, offset, length):
@@ -821,15 +869,20 @@ def download(
         if stream_extractor is not None:
             stream_extractor.start()
 
-        def publish_progress(force=False):
+        def claim_progress_snapshot(force=False):
             nonlocal last_progress_at
             now = time.monotonic()
             if not force and now - last_progress_at < PROGRESS_UPDATE_INTERVAL:
-                return
+                return None
             done = min(size, committed_bytes + inflight_bytes)
             estimate = download_estimate(done - initial_committed, size - done, now - started_at)
-            progress("downloading", service, completed_bytes=done, total_bytes=size, **estimate)
             last_progress_at = now
+            return done, estimate
+
+        def emit_progress_snapshot(snapshot):
+            if snapshot is not None:
+                done, estimate = snapshot
+                progress("downloading", service, completed_bytes=done, total_bytes=size, **estimate)
 
         def record_chunk_written(start, buf, mem_chunks, mem_bytes):
             """Update live byte progress and opportunistically retain in-RAM bytes for inline SHA-256."""
@@ -837,7 +890,7 @@ def download(
             length = len(buf)
             with state_lock:
                 inflight_bytes = max(0, inflight_bytes + length)
-                publish_progress(force=False)
+                pending_progress = claim_progress_snapshot(force=False)
                 if mem_chunks is not None:
                     if start >= hashed_offset and ram_budget_used + length <= HASH_CACHE_BYTES:
                         ram_budget_used += length
@@ -847,6 +900,7 @@ def download(
                         ram_budget_used = max(0, ram_budget_used - mem_bytes)
                         mem_bytes = 0
                         mem_chunks = None
+            emit_progress_snapshot(pending_progress)
             return mem_chunks, mem_bytes
 
         def release_attempt_state(written_bytes, mem_bytes):
@@ -856,7 +910,8 @@ def download(
             with state_lock:
                 inflight_bytes = max(0, inflight_bytes - written_bytes)
                 ram_budget_used = max(0, ram_budget_used - mem_bytes)
-                publish_progress(force=False)
+                pending_progress = claim_progress_snapshot(force=False)
+            emit_progress_snapshot(pending_progress)
 
         def maybe_reclaim_punched(new_offset):
             nonlocal punched_until
@@ -998,12 +1053,13 @@ def download(
                 else:
                     ram_budget_used = max(0, ram_budget_used - mem_bytes)
                 bytes_since_checkpoint += expected
-                publish_progress(force=True)
+                pending_progress = claim_progress_snapshot(force=True)
                 done_now = committed_bytes
                 if bytes_since_checkpoint >= CHECKPOINT_BYTES:
                     bytes_since_checkpoint = 0
                     checkpoint_snapshot = [list(pair) for pair in completed]
                 hash_cond.notify_all()
+            emit_progress_snapshot(pending_progress)
             if loser_client is not None:
                 loser_client.abort()
             log(f"{archive.name}: {done_now:,}/{size:,} bytes ({done_now * 100 // size}%)")
@@ -1947,7 +2003,7 @@ class ZtreamerPrestage:
                 "total_blobs": self.total_blobs,
             }
         try:
-            write_json(self.cache_dir / ".progress.json", payload)
+            write_json(self.cache_dir / ".progress.json", payload, fsync=False)
         except OSError:
             pass
 
@@ -2231,15 +2287,17 @@ def create_ztreamer_prestage(root, reserve_bytes):
     return prestager
 
 
-def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes, prestager=None):
+def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes, prestager=None, async_cleanup=False):
     progress("checking_database", kind)
     target = root / kind
     marker = target / ".bootstrap.json"
     cache = root / "bootstrap"
     archive = cache / f"{kind}.tar.zst.part"
+    reclaim_archive_path = cache / f".{kind}.reclaim"
     descriptor = cache / f"{kind}.json"
     staging = cache / f"{kind}.restore"
     ranges_meta = ranges_metadata_path(archive)
+    reclaim_archive_path.unlink(missing_ok=True)
     if marker.is_file():
         validate_installed_database(kind, target, json.loads(marker.read_text()))
         archive.unlink(missing_ok=True)
@@ -2248,7 +2306,7 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes, prestager=No
         log(f"Reusing existing {kind} database; no snapshot download")
         if prestager is not None:
             prestager.notify_extraction_complete()
-        return
+        return None
     if target.exists():
         if any(target.iterdir()):
             raise StackError(f"{target} contains unrecognized data; refusing to overwrite it")
@@ -2288,16 +2346,47 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes, prestager=No
             extract(kind, archive, staging, reserve_bytes)
         write_json(staging / ".bootstrap.json", item)
         staging.rename(target)
+        fsync_directory(root)
     finally:
         stream_extractor.abort()
         if staging.exists():
             shutil.rmtree(staging)
-    archive.unlink(missing_ok=True)
-    descriptor.unlink()
+
+    descriptor.unlink(missing_ok=True)
     ranges_meta.unlink(missing_ok=True)
-    if prestager is not None:
-        prestager.notify_extraction_complete()
-    log(f"{kind} bootstrap complete; compressed download removed")
+    if not async_cleanup:
+        archive.unlink(missing_ok=True)
+        try:
+            sync_filesystem(target)
+        except OSError:
+            pass
+        if prestager is not None:
+            prestager.notify_extraction_complete()
+        log(f"{kind} bootstrap complete; compressed download removed")
+        return None
+
+    if archive.exists():
+        try:
+            archive.replace(reclaim_archive_path)
+        except OSError:
+            reclaim_archive_path = archive
+
+    def finish_cleanup():
+        try:
+            reclaim_archive_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if prestager is not None:
+            prestager.notify_extraction_complete()
+        try:
+            sync_filesystem(target)
+        except OSError:
+            pass
+        log(f"{kind} bootstrap complete; compressed download removed")
+
+    cleanup_thread = threading.Thread(target=finish_cleanup, daemon=True)
+    cleanup_thread.start()
+    return cleanup_thread
 
 
 def wallet_rpc():
@@ -2611,8 +2700,8 @@ def promote_staged_ztreamer_index(index_dir, staged_index):
     fsync_directory(index_dir)
 
 
-def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None):
-    if prestager is not None:
+def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None, cleanup_task=None):
+    if prestager is not None and cleanup_task is None:
         prestager.notify_extraction_complete()
     index_dir = root / "ztreamer-index"
     staging_candidate = index_dir / ZTREAMER_STAGING_DIR
@@ -2666,7 +2755,12 @@ def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None):
         last_sync_phase = sync_phase
         if now - waiting_since > timeout:
             raise StackError("Zakura did not reach RPC readiness before RPC_READY_TIMEOUT")
-        time.sleep(ZAKURA_POLL_SECONDS)
+        poll_delay = (
+            ZAKURA_WARMUP_POLL_SECONDS
+            if sync_phase == "waiting_rpc" and (now - waiting_since) < ZAKURA_WARMUP_WINDOW
+            else ZAKURA_POLL_SECONDS
+        )
+        time.sleep(poll_delay)
     effective_extra = list(extra_args)
     if prestager is not None and prestager.loopback_url:
         # Keep background pre-staging active while ztreamerd imports so remaining ranges continue
@@ -2718,6 +2812,9 @@ def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None):
                     ztreamer = spawn(durable_args)
                     interval = INITIAL_HEALTH_DELAY
                 else:
+                    if cleanup_task is not None:
+                        cleanup_task.join()
+                        cleanup_task = None
                     if prestager is not None:
                         prestager.close(remove_cache=True)
                         prestager = None
@@ -2727,7 +2824,7 @@ def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None):
                 progress("syncing", "ztreamer", message=str(error))
                 interval = STARTUP_HEALTH_INTERVAL
             next_health = time.monotonic() + interval
-        time.sleep(1)
+        time.sleep(min(1.0, max(0.05, next_health - time.monotonic())))
     failed = "Zakura" if zakura.poll() is not None else "ztreamerd"
     raise StackError(f"{failed} exited; stopping the other service so Docker can restart the complete stack")
 
@@ -2778,14 +2875,24 @@ def run():
     if legacy.exists():
         log(f"Preserving existing legacy directory {legacy}; remove it manually once ztreamer is healthy")
     prestager = create_ztreamer_prestage(root, reserve_bytes) if network() == "mainnet" else None
+    cleanup_task = None
     try:
         if network() == "mainnet":
-            bootstrap("zakura", root, os.environ.get("ZAKURA_SNAPSHOT_MANIFEST", ZAKURA_MANIFEST),
-                      chunk_bytes, reserve_bytes, prestager=prestager)
+            cleanup_task = bootstrap(
+                "zakura",
+                root,
+                os.environ.get("ZAKURA_SNAPSHOT_MANIFEST", ZAKURA_MANIFEST),
+                chunk_bytes,
+                reserve_bytes,
+                prestager=prestager,
+                async_cleanup=True,
+            )
         else:
             log("Public Testnet: syncing from peers, without Mainnet snapshots")
-        supervise(root, max_rpcs, max_scans, extra_args, prestager=prestager)
+        supervise(root, max_rpcs, max_scans, extra_args, prestager=prestager, cleanup_task=cleanup_task)
     finally:
+        if cleanup_task is not None:
+            cleanup_task.join(timeout=15)
         if prestager is not None:
             prestager.close(remove_cache=False)
 
