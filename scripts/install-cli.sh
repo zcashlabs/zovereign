@@ -9,7 +9,34 @@ repo=https://github.com/zcashlabs/zovereign
 verifier_version=v3.1.4
 
 fail() { printf 'zovereign installer: %s\n' "$*" >&2; exit 1; }
-download() { curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output "$2" "$1"; }
+download() {
+    bg=0
+    if [ "$1" = --bg ]; then
+        bg=1
+        shift
+    fi
+    set -- --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output "$2" "$1"
+    if [ "$bg" -eq 1 ]; then
+        curl "$@" </dev/null &
+    else
+        curl "$@"
+    fi
+}
+stop_job() {
+    if [ -n "$1" ]; then
+        kill "$1" 2>/dev/null || :
+        wait "$1" 2>/dev/null || :
+    fi
+}
+cleanup() {
+    trap '' HUP INT TERM
+    stop_job "${verifier_pid:-}"
+    stop_job "${asset_pid:-}"
+    verifier_pid=
+    asset_pid=
+    if [ -n "${tmp:-}" ]; then rm -rf "$tmp"; fi
+    if [ -n "${stage:-}" ]; then rm -f "$stage"; fi
+}
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"
     else shasum -a 256 < "$1"
@@ -83,7 +110,9 @@ main() {
     umask 077
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/zovereign.XXXXXXXX")
     stage=
-    trap 'rm -rf "$tmp"; if [ -n "$stage" ]; then rm -f "$stage"; fi' 0
+    verifier_pid=
+    asset_pid=
+    trap cleanup 0
     trap 'exit 1' HUP INT TERM
 
     base="$repo/releases/download/$version"
@@ -95,8 +124,18 @@ main() {
         verifier=cosign
     else
         verifier="$tmp/cosign"
-        printf 'Downloading the pinned Sigstore verifier for this installation.\n'
-        download "https://github.com/sigstore/cosign/releases/download/$verifier_version/cosign-$platform" "$verifier"
+        printf 'Downloading the pinned Sigstore verifier and %s.\n' "$asset"
+        download --bg "https://github.com/sigstore/cosign/releases/download/$verifier_version/cosign-$platform" "$verifier"
+        verifier_pid=$!
+        download --bg "$base/$asset" "$tmp/$asset"
+        asset_pid=$!
+        if ! wait "$verifier_pid"; then
+            verifier_pid=
+            stop_job "$asset_pid"
+            asset_pid=
+            fail 'Could not download the pinned Sigstore verifier.'
+        fi
+        verifier_pid=
         check_digest "$verifier" "$verifier_hash"
         chmod 700 "$verifier"
     fi
@@ -107,8 +146,17 @@ main() {
     expected=$(awk -v asset="$asset" 'NF == 2 && $2 == asset { hash=$1; count++ }
         END { if (count != 1 || length(hash) != 64 || hash ~ /[^0-9a-f]/) exit 1; print hash }' "$tmp/SHA256SUMS") ||
         fail "Missing or invalid signed checksum for $asset"
-    printf 'Release signature verified. Downloading %s.\n' "$asset"
-    download "$base/$asset" "$tmp/$asset"
+    if [ -n "$asset_pid" ]; then
+        printf 'Release signature verified. Waiting for %s.\n' "$asset"
+        if ! wait "$asset_pid"; then
+            asset_pid=
+            fail "Could not download $asset."
+        fi
+        asset_pid=
+    else
+        printf 'Release signature verified. Downloading %s.\n' "$asset"
+        download "$base/$asset" "$tmp/$asset"
+    fi
     check_digest "$tmp/$asset" "$expected"
 
     mkdir -p "$bin_dir"
