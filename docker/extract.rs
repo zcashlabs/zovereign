@@ -10,7 +10,7 @@
 //! - strict relative path containment under `<allowed_prefix>/` (rejecting
 //!   absolute paths, `..`, unexpected roots, links, and special files),
 //! - deterministic permissions stripped of setuid/setgid/sticky bits, and
-//! - batched `DISK_RESERVE_GIB` free-space checks via `df -Pk`.
+//! - slack-proportional `DISK_RESERVE_GIB` free-space checks via `df -Pk`.
 
 use std::collections::HashSet;
 use std::env;
@@ -91,30 +91,51 @@ fn run() -> Result<(), String> {
     )
 }
 
-struct DiskGuard {
+type FreeSpaceProbe = fn(&Path) -> Result<u64, String>;
+
+struct DiskGuard<P = FreeSpaceProbe> {
     destination: PathBuf,
     reserve_bytes: u64,
     cached_free: u64,
     bytes_since_probe: u64,
+    probe: P,
 }
 
-impl DiskGuard {
+impl DiskGuard<FreeSpaceProbe> {
     fn new(destination: PathBuf, reserve_bytes: u64) -> Result<Self, String> {
-        let cached_free = available_disk_bytes(&destination)?;
+        Self::with_probe(destination, reserve_bytes, available_disk_bytes)
+    }
+}
+
+impl<P: FnMut(&Path) -> Result<u64, String>> DiskGuard<P> {
+    fn with_probe(destination: PathBuf, reserve_bytes: u64, mut probe: P) -> Result<Self, String> {
+        let cached_free = probe(&destination)?;
         Ok(Self {
             destination,
             reserve_bytes,
             cached_free,
             bytes_since_probe: 0,
+            probe,
         })
+    }
+
+    fn probe_interval(slack: u64) -> u64 {
+        (slack / 2).max(DISK_PROBE_INTERVAL_BYTES)
+    }
+
+    fn needs_probe_for_required(&self, required: u64) -> bool {
+        match self.cached_free.checked_sub(required) {
+            Some(slack) => self.bytes_since_probe >= Self::probe_interval(slack),
+            None => true,
+        }
     }
 
     fn ensure_capacity(&mut self, remaining_file_bytes: u64) -> Result<(), String> {
         let required = remaining_file_bytes
             .checked_add(self.reserve_bytes)
             .ok_or_else(|| String::from(INSUFFICIENT_DISK_MESSAGE))?;
-        if self.cached_free < required || self.bytes_since_probe >= DISK_PROBE_INTERVAL_BYTES {
-            self.cached_free = available_disk_bytes(&self.destination)?;
+        if self.needs_probe_for_required(required) {
+            self.cached_free = (self.probe)(&self.destination)?;
             self.bytes_since_probe = 0;
         }
         if self.cached_free < required {
@@ -126,8 +147,14 @@ impl DiskGuard {
     fn record_written(&mut self, written: u64, remaining_file_bytes: u64) -> Result<(), String> {
         self.cached_free = self.cached_free.saturating_sub(written);
         self.bytes_since_probe = self.bytes_since_probe.saturating_add(written);
-        if remaining_file_bytes > 0 && self.bytes_since_probe >= DISK_PROBE_INTERVAL_BYTES {
-            self.ensure_capacity(remaining_file_bytes)?;
+        if remaining_file_bytes > 0 {
+            let needs_check = match remaining_file_bytes.checked_add(self.reserve_bytes) {
+                Some(required) => self.needs_probe_for_required(required),
+                None => true,
+            };
+            if needs_check {
+                self.ensure_capacity(remaining_file_bytes)?;
+            }
         }
         Ok(())
     }
@@ -187,12 +214,12 @@ struct PaxOverrides {
     size: Option<u64>,
 }
 
-fn extract_tar_stream<R: BufRead>(
+fn extract_tar_stream<R: BufRead, P: FnMut(&Path) -> Result<u64, String>>(
     reader: &mut R,
     destination: &Path,
     allowed_prefix: &str,
     verified_dirs: &mut HashSet<PathBuf>,
-    disk: &mut DiskGuard,
+    disk: &mut DiskGuard<P>,
 ) -> Result<(), String> {
     let mut header = [0u8; TAR_BLOCK_BYTES];
     let mut pending_pax: Option<PaxOverrides> = None;
@@ -661,11 +688,11 @@ fn open_safe_output_file(target: &Path) -> Result<File, String> {
     }
 }
 
-fn stream_entry_payload<R: BufRead>(
+fn stream_entry_payload<R: BufRead, P: FnMut(&Path) -> Result<u64, String>>(
     reader: &mut R,
     output: &mut File,
     entry_size: u64,
-    disk: &mut DiskGuard,
+    disk: &mut DiskGuard<P>,
 ) -> Result<(), String> {
     let mut remaining = entry_size;
     while remaining > 0 {
@@ -686,4 +713,211 @@ fn stream_entry_payload<R: BufRead>(
         disk.record_written(take as u64, remaining)?;
     }
     discard_exact(reader, tar_padding(entry_size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    #[test]
+    fn ample_slack_extraction_reduces_probes_well_below_fixed_interval() {
+        let actual_free = Rc::new(Cell::new(650 * GIB));
+        let probes = Rc::new(Cell::new(0usize));
+
+        let probe_free = Rc::clone(&actual_free);
+        let probe_count = Rc::clone(&probes);
+        let mut guard = DiskGuard::with_probe(PathBuf::from("/data"), 20 * GIB, move |_| {
+            probe_count.set(probe_count.get() + 1);
+            Ok(probe_free.get())
+        })
+        .expect("initial disk probe should succeed");
+
+        // Simulate extracting 270 GiB across 270 x 1 GiB files in 4 MiB chunks.
+        let file_size = GIB;
+        let chunk_size = IO_BUFFER_BYTES as u64;
+        for _ in 0..270 {
+            guard
+                .ensure_capacity(file_size)
+                .expect("capacity should be available");
+            let mut remaining = file_size;
+            while remaining > 0 {
+                let written = remaining.min(chunk_size);
+                actual_free.set(actual_free.get().saturating_sub(written));
+                remaining -= written;
+                guard
+                    .record_written(written, remaining)
+                    .expect("mid-file disk check should succeed");
+            }
+        }
+
+        assert!(
+            probes.get() >= 1 && probes.get() < 15,
+            "expected < 15 probes across 270 GiB with 650 GiB free, got {}",
+            probes.get()
+        );
+        assert_eq!(actual_free.get(), 380 * GIB);
+    }
+
+    #[test]
+    fn single_large_file_with_ample_slack_uses_few_probes() {
+        let actual_free = Rc::new(Cell::new(650 * GIB));
+        let probes = Rc::new(Cell::new(0usize));
+
+        let probe_free = Rc::clone(&actual_free);
+        let probe_count = Rc::clone(&probes);
+        let mut guard = DiskGuard::with_probe(PathBuf::from("/data"), 20 * GIB, move |_| {
+            probe_count.set(probe_count.get() + 1);
+            Ok(probe_free.get())
+        })
+        .expect("initial disk probe should succeed");
+
+        let total_size = 270 * GIB;
+        let chunk_size = IO_BUFFER_BYTES as u64;
+        guard
+            .ensure_capacity(total_size)
+            .expect("capacity should be available");
+        let mut remaining = total_size;
+        while remaining > 0 {
+            let written = remaining.min(chunk_size);
+            actual_free.set(actual_free.get().saturating_sub(written));
+            remaining -= written;
+            guard
+                .record_written(written, remaining)
+                .expect("mid-file disk check should succeed");
+        }
+
+        assert!(
+            probes.get() >= 1 && probes.get() < 15,
+            "expected < 15 probes for a single 270 GiB file, got {}",
+            probes.get()
+        );
+    }
+
+    #[test]
+    fn dynamic_external_disk_pressure_tightens_probes_and_aborts_mid_stream() {
+        let reserve = 20 * GIB;
+        let file_size = 120 * GIB;
+        let actual_free = Rc::new(Cell::new(160 * GIB));
+        let total_written = Rc::new(Cell::new(0u64));
+        let probe_offsets = Rc::new(RefCell::new(Vec::<u64>::new()));
+
+        // External writer drains additional disk space right before each subsequent probe,
+        // driving slack from 20 GiB -> 8 GiB -> 4 GiB -> 1 GiB -> 256 MiB -> below reserve.
+        let external_drain_schedule: [u64; 5] = [12 * GIB, 4 * GIB, 3 * GIB, 768 * MIB, 512 * MIB];
+        let drain_index = Rc::new(Cell::new(0usize));
+
+        let probe_free = Rc::clone(&actual_free);
+        let probe_written = Rc::clone(&total_written);
+        let probe_log = Rc::clone(&probe_offsets);
+        let probe_drain_idx = Rc::clone(&drain_index);
+
+        let mut guard = DiskGuard::with_probe(PathBuf::from("/data"), reserve, move |_| {
+            let written_so_far = probe_written.get();
+            probe_log.borrow_mut().push(written_so_far);
+            if written_so_far > 0 {
+                let idx = probe_drain_idx.get();
+                if let Some(&drain) = external_drain_schedule.get(idx) {
+                    probe_free.set(probe_free.get().saturating_sub(drain));
+                    probe_drain_idx.set(idx + 1);
+                }
+            }
+            Ok(probe_free.get())
+        })
+        .expect("initial disk probe should succeed");
+
+        guard
+            .ensure_capacity(file_size)
+            .expect("initial file capacity should be available");
+
+        let chunk_size = IO_BUFFER_BYTES as u64;
+        let mut remaining = file_size;
+        let mut abort_err = None;
+        while remaining > 0 {
+            let written = remaining.min(chunk_size);
+            actual_free.set(actual_free.get().saturating_sub(written));
+            total_written.set(total_written.get() + written);
+            remaining -= written;
+            if let Err(err) = guard.record_written(written, remaining) {
+                abort_err = Some(err);
+                break;
+            }
+        }
+
+        assert_eq!(
+            abort_err.as_deref(),
+            Some(INSUFFICIENT_DISK_MESSAGE),
+            "expected mid-stream abort once free space drops below remaining + reserve"
+        );
+        assert!(
+            remaining > 0,
+            "extraction must abort before completing the file"
+        );
+
+        let offsets = probe_offsets.borrow();
+        let deltas: Vec<u64> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(
+            deltas,
+            vec![
+                10 * GIB,
+                4 * GIB,
+                2 * GIB,
+                512 * MIB,
+                DISK_PROBE_INTERVAL_BYTES,
+            ],
+            "probe intervals should tighten proportionally to slack and floor at DISK_PROBE_INTERVAL_BYTES"
+        );
+    }
+
+    #[test]
+    fn low_cached_free_triggers_immediate_reprobe_and_aborts_when_insufficient() {
+        let actual_free = Rc::new(Cell::new(30 * GIB));
+        let probes = Rc::new(Cell::new(0usize));
+
+        let probe_free = Rc::clone(&actual_free);
+        let probe_count = Rc::clone(&probes);
+        let mut guard = DiskGuard::with_probe(PathBuf::from("/data"), 20 * GIB, move |_| {
+            probe_count.set(probe_count.get() + 1);
+            Ok(probe_free.get())
+        })
+        .expect("initial disk probe should succeed");
+
+        // Requesting a file larger than cached slack (10 GiB) forces a re-probe immediately.
+        let err = guard
+            .ensure_capacity(11 * GIB)
+            .expect_err("file exceeding free - reserve must fail");
+        assert_eq!(err, INSUFFICIENT_DISK_MESSAGE);
+        assert_eq!(probes.get(), 2);
+    }
+
+    #[test]
+    fn required_bytes_overflow_returns_insufficient_disk_message() {
+        let probes = Rc::new(Cell::new(0usize));
+        let probe_count = Rc::clone(&probes);
+        let mut guard = DiskGuard::with_probe(PathBuf::from("/data"), 20 * GIB, move |_| {
+            probe_count.set(probe_count.get() + 1);
+            Ok(u64::MAX)
+        })
+        .expect("initial disk probe should succeed");
+
+        let err = guard
+            .ensure_capacity(u64::MAX - 10 * GIB)
+            .expect_err("overflowing remaining + reserve must fail in ensure_capacity");
+        assert_eq!(err, INSUFFICIENT_DISK_MESSAGE);
+        assert_eq!(
+            probes.get(),
+            1,
+            "overflow check must fail before invoking an extra disk probe"
+        );
+
+        let err = guard
+            .record_written(0, u64::MAX - 10 * GIB)
+            .expect_err("overflowing remaining + reserve must fail in record_written");
+        assert_eq!(err, INSUFFICIENT_DISK_MESSAGE);
+        assert_eq!(probes.get(), 1);
+    }
 }
