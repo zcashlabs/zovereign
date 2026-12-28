@@ -75,7 +75,8 @@ and builds the wallet index locally. Use the separate Testnet profile in the
    `.part` archive. Completed byte intervals (including out-of-order ranges)
    persist across restarts so resuming continues that same snapshot without
    re-downloading finished ranges, even if the publisher's `latest` entry has
-   changed.
+   changed (unless `ZOVEREIGN_DIRECT_STREAM=1` opts into single-write in-memory
+   streaming without writing `.part` to disk).
 4. Stream contiguous ordered download bytes simultaneously through incremental
    SHA-256 verification and `zstd` + the bundled `zovereign-extract` native
    helper into a quarantined staging directory (`/data/bootstrap/zakura.restore`),
@@ -168,6 +169,7 @@ exit, not to an `unhealthy` status.
 | `DOWNLOAD_WORKERS` | `8` | Parallel range requests, from 1 to 16. Completed ranges (including out-of-order ranges) persist across restarts; only unfinished in-flight ranges retry. |
 | `DISK_RESERVE_GIB` | `20` | Free space retained during Zakura bootstrap. |
 | `ZOVEREIGN_SPARSE_RECLAIM` | unset | `1` progressively punches holes (`FALLOC_FL_PUNCH_HOLE`) in already-hashed-and-extracted `.part` blocks on Linux during streaming bootstrap to reduce peak disk usage on smaller volumes (interrupted downloads restart from byte 0 instead of resuming `.part`). |
+| `ZOVEREIGN_DIRECT_STREAM` | unset | `1` streams parallel range chunks through a bounded `1 GiB` in-memory reorder window directly into `SHA-256` and `zstd -d \| zovereign-extract` without writing `zakura.tar.zst.part` to disk, cutting initial bootstrap disk writes and peak `/data` usage roughly in half on write-throughput-constrained storage (interrupted downloads restart from byte 0). |
 | `ZOVEREIGN_DEFER_IMPORT_FSYNC` | `auto` | Stages first-time Mainnet Ztreamer snapshot imports in `/data/ztreamer-index/.staging-import` under `eatmydata ztreamerd --index-only`, then `fsync`s, atomically promotes `/data/ztreamer-index/data.mdb`, and starts `ztreamerd` with full synchronous LMDB durability before reporting `ready`. When unset or `auto`, activates automatically when median `fdatasync` latency on `/data` is `>= 20 ms` (e.g. cloud block storage or Docker Desktop `virtiofs`); set `1` to force on or `0` to force off. |
 | `RPC_READY_TIMEOUT` | `86400` | Seconds allowed for Zakura RPC startup and catch-up. |
 | `TLS_CERT`, `TLS_KEY` | unset | Paths to a readable PEM certificate and private key inside the container. Set both. |

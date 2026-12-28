@@ -1335,6 +1335,104 @@ class BootstrapTests(unittest.TestCase):
                 self.assertEqual((root2 / "zakura/state/v35/mainnet/000001.sst").read_bytes(), sst_payload)
                 self.assertFalse(meta_file.exists())
 
+    def test_direct_stream_single_write_backpressure_checksum_gate_and_interruption_recovery(self):
+        for bad_val in ("yes", "2"):
+            with patch.dict(os.environ, {"ZOVEREIGN_DIRECT_STREAM": bad_val}):
+                with self.assertRaisesRegex(stack.StackError, "ZOVEREIGN_DIRECT_STREAM"):
+                    stack.direct_stream_enabled()
+
+        sst_payload = os.urandom(32 * 1024)
+        valid_archive = archive({
+            "state/v35/mainnet/CURRENT": b"MANIFEST-000001\n",
+            "state/v35/mainnet/MANIFEST-000001": b"manifest",
+            "state/v35/mainnet/000001.sst": sst_payload,
+            **{
+                f"state/v35/mainnet/static_files/static_file_transactions_1_499999{ext}": b"fixture"
+                for ext in ("", ".conf", ".off", ".blk", ".sum")
+            },
+        })
+
+        with publisher() as server:
+            manifest_entry = {
+                "network": "mainnet",
+                "snapshot_kind": "archive",
+                "roles": ["latest"],
+                "height": 100,
+                "zakura_version": "1.11.0",
+                "db_major": 35,
+                "size_bytes": len(valid_archive),
+                "sha256": hashlib.sha256(valid_archive).hexdigest(),
+                "url": server["url"] + "/direct.tar.zst",
+            }
+            server["files"].update({
+                "/direct.tar.zst": valid_archive,
+                "/direct.json": json.dumps([manifest_entry]).encode(),
+            })
+
+            # 1. Out-of-order backpressure + zero .part disk writes + full database install:
+            # Cap DIRECT_STREAM_WINDOW_BYTES to 4096 B (2 chunks of 2048 B) with 4 workers while
+            # holding chunk 0; workers must throttle at the 4096 B window (never requesting >= 4096)
+            # until chunk 0 is released, and pwrite_all/pread must never run.
+            server["hold_range"] = "bytes=0-2047"
+            throttled_snapshot = []
+
+            def inspect_backpressure_and_release():
+                self.assertTrue(server["hold_entered"].wait(timeout=5))
+                time.sleep(0.1)
+                reqs = [rng for p, rng in server["requests"] if p == "/direct.tar.zst" and rng]
+                throttled_snapshot.extend(reqs)
+                server["hold_release"].set()
+
+            inspector = threading.Thread(target=inspect_backpressure_and_release, daemon=True)
+            inspector.start()
+            with patch.dict(os.environ, {"ZOVEREIGN_DIRECT_STREAM": "1", "DOWNLOAD_WORKERS": "4"}), \
+                    patch.object(stack, "DIRECT_STREAM_WINDOW_BYTES", 4096), \
+                    patch.object(stack, "pwrite_all", side_effect=AssertionError("direct stream must not pwrite .part")), \
+                    patch.object(stack.os, "pread", side_effect=AssertionError("direct stream must not pread .part")):
+                stack.bootstrap("zakura", self.root, server["url"] + "/direct.json", 2048, 0)
+            inspector.join(timeout=5)
+
+            # While chunk 0 (0-2047) was held, only chunks within [0, 4096) (0-2047 and 2048-4095) were allowed!
+            for rng in throttled_snapshot:
+                start_off = int(rng.removeprefix("bytes=").split("-")[0])
+                self.assertLess(start_off, 4096, f"worker bypassed direct-stream window backpressure: {throttled_snapshot}")
+            self.assertEqual((self.root / "zakura/state/v35/mainnet/000001.sst").read_bytes(), sst_payload)
+            self.assertFalse((self.root / "bootstrap/zakura.tar.zst.part").exists())
+            self.assertFalse((self.root / "bootstrap/zakura.ranges.json").exists())
+
+            # 2. Checksum mismatch gate: even after streaming into zakura.restore, a wrong manifest SHA-256
+            # must abort before staging.rename(target) and wipe zakura.restore completely.
+            server["hold_range"] = None
+            bad_entry = {**manifest_entry, "sha256": "f" * 64}
+            server["files"]["/bad-direct.json"] = json.dumps([bad_entry]).encode()
+            with tempfile.TemporaryDirectory() as bad_tmp, \
+                    patch.dict(os.environ, {"ZOVEREIGN_DIRECT_STREAM": "1"}):
+                bad_root = Path(bad_tmp)
+                (bad_root / "bootstrap").mkdir()
+                with self.assertRaisesRegex(stack.StackError, "checksum mismatch"):
+                    stack.bootstrap("zakura", bad_root, server["url"] + "/bad-direct.json", 4096, 0)
+                self.assertFalse((bad_root / "zakura").exists())
+                self.assertFalse((bad_root / "bootstrap/zakura.restore").exists())
+                self.assertFalse((bad_root / "bootstrap/zakura.tar.zst.part").exists())
+
+            # 3. Mid-stream interruption discards zakura.restore and cleanly restarts from byte 0 on retry.
+            real_sleep = time.sleep
+            with tempfile.TemporaryDirectory() as retry_tmp, \
+                    patch.dict(os.environ, {"ZOVEREIGN_DIRECT_STREAM": "1", "DOWNLOAD_WORKERS": "2"}), \
+                    patch.object(stack.time, "sleep", side_effect=lambda _: real_sleep(0.01)):
+                retry_root = Path(retry_tmp)
+                (retry_root / "bootstrap").mkdir()
+                server["fail_ranges"] = {"bytes=4096-8191"}
+                with self.assertRaises(stack.StackError):
+                    stack.bootstrap("zakura", retry_root, server["url"] + "/direct.json", 4096, 0)
+                self.assertFalse((retry_root / "zakura").exists())
+                self.assertFalse((retry_root / "bootstrap/zakura.restore").exists())
+                self.assertFalse((retry_root / "bootstrap/zakura.tar.zst.part").exists())
+
+                server["fail_ranges"].clear()
+                stack.bootstrap("zakura", retry_root, server["url"] + "/direct.json", 4096, 0)
+                self.assertEqual((retry_root / "zakura/state/v35/mainnet/000001.sst").read_bytes(), sst_payload)
+
     def test_wallet_limits_and_ztreamer_options_validate_inputs(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(stack.wallet_limits(), (32, 4))

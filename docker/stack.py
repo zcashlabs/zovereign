@@ -66,6 +66,7 @@ FRONTIER_STALL_HEDGE_SECONDS = 5.0
 STRAGGLER_HEDGE_SECONDS = 15.0
 MIRROR_MAX_COOLDOWN_SECONDS = 30.0
 HASH_CACHE_BYTES = 512 * 1024 * 1024
+DIRECT_STREAM_WINDOW_BYTES = 1024 * 1024 * 1024
 HASH_READ_BYTES = 8 * 1024 * 1024
 EXTRACTOR_QUEUE_BYTES = 64 * 1024 * 1024
 LINUX_F_SETPIPE_SZ = 1031
@@ -425,6 +426,13 @@ def sparse_reclaim_enabled():
     value = os.environ.get("ZOVEREIGN_SPARSE_RECLAIM", "").strip()
     if value not in ("", "0", "1"):
         raise StackError("ZOVEREIGN_SPARSE_RECLAIM must be 0 or 1")
+    return value == "1"
+
+
+def direct_stream_enabled():
+    value = os.environ.get("ZOVEREIGN_DIRECT_STREAM", "").strip()
+    if value not in ("", "0", "1"):
+        raise StackError("ZOVEREIGN_DIRECT_STREAM must be 0 or 1")
     return value == "1"
 
 
@@ -860,17 +868,27 @@ def download(
     stream_extractor=None,
     reclaim_archive=False,
     prestager=None,
+    direct_stream=False,
 ):
     """Write verified HTTP ranges directly via pwrite; retain completed ranges across restarts.
 
     When `stream_extractor` is supplied and ranges remain to download, contiguous ordered bytes are
     simultaneously hashed and piped through `zstd -d | zovereign-extract` into the staging directory.
+    When `direct_stream` is True, ordered ranges stream through a bounded in-memory reorder window
+    without writing `.part` to disk (restarting from byte 0 if interrupted).
     Returns True if `stream_extractor` already extracted and validated the archive during download.
     """
+    if direct_stream and stream_extractor is None:
+        raise StackError("Direct streaming restore requires a stream extractor")
     size = int(item["size"])
     mirrors = MirrorPool(snapshot_urls(item))
     meta_path = ranges_metadata_path(archive)
-    completed = load_completed_intervals(archive, size)
+    if direct_stream:
+        archive.unlink(missing_ok=True)
+        meta_path.unlink(missing_ok=True)
+        completed = []
+    else:
+        completed = load_completed_intervals(archive, size)
     committed_bytes = sum(end - start for start, end in completed)
     if shutil.disk_usage(archive.parent).free < size - committed_bytes + reserve_bytes:
         raise StackError("Insufficient free disk for the archive and reserve; use a larger data volume")
@@ -882,10 +900,12 @@ def download(
             stale.unlink(missing_ok=True)
     todo = deque(missing_chunks(size, completed, chunk_bytes))
     service = archive.name.split(".")[0]
+    display_name = f"{service}.tar.zst (direct stream)" if direct_stream else archive.name
+    mode_note = "single-write direct stream" if direct_stream else "resuming stored progress"
     progress("downloading", service, completed_bytes=committed_bytes, total_bytes=size)
     log(
-        f"Downloading {archive.name}: {committed_bytes:,}/{size:,} bytes "
-        f"(resuming stored progress; {workers} connections across {len(mirrors.urls)} mirror(s))"
+        f"Downloading {display_name}: {committed_bytes:,}/{size:,} bytes "
+        f"({mode_note}; {workers} connections across {len(mirrors.urls)} mirror(s))"
     )
     actual_sha256 = None
     stream_extracted = False
@@ -919,9 +939,10 @@ def download(
         hasher_thread = None
         extractor_thread = None
         pool_size = min(workers, max(len(todo), min(workers, 2) if len(mirrors.urls) > 1 else len(todo)))
-        archive_fd = os.open(archive, os.O_RDWR | os.O_CREAT, 0o644)
-        # Record verified intervals before any out-of-order pwrite extends the file length.
-        write_json(meta_path, {"size": size, "intervals": completed})
+        archive_fd = None if direct_stream else os.open(archive, os.O_RDWR | os.O_CREAT, 0o644)
+        if not direct_stream:
+            # Record verified intervals before any out-of-order pwrite extends the file length.
+            write_json(meta_path, {"size": size, "intervals": completed})
         if stream_extractor is not None:
             stream_extractor.start()
 
@@ -966,7 +987,12 @@ def download(
             with state_lock:
                 inflight_bytes = max(0, inflight_bytes + length)
                 pending_progress = claim_progress_snapshot(force=False)
-                if mem_chunks is not None:
+                if direct_stream:
+                    if mem_chunks is not None:
+                        ram_budget_used += length
+                        mem_bytes += length
+                        mem_chunks.append(buf)
+                elif mem_chunks is not None:
                     in_window = hashed_offset <= start < hashed_offset + max(HASH_CACHE_BYTES, 1)
                     if in_window and evict_farther_ready_ram_locked(start, length):
                         ram_budget_used += length
@@ -991,7 +1017,7 @@ def download(
 
         def maybe_reclaim_punched(new_offset):
             nonlocal punched_until
-            if not reclaim_archive or stream_extractor is None or extract_error is not None:
+            if direct_stream or not reclaim_archive or stream_extractor is None or extract_error is not None:
                 return
             if new_offset - punched_until < SPARSE_PUNCH_BYTES:
                 return
@@ -1119,9 +1145,12 @@ def download(
                         with hash_cond:
                             ram_budget_used = max(0, ram_budget_used - (end_off - hashed_offset))
                             hashed_offset = end_off
+                            hash_cond.notify_all()
                         if stream_extractor is None:
                             maybe_reclaim_punched(end_off)
                     elif pread_end > hashed_offset:
+                        if direct_stream or archive_fd is None:
+                            raise StackError("Direct streaming restore lost an in-memory range before hashing")
                         data = os.pread(archive_fd, pread_end - hashed_offset, hashed_offset)
                         if not data:
                             raise StackError(f"Unexpected end of archive while hashing {archive}")
@@ -1165,36 +1194,45 @@ def download(
                         else tracker["primary_client"]
                     )
             if buffered_hedged is not None:
-                offset_cursor = cur_start
-                for piece in buffered_hedged:
-                    pwrite_all(archive_fd, piece, offset_cursor)
-                    offset_cursor += len(piece)
+                if not direct_stream:
+                    offset_cursor = cur_start
+                    for piece in buffered_hedged:
+                        pwrite_all(archive_fd, piece, offset_cursor)
+                        offset_cursor += len(piece)
                 mem_chunks = buffered_hedged
                 mem_bytes = expected
             with hash_cond:
                 inflight_bytes = max(0, inflight_bytes - written_direct)
                 completed = merge_intervals(completed + [[cur_start, cur_end + 1]])
                 committed_bytes = sum(hi - lo for lo, hi in completed)
-                in_window = hashed_offset <= cur_start < hashed_offset + max(HASH_CACHE_BYTES, 1)
-                if buffered_hedged is not None:
-                    if in_window and evict_farther_ready_ram_locked(cur_start, expected):
-                        ram_budget_used += expected
-                        ready_ram_ranges[cur_start] = (cur_end + 1, buffered_hedged)
-                elif mem_chunks is not None and mem_bytes == expected and cur_start >= hashed_offset:
-                    ready_ram_ranges[cur_start] = (cur_end + 1, mem_chunks)
+                if direct_stream:
+                    if cur_start >= hashed_offset:
+                        if buffered_hedged is not None:
+                            ram_budget_used += expected
+                        ready_ram_ranges[cur_start] = (cur_end + 1, mem_chunks)
+                    elif buffered_hedged is None:
+                        ram_budget_used = max(0, ram_budget_used - mem_bytes)
                 else:
-                    ram_budget_used = max(0, ram_budget_used - mem_bytes)
+                    in_window = hashed_offset <= cur_start < hashed_offset + max(HASH_CACHE_BYTES, 1)
+                    if buffered_hedged is not None:
+                        if in_window and evict_farther_ready_ram_locked(cur_start, expected):
+                            ram_budget_used += expected
+                            ready_ram_ranges[cur_start] = (cur_end + 1, buffered_hedged)
+                    elif mem_chunks is not None and mem_bytes == expected and cur_start >= hashed_offset:
+                        ready_ram_ranges[cur_start] = (cur_end + 1, mem_chunks)
+                    else:
+                        ram_budget_used = max(0, ram_budget_used - mem_bytes)
                 bytes_since_checkpoint += expected
                 pending_progress = claim_progress_snapshot(force=True)
                 done_now = committed_bytes
-                if bytes_since_checkpoint >= CHECKPOINT_BYTES:
+                if not direct_stream and bytes_since_checkpoint >= CHECKPOINT_BYTES:
                     bytes_since_checkpoint = 0
                     checkpoint_snapshot = [list(pair) for pair in completed]
                 hash_cond.notify_all()
             emit_progress_snapshot(pending_progress)
             if loser_client is not None:
                 loser_client.abort()
-            log(f"{archive.name}: {done_now:,}/{size:,} bytes ({done_now * 100 // size}%)")
+            log(f"{display_name}: {done_now:,}/{size:,} bytes ({done_now * 100 // size}%)")
             if checkpoint_snapshot is not None:
                 persist_intervals(
                     archive_fd,
@@ -1219,6 +1257,8 @@ def download(
                     trigger_prestage = False
                     now = time.monotonic()
                     hedge_max_bytes = max(chunk_bytes, TAIL_CHUNK_BYTES)
+                    throttled_on_window = False
+                    direct_window = max(DIRECT_STREAM_WINDOW_BYTES, chunk_bytes)
                     with hash_cond:
                         frontier_offset = completed[0][1] if completed and completed[0][0] == 0 else 0
                         if todo and (pool_size >= 3 or len(mirrors.urls) > 1):
@@ -1250,43 +1290,50 @@ def download(
                                     active_clients[f"hedge-{worker_id}"] = hedge_client
                                     hedge_target = (f_rng[0], f_rng[1], f_info["mirror"], hedge_client)
                         if hedge_target is None and todo:
-                            claimed = todo.popleft()
+                            if direct_stream and todo[0][0] >= hashed_offset + direct_window:
+                                throttled_on_window = True
+                            else:
+                                claimed = todo.popleft()
                         if not todo and prestager is not None and not prestage_started:
                             prestage_started = True
                             trigger_prestage = (hashed_offset, committed_bytes)
                         if claimed is None and hedge_target is None:
-                            candidates = [
-                                (rng, info)
-                                for rng, info in inflight_ranges.items()
-                                if not info["done"]
-                                and not info["hedged"]
-                                and (rng[1] - rng[0] + 1) <= hedge_max_bytes
-                            ]
-                            if not candidates:
-                                return
-                            oldest_rng, oldest_info = min(candidates, key=lambda pair: pair[1]["started_at"])
-                            elapsed_inflight = now - oldest_info["started_at"]
-                            effective_hedge_wait = (
-                                min(FRONTIER_STALL_HEDGE_SECONDS, STRAGGLER_HEDGE_SECONDS)
-                                if oldest_rng[0] <= frontier_offset <= oldest_rng[1]
-                                else STRAGGLER_HEDGE_SECONDS
-                            )
-                            if elapsed_inflight >= effective_hedge_wait:
-                                oldest_info["hedged"] = True
-                                hedge_client = PersistentRangeClient()
-                                oldest_info["hedge_client"] = hedge_client
-                                active_clients[f"hedge-{worker_id}"] = hedge_client
-                                hedge_target = (oldest_rng[0], oldest_rng[1], oldest_info["mirror"], hedge_client)
+                            if throttled_on_window:
+                                wait_seconds = 0.05
+                                hash_cond.wait(timeout=wait_seconds)
                             else:
-                                wait_seconds = min(0.2, effective_hedge_wait - elapsed_inflight)
-                                hash_cond.wait(timeout=max(0.01, wait_seconds))
+                                candidates = [
+                                    (rng, info)
+                                    for rng, info in inflight_ranges.items()
+                                    if not info["done"]
+                                    and not info["hedged"]
+                                    and (rng[1] - rng[0] + 1) <= hedge_max_bytes
+                                ]
+                                if not candidates:
+                                    return
+                                oldest_rng, oldest_info = min(candidates, key=lambda pair: pair[1]["started_at"])
+                                elapsed_inflight = now - oldest_info["started_at"]
+                                effective_hedge_wait = (
+                                    min(FRONTIER_STALL_HEDGE_SECONDS, STRAGGLER_HEDGE_SECONDS)
+                                    if oldest_rng[0] <= frontier_offset <= oldest_rng[1]
+                                    else STRAGGLER_HEDGE_SECONDS
+                                )
+                                if elapsed_inflight >= effective_hedge_wait:
+                                    oldest_info["hedged"] = True
+                                    hedge_client = PersistentRangeClient()
+                                    oldest_info["hedge_client"] = hedge_client
+                                    active_clients[f"hedge-{worker_id}"] = hedge_client
+                                    hedge_target = (oldest_rng[0], oldest_rng[1], oldest_info["mirror"], hedge_client)
+                                else:
+                                    wait_seconds = min(0.2, effective_hedge_wait - elapsed_inflight)
+                                    hash_cond.wait(timeout=max(0.01, wait_seconds))
                     if trigger_prestage:
                         fed_now, written_now = trigger_prestage
                         prestager.begin_during_extraction(
                             size,
                             compressed_bytes_fed=fed_now,
                             archive_bytes_written=written_now,
-                            reclaim_archive=reclaim_archive,
+                            reclaim_archive=(reclaim_archive or direct_stream),
                         )
                     if wait_seconds is not None:
                         continue
@@ -1370,7 +1417,8 @@ def download(
                                         raise StackError("Range completed by hedged sibling")
                                     trk["bytes_received"] += len(buf)
                                     trk["last_chunk_at"] = time.monotonic()
-                                pwrite_all(archive_fd, buf, cur_start + rel_offset)
+                                if not direct_stream:
+                                    pwrite_all(archive_fd, buf, cur_start + rel_offset)
                                 written += len(buf)
                                 mem_chunks, mem_bytes = record_chunk_written(
                                     cur_start, buf, mem_chunks, mem_bytes
@@ -1457,7 +1505,7 @@ def download(
                     discard_corrupt_partial = True
                 raise first_error
             progress("verifying", service, total_bytes=size)
-            log(f"Verifying SHA-256 of {archive.name}")
+            log(f"Verifying SHA-256 of {display_name}")
             while hasher_thread.is_alive():
                 hasher_thread.join(timeout=0.1)
             if extractor_thread is not None:
@@ -1485,17 +1533,18 @@ def download(
                 hasher_thread.join(timeout=5)
             if extractor_thread is not None:
                 extractor_thread.join(timeout=5)
-            try:
-                persist_intervals(
-                    archive_fd,
-                    meta_path,
-                    size,
-                    completed,
-                    truncate=True,
-                    punched_until=punched_until,
-                )
-            finally:
-                os.close(archive_fd)
+            if archive_fd is not None:
+                try:
+                    persist_intervals(
+                        archive_fd,
+                        meta_path,
+                        size,
+                        completed,
+                        truncate=True,
+                        punched_until=punched_until,
+                    )
+                finally:
+                    os.close(archive_fd)
             if discard_corrupt_partial:
                 archive.unlink(missing_ok=True)
                 meta_path.unlink(missing_ok=True)
@@ -2596,12 +2645,19 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes, prestager=No
         item = choose_snapshot(kind, manifest_url)
         write_json(descriptor, item)
     workers = positive_int(os.environ.get("DOWNLOAD_WORKERS", str(DEFAULT_DOWNLOAD_WORKERS)), "DOWNLOAD_WORKERS")
-    reclaim = sparse_reclaim_enabled()
+    direct = direct_stream_enabled()
+    reclaim = False if direct else sparse_reclaim_enabled()
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir()
     stream_extractor = StreamExtractor(kind, staging, reserve_bytes)
     try:
+        already_complete_part = (
+            direct
+            and archive.exists()
+            and not ranges_meta.exists()
+            and archive.stat().st_size == int(item["size"])
+        )
         stream_extracted = download(
             item,
             archive,
@@ -2611,6 +2667,7 @@ def bootstrap(kind, root, manifest_url, chunk_bytes, reserve_bytes, prestager=No
             stream_extractor=stream_extractor,
             reclaim_archive=reclaim,
             prestager=prestager,
+            direct_stream=(direct and not already_complete_part),
         )
         if not stream_extracted:
             if prestager is not None:
@@ -3279,6 +3336,7 @@ def run():
     reserve_bytes = positive_int(os.environ.get("DISK_RESERVE_GIB", "20"), "DISK_RESERVE_GIB", minimum=0) * 1024**3
     positive_int(os.environ.get("RPC_READY_TIMEOUT", "86400"), "RPC_READY_TIMEOUT")
     sparse_reclaim_enabled()
+    direct_stream_enabled()
     defer_import_fsync_enabled()
     certificate, key = os.environ.get("TLS_CERT"), os.environ.get("TLS_KEY")
     if bool(certificate) != bool(key):
