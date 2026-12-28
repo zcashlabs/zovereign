@@ -1199,19 +1199,22 @@ fn dispatch(cli: &Cli, m: &Manager, command: &Commands) -> Result<i32> {
                         style.bold(container)
                     );
                 }
-                m.setup_with_options(&SetupOptions {
-                    image,
-                    source: if *local_image {
-                        ImageSource::Local
-                    } else {
-                        ImageSource::Registry
+                m.setup_with_preflight(
+                    &SetupOptions {
+                        image,
+                        source: if *local_image {
+                            ImageSource::Local
+                        } else {
+                            ImageSource::Registry
+                        },
+                        container,
+                        volume,
+                        grpc_port: grpc,
+                        p2p_port: p2p,
+                        download_workers: *download_workers,
                     },
-                    container,
-                    volume,
-                    grpc_port: grpc,
-                    p2p_port: p2p,
-                    download_workers: *download_workers,
-                })?
+                    checks,
+                )?
             };
             if !cli.json && !*detach && io::stdout().is_terminal() {
                 return watch_status_live(cli, m, "up");

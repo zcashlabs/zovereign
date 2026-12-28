@@ -231,6 +231,51 @@ class Workflows(unittest.TestCase):
         self.assertTrue(self.state()['containers']['replacement']['State']['Running'])
         self.assertTrue((self.root/'config/installation.json').exists())
 
+    def test_up_deduplicates_docker_info_preflight_calls(self):
+        self.fresh_setup()
+        self.cli('up', '--image', 'candidate', '--local-image', '--yes')
+        state = self.state()
+        calls = state['calls']
+        self.assertEqual(
+            [c for c in calls if c[0] == 'info'],
+            [['info', '--format', '{{json .}}']],
+            calls,
+        )
+        self.assertEqual(calls.count(['container', 'inspect', 'zovereign']), 2, calls)
+        self.assertIn(['image', 'inspect', 'candidate'], calls)
+        self.assertIn(['volume', 'create', 'zovereign-data'], calls)
+        self.assertTrue(any(c[0] == 'create' for c in calls), calls)
+        self.assertIn(['start', 'zovereign'], calls)
+        self.assertTrue(state['containers']['replacement']['State']['Running'])
+        config = json.loads((self.root / 'config/installation.json').read_text())
+        self.assertEqual(config['engine_id'], 'vm-1')
+        self.assertEqual(config['context'], 'fake-vm')
+        self.assertEqual(config['container'], 'zovereign')
+        self.assertEqual(config['volume'], 'zovereign-data')
+
+        # DOCKER_HOST without a named context must still be rejected before creating resources.
+        self.fresh_setup()
+        env = {k: v for k, v in self.env.items() if k != 'DOCKER_CONTEXT'}
+        env['DOCKER_HOST'] = 'tcp://127.0.0.1:2375'
+        rejected = subprocess.run(
+            [str(BINARY), '--config-dir', str(self.root / 'config'), '--json',
+             'up', '--image', 'candidate', '--local-image', '--yes'],
+            env=env, text=True, capture_output=True,
+        )
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+        self.assertIn('DOCKER_HOST', json.loads(rejected.stdout)['error'])
+        rejected_calls = self.state()['calls']
+        self.assertEqual(
+            [c for c in rejected_calls if c[0] == 'info'],
+            [['info', '--format', '{{json .}}']],
+            rejected_calls,
+        )
+        self.assertFalse(
+            any(c[0] in ('create', 'start') or c[:2] == ['volume', 'create'] for c in rejected_calls),
+            rejected_calls,
+        )
+        self.assertFalse((self.root / 'config/installation.json').exists())
+
     def test_up_download_workers_bounds_and_update_preservation(self):
         for invalid in ('0', '17', 'abc'):
             self.fresh_setup()
@@ -1163,9 +1208,17 @@ class Workflows(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-        # Fresh empty local volume skips the throwaway `docker run --rm` capacity container.
+        # Fresh empty local volume skips the throwaway `docker run --rm` capacity container
+        # and does not duplicate preflight `docker info` or `context inspect` calls.
         run_up()
-        self.assertFalse(any(c[0] == 'run' for c in self.state()['calls']), self.state()['calls'])
+        calls = self.state()['calls']
+        self.assertFalse(any(c[0] == 'run' for c in calls), calls)
+        self.assertEqual(
+            [c for c in calls if c[0] == 'info'],
+            [['info', '--format', '{{json .}}']],
+            calls,
+        )
+        self.assertEqual(calls.count(['context', 'inspect']), 1, calls)
 
         # Pre-existing files in the volume must fall back to container-based `stack.check_volume`.
         (mountpoint / '.network.json').write_text('{"network":"mainnet"}')

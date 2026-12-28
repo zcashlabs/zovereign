@@ -325,6 +325,31 @@ impl Manager {
     /// Returns an error for invalid option bounds, failed checks, conflicting installations
     /// or Docker and state-write failures. Existing volumes are retained.
     pub fn setup_with_options(&self, options: &SetupOptions<'_>) -> Result<Value> {
+        self.setup_inner(options, None)
+    }
+
+    /// Create and start the runtime with explicit setup options and a preflight report
+    /// already obtained from [`Self::preflight`], avoiding a redundant Docker engine
+    /// inspection while still re-verifying locks, configuration, and container absence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid option bounds, failed or mismatched preflight checks,
+    /// conflicting installations, or Docker and state-write failures. Existing volumes are
+    /// retained.
+    pub fn setup_with_preflight(
+        &self,
+        options: &SetupOptions<'_>,
+        preflight_report: Value,
+    ) -> Result<Value> {
+        self.setup_inner(options, Some(preflight_report))
+    }
+
+    fn setup_inner(
+        &self,
+        options: &SetupOptions<'_>,
+        preflight_report: Option<Value>,
+    ) -> Result<Value> {
         let &SetupOptions {
             image,
             source,
@@ -351,10 +376,19 @@ impl Manager {
         if std::env::var_os("DOCKER_HOST").is_some() && self.docker.context.is_none() {
             bail!("Create/select a named Docker context or pass --context when using DOCKER_HOST");
         }
-        let report = self.preflight()?;
+        let report = match preflight_report {
+            Some(report) => report,
+            None => self.preflight()?,
+        };
         if report["ready"] != true {
             bail!("Machine checks failed: {}", report["issues"]);
         }
+        if let Some(network) = report["network"].as_str() {
+            if network != self.network() {
+                bail!("Preflight report network '{network}' does not match this profile");
+            }
+        }
+        let engine_id = text(&report["engine_id"])?;
         let context = match &self.docker.context {
             Some(c) => c.clone(),
             None => self.docker.run(&s(&["context", "show"]))?,
@@ -415,7 +449,7 @@ impl Manager {
         let c = Config {
             schema_version: 1,
             context,
-            engine_id: text(&report["engine_id"])?,
+            engine_id,
             container: container.into(),
             volume: volume.into(),
             image: image_id.clone(),
@@ -2034,5 +2068,70 @@ Filesystem       1024-blocks      Used Available Capacity Mounted on
         // A non-empty volume must return None so container-based `stack.check_volume` runs.
         std::fs::write(dir.0.join(".network.json"), r#"{"network":"mainnet"}"#).unwrap();
         assert!(local_volume_capacity_from("x86_64", &vol, "bmi2 adx", |_| Some(space)).is_none());
+    }
+
+    #[test]
+    fn setup_with_preflight_validates_report_before_touching_docker() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "zovereign-preflight-check-{}-{}-{seq}",
+            std::process::id(),
+            epoch()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let manager = Manager::new(dir.0.clone(), Some("test-ctx".into())).unwrap();
+        let options = SetupOptions {
+            image: "candidate",
+            source: ImageSource::Local,
+            container: "zovereign",
+            volume: "zovereign-data",
+            grpc_port: 9067,
+            p2p_port: 8233,
+            download_workers: None,
+        };
+
+        let not_ready = manager
+            .setup_with_preflight(
+                &options,
+                json!({"ready": false, "network": "mainnet", "engine_id": "vm-1", "issues": ["too few CPUs"]}),
+            )
+            .unwrap_err();
+        assert!(
+            not_ready.to_string().contains("Machine checks failed"),
+            "{not_ready}"
+        );
+
+        let wrong_network = manager
+            .setup_with_preflight(
+                &options,
+                json!({"ready": true, "network": "testnet", "engine_id": "vm-1", "issues": []}),
+            )
+            .unwrap_err();
+        assert!(
+            wrong_network
+                .to_string()
+                .contains("does not match this profile"),
+            "{wrong_network}"
+        );
+
+        let missing_engine_id = manager
+            .setup_with_preflight(
+                &options,
+                json!({"ready": true, "network": "mainnet", "issues": []}),
+            )
+            .unwrap_err();
+        assert!(
+            missing_engine_id
+                .to_string()
+                .contains("Required Docker metadata is missing"),
+            "{missing_engine_id}"
+        );
     }
 }
