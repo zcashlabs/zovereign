@@ -2858,6 +2858,21 @@ def wait_for_zakura_height(zakura, target_height, waiting_since, timeout):
 
 
 def supervise(root, max_rpcs, max_scans, extra_args=(), prestager=None, cleanup_task=None):
+    try:
+        return _supervise_inner(
+            root,
+            max_rpcs,
+            max_scans,
+            extra_args=extra_args,
+            prestager=prestager,
+            cleanup_task=cleanup_task,
+        )
+    finally:
+        if prestager is not None:
+            prestager.close(remove_cache=False)
+
+
+def _supervise_inner(root, max_rpcs, max_scans, extra_args=(), prestager=None, cleanup_task=None):
     if prestager is not None and cleanup_task is None:
         prestager.notify_extraction_complete()
     index_dir = root / "ztreamer-index"

@@ -1984,12 +1984,15 @@ class SupervisorTests(unittest.TestCase):
                     def poll(self):
                         return None
 
-                with patch.object(stack.time, "monotonic", side_effect=lambda: clock[0]), \
-                        patch.object(stack.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
-                        patch.object(stack, "spawn", side_effect=lambda *_a, **_k: NeverExits()), \
-                        patch.object(stack, "blockchain_info", return_value={"chain": "main", "pruned": False, "blocks": 4100, "estimatedheight": 10000}):
-                    with self.assertRaisesRegex(stack.StackError, "RPC_READY_TIMEOUT"):
-                        stack.supervise(root, 32, 4, prestager=stale_prestage)
+                try:
+                    with patch.object(stack.time, "monotonic", side_effect=lambda: clock[0]), \
+                            patch.object(stack.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                            patch.object(stack, "spawn", side_effect=lambda *_a, **_k: NeverExits()), \
+                            patch.object(stack, "blockchain_info", return_value={"chain": "main", "pruned": False, "blocks": 4100, "estimatedheight": 10000}):
+                        with self.assertRaisesRegex(stack.StackError, "RPC_READY_TIMEOUT"):
+                            stack.supervise(root, 32, 4, prestager=stale_prestage)
+                finally:
+                    stale_prestage.close(remove_cache=True)
 
     def test_defer_import_fsync_stages_eatmydata_flushes_and_restarts_durable_ztreamerd(self):
         with tempfile.TemporaryDirectory() as temporary:
