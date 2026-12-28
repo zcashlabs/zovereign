@@ -1513,6 +1513,9 @@ class RealBinaryTests(unittest.TestCase):
         version = subprocess.run(["ztreamerd", "--version"], text=True, capture_output=True, timeout=10)
         self.assertEqual(version.returncode, 0, version.stderr)
         self.assertIn("ztreamerd", version.stdout)
+        help_out = subprocess.run(["ztreamerd", "--help"], text=True, capture_output=True, timeout=10)
+        self.assertEqual(help_out.returncode, 0, help_out.stderr)
+        self.assertIn("--index-only", help_out.stdout)
         if shutil.which("eatmydata"):
             wrapped = subprocess.run(["eatmydata", "ztreamerd", "--version"], text=True, capture_output=True, timeout=10)
             self.assertEqual(wrapped.returncode, 0, wrapped.stderr)
@@ -2010,17 +2013,22 @@ class SupervisorTests(unittest.TestCase):
             progress_events = []
 
             class FakeChild:
-                def __init__(self, label, exit_after=None):
+                def __init__(self, label, exit_after=None, exit_code=1):
                     self.label = label
                     self.exit_after = exit_after
+                    self.exit_code = exit_code
+                    self.returncode = None
 
                 def poll(self):
-                    return 1 if (self.exit_after is not None and clock[0] >= self.exit_after) else None
+                    if self.exit_after is not None and clock[0] >= self.exit_after:
+                        self.returncode = self.exit_code
+                        return self.exit_code
+                    return None
 
             children = [
                 FakeChild("zakura"),
-                FakeChild("ztreamer-staged"),
-                FakeChild("ztreamer-durable", exit_after=4.0),
+                FakeChild("ztreamer-staged", exit_after=1.0, exit_code=0),
+                FakeChild("ztreamer-durable", exit_after=4.0, exit_code=1),
             ]
 
             def fake_spawn(cmd_args, **_kw):
@@ -2058,11 +2066,13 @@ class SupervisorTests(unittest.TestCase):
             durable_cmd = spawned[2][1]
             self.assertEqual(staged_cmd[0], "/usr/bin/eatmydata")
             self.assertEqual(staged_cmd[1], "ztreamerd")
+            self.assertIn("--index-only", staged_cmd)
             self.assertEqual(staged_cmd[staged_cmd.index("--index-dir") + 1], str(index_dir / stack.ZTREAMER_STAGING_DIR))
             self.assertEqual(durable_cmd[0], "ztreamerd")
             self.assertNotIn("/usr/bin/eatmydata", durable_cmd)
+            self.assertNotIn("--index-only", durable_cmd)
             self.assertEqual(durable_cmd[durable_cmd.index("--index-dir") + 1], str(index_dir))
-            self.assertEqual(stopped, [(1.0, "ztreamer-staged", 30)])
+            self.assertEqual(stopped, [(1.0, "ztreamer-staged", 90)])
             # "ready" is NOT reported at t=1.0 during the eatmydata run — only at t=2.0 once
             # the durable non-eatmydata ztreamerd passes health().
             ready_times = [t for t, ph, _svc, _f in progress_events if ph == "ready"]
@@ -2261,6 +2271,147 @@ class SupervisorTests(unittest.TestCase):
             # Warmup RPC connection-refused retries use 0.5s polls (reaching RPC ready at t=1.5s, not 2.0s).
             self.assertEqual(sleeps[:3], [0.5, 0.5, 0.5])
             self.assertEqual(clock[0], 1.5)
+
+    def test_sync_rate_early_ztreamer_launch_and_epoch_preserving_stall_recovery(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "bootstrap").mkdir()
+            (root / "ztreamer-index").mkdir()
+            prestager = stack.ZtreamerPrestage(root, "https://snapshot.ztreamer.sh/mainnet", 0)
+            prestager.sealed_through = 4000
+
+            clock = [0.0]
+            spawned = []
+            stopped = []
+
+            class FakeChild:
+                def __init__(self, label, exit_at=None, exit_code=1):
+                    self.label = label
+                    self.exit_at = exit_at
+                    self.exit_code = exit_code
+                    self.returncode = None
+
+                def poll(self):
+                    if self.exit_at is not None and clock[0] >= self.exit_at:
+                        self.returncode = self.exit_code
+                        return self.exit_code
+                    return None
+
+            kids = [
+                FakeChild("zakura"),
+                FakeChild("ztreamer-early", exit_at=6.0, exit_code=1),
+                FakeChild("ztreamer-resumed", exit_at=14.0, exit_code=1),
+            ]
+
+            def fake_spawn(cmd_args, **_kw):
+                child = kids.pop(0)
+                spawned.append((clock[0], child.label, list(cmd_args)))
+                return child
+
+            # At t=0: height 3000 (< 4000). At t=2: 3060 (+30 blk/s, sample 1).
+            # At t=4: 3120 (+30 blk/s, sample 2 -> ETA ~29s <= 180s -> launches ztreamerd early!).
+            # Then Zakura stalls at 3120 through t=8 while ztreamer-early exits(1) at t=6 (< 4000);
+            # supervise() must NOT kill zakura, must wait until Zakura reaches 4005 at t=10, and
+            # resume ztreamerd cleanly to reach ready at t=11.
+            def fake_blockchain_info():
+                if clock[0] < 2.0:
+                    h = 3000
+                elif clock[0] < 4.0:
+                    h = 3060
+                elif clock[0] < 10.0:
+                    h = 3120
+                else:
+                    h = 9998
+                return {
+                    "chain": "main",
+                    "pruned": False,
+                    "blocks": h,
+                    "estimatedheight": 10000,
+                }
+
+            def fake_health():
+                if clock[0] < 10.0:
+                    raise stack.StackError("Zakura is catching up to the network")
+                return 9997
+
+            with patch.dict(os.environ, {"DATA_DIR": str(root)}, clear=True), \
+                    patch.object(stack.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(stack.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                    patch.object(stack, "spawn", side_effect=fake_spawn), \
+                    patch.object(stack, "stop", side_effect=lambda p, grace=90: stopped.append((clock[0], p.label))), \
+                    patch.object(stack, "progress"), \
+                    patch.object(stack, "log"), \
+                    patch.object(stack, "blockchain_info", side_effect=fake_blockchain_info), \
+                    patch.object(stack, "health", side_effect=fake_health):
+                with self.assertRaisesRegex(stack.StackError, "ztreamerd exited"):
+                    stack.supervise(root, 32, 4, prestager=prestager)
+
+            self.assertEqual([(t, label) for t, label, _ in spawned], [
+                (0.0, "zakura"),
+                (4.0, "ztreamer-early"),
+                (10.0, "ztreamer-resumed"),
+            ])
+            self.assertEqual(stopped, [(6.0, "ztreamer-early")])
+
+    def test_prestage_dynamic_headroom_sendfile_fallback_and_auto_defer_fsync(self):
+        from urllib.request import Request as UrlRequest, urlopen as url_open
+
+        with tempfile.TemporaryDirectory() as temporary, publisher() as server:
+            root = Path(temporary)
+            (root / "bootstrap").mkdir()
+            index_dir = root / "ztreamer-index"
+            index_dir.mkdir()
+            manifest_rel, blobs, _, _, _ = self._populate_ztreamer_snapshot(server)
+            free_now = shutil.disk_usage(root).free
+            reserve = max(0, free_now - 64 * 1024 * 1024)
+
+            with patch.dict(os.environ, {"ZTREAMER_REPLICATE_FROM": server["url"] + "/mainnet"}, clear=True):
+                prestager = stack.create_ztreamer_prestage(root, reserve)
+                self.assertIsNotNone(prestager)
+                try:
+                    # Initially 0 bytes extracted of a large archive -> headroom blocks blob caching.
+                    prestager.begin_during_extraction(
+                        compressed_archive_bytes=free_now,
+                        compressed_bytes_fed=0,
+                        archive_bytes_written=free_now,
+                    )
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and not (prestager.cache_dir / manifest_rel).is_file():
+                        time.sleep(0.05)
+                    time.sleep(0.15)
+                    self.assertEqual(list((prestager.cache_dir / "ranges").glob("*.bin")), [])
+
+                    # Once 99.99% of the archive is already extracted on disk, remaining headroom shrinks
+                    # below the 64 MiB free margin and pre-staging unblocks BEFORE .part unlink!
+                    prestager.update_extraction_progress(
+                        compressed_bytes_fed=max(0, free_now - 1024 * 1024),
+                        archive_bytes_written=free_now,
+                    )
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if len(list((prestager.cache_dir / "ranges").glob("*.bin"))) == len(blobs):
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(len(list((prestager.cache_dir / "ranges").glob("*.bin"))), len(blobs))
+
+                    # Verify _serve_cached falls back cleanly when os.sendfile raises OSError (e.g. EINVAL).
+                    hit_rel = sorted(blobs.keys())[0]
+                    with patch.object(stack.os, "sendfile", side_effect=OSError(22, "Invalid argument")):
+                        with url_open(UrlRequest(f"{prestager.loopback_url}/{hit_rel}", headers={"Range": "bytes=16-63"}), timeout=5) as resp:
+                            self.assertEqual(resp.status, 206)
+                            self.assertEqual(resp.read(), blobs[hit_rel][16:64])
+                finally:
+                    prestager.close(remove_cache=True)
+
+            # Verify ZOVEREIGN_DEFER_IMPORT_FSYNC=auto / unset high-latency detection vs fast storage.
+            with patch.dict(os.environ, {"ZOVEREIGN_DEFER_IMPORT_FSYNC": "auto"}, clear=True):
+                with patch.object(stack, "probe_fsync_median_seconds", return_value=0.035):
+                    self.assertTrue(stack.defer_import_fsync_enabled(probe_dir=index_dir))
+                with patch.object(stack, "probe_fsync_median_seconds", return_value=0.002):
+                    self.assertFalse(stack.defer_import_fsync_enabled(probe_dir=index_dir))
+            with patch.dict(os.environ, {"ZOVEREIGN_DEFER_IMPORT_FSYNC": "0"}, clear=True):
+                with patch.object(stack, "probe_fsync_median_seconds", return_value=0.050):
+                    self.assertFalse(stack.defer_import_fsync_enabled(probe_dir=index_dir))
 
 
 if __name__ == "__main__":
