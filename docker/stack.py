@@ -37,7 +37,7 @@ ZTREAMER_EXTRACT_HEADROOM_FACTOR = 1.6
 ZTREAMER_DISK_PROBE_BYTES = 64 * 1024 * 1024
 ZTREAMER_MANIFEST_RE = re.compile(r"^manifests/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z\.json$")
 ZTREAMER_RANGE_RE = re.compile(r"^ranges/[0-9]+-[0-9a-f]{8}\.bin$")
-HTTP_USER_AGENT = "zovereign/1.10"
+HTTP_USER_AGENT = "zovereign/1.11"
 RPC_URL = "http://127.0.0.1:8232"
 # Wallet server mode: Zakura's cookie, and the copy published for wallet servers.
 WALLET_RPC_DIR = Path("/wallet-rpc")

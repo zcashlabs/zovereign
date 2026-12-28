@@ -33,13 +33,14 @@ pub const SUPPORTED_ARCHITECTURES: &[&str] = &["x86_64", "amd64", "aarch64", "ar
 /// Maximum parallel HTTP range connections accepted by the snapshot downloader.
 pub const MAX_DOWNLOAD_WORKERS: u8 = 16;
 // Keep this approved runtime contract aligned with the root Dockerfile.
-const SUPPORTED_ZAKURA_VERSION: &str = "1.10.0";
+const SUPPORTED_ZAKURA_VERSION: &str = "1.11.0";
 const SUPPORTED_DATABASE_MAJOR: &str = "35";
-const SUPPORTED_ZTREAMER_VERSION: &str = "v0.4.4";
+const SUPPORTED_ZTREAMER_VERSION: &str = "v0.4.5";
 /// Earlier runtimes that share the supported database format, as
 /// `(zakura, database_major, ztreamer)`. `update` replaces them in place, and
 /// `rollback` may return to them, because neither changes the database.
-const IN_PLACE_PREDECESSORS: &[(&str, &str, &str)] = &[("1.9.3", "35", "v0.4.3-nu8")];
+const IN_PLACE_PREDECESSORS: &[(&str, &str, &str)] =
+    &[("1.9.3", "35", "v0.4.3-nu8"), ("1.10.0", "35", "v0.4.4")];
 const STATUS_SCRIPT: &str = "import json,pathlib,sys; sys.path.insert(0,'/opt/zovereign'); import stack; print(json.dumps(stack.status(pathlib.Path('/data'))) if hasattr(stack,'status') else json.dumps({'phase':'unknown','message':'This image predates structured status; use logs.'}))";
 const CAPACITY_SCRIPT: &str = "import json,shutil,pathlib,platform; d=shutil.disk_usage('/data'); c=pathlib.Path('/proc/cpuinfo').read_text(); print(json.dumps({'free_bytes':d.free,'total_bytes':d.total,'cpu_compatible':platform.machine() not in ('x86_64','amd64') or all(any(x==f for x in c.split()) for f in ('bmi2','adx'))}))";
 
@@ -1745,7 +1746,7 @@ fn query_path_disk_space(path: &std::path::Path) -> Option<DiskSpace> {
 mod tests {
     use super::*;
     fn image() -> Value {
-        json!({"Config":{"Env":["ZAKURA_VERSION=1.10.0","ZAKURA_DB_MAJOR=35","ZTREAMER_VERSION=v0.4.4","DATA_DIR=/data"],"Entrypoint":["/usr/bin/tini","--","python3","/opt/zovereign/stack.py"],"Cmd":["run"]}})
+        json!({"Config":{"Env":["ZAKURA_VERSION=1.11.0","ZAKURA_DB_MAJOR=35","ZTREAMER_VERSION=v0.4.5","DATA_DIR=/data"],"Entrypoint":["/usr/bin/tini","--","python3","/opt/zovereign/stack.py"],"Cmd":["run"]}})
     }
     fn container() -> Value {
         let mut i = image();
@@ -1839,40 +1840,48 @@ mod tests {
 
     #[test]
     fn same_format_predecessor_updates_in_place_and_only_forward() {
-        let previous = contract("1.9.3", "35", "v0.4.3-nu8");
+        let older = contract("1.9.3", "35", "v0.4.3-nu8");
+        let previous = contract("1.10.0", "35", "v0.4.4");
         let supported = supported_contract();
-        assert!(in_place(&previous, &supported));
+        for pred in [&older, &previous] {
+            assert!(in_place(pred, &supported));
+            assert!(in_place(pred, pred));
+            assert!(!in_place(&supported, pred), "update never downgrades");
+        }
         assert!(in_place(&supported, &supported));
-        assert!(in_place(&previous, &previous));
-        assert!(!in_place(&supported, &previous), "update never downgrades");
+        assert!(
+            !in_place(&previous, &older),
+            "update never downgrades between predecessors"
+        );
         let legacy = contract("1.9.0", "32", "v0.2.0");
         assert!(
             !in_place(&legacy, &supported),
             "format 32 needs the copy migration"
         );
-        assert!(!in_place(&previous, &contract("1.10.0", "36", "v0.4.4")));
-        assert!(!in_place(
-            &previous,
-            &contract("1.10.0", "35", "v0.4.3-nu8")
-        ));
+        assert!(!in_place(&previous, &contract("1.11.0", "36", "v0.4.5")));
+        assert!(!in_place(&previous, &contract("1.11.0", "35", "v0.4.4")));
     }
     #[test]
     fn a_same_format_predecessor_installation_stays_manageable() {
-        let mut i = container();
-        for entry in i["Config"]["Env"].as_array_mut().unwrap() {
-            match entry.as_str().unwrap() {
-                e if e.starts_with("ZAKURA_VERSION=") => *entry = json!("ZAKURA_VERSION=1.9.3"),
-                e if e.starts_with("ZTREAMER_VERSION=") => {
-                    *entry = json!("ZTREAMER_VERSION=v0.4.3-nu8")
+        for (zakura, ztreamer) in [("1.9.3", "v0.4.3-nu8"), ("1.10.0", "v0.4.4")] {
+            let mut i = container();
+            for entry in i["Config"]["Env"].as_array_mut().unwrap() {
+                match entry.as_str().unwrap() {
+                    e if e.starts_with("ZAKURA_VERSION=") => {
+                        *entry = json!(format!("ZAKURA_VERSION={zakura}"))
+                    }
+                    e if e.starts_with("ZTREAMER_VERSION=") => {
+                        *entry = json!(format!("ZTREAMER_VERSION={ztreamer}"))
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            assert_eq!(validate_installation(&i).unwrap(), "zovereign-data");
+            assert!(
+                validate_supported_runtime(&i).is_err(),
+                "setup still requires the supported runtime"
+            );
         }
-        assert_eq!(validate_installation(&i).unwrap(), "zovereign-data");
-        assert!(
-            validate_supported_runtime(&i).is_err(),
-            "setup still requires the supported runtime"
-        );
     }
 
     #[test]

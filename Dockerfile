@@ -4,8 +4,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libclang-dev protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-# v0.4.4 (embeds Zakura 1.10.0); build natively for each target architecture from the pinned source archive.
-ADD --checksum=sha256:c8a420ffd1925ffdc5437a0ccefefd760ec02f35ae9ff516f8848d4ad9a356f0 https://codeload.github.com/zcashlabs/ztreamer/tar.gz/121360607b4a5a15a5bfff57fd558a1f10d9a80e /tmp/ztreamer.tar.gz
+# v0.4.5 (embeds Zakura 1.11.0); build natively for each target architecture from the pinned source archive.
+ADD --checksum=sha256:9c45f022563ec4bc139a250c2847924b0a6192d97af085a43cf2bc17694f3d4f https://codeload.github.com/zcashlabs/ztreamer/tar.gz/6fe91728acb7d95765d7c1d0ea295c1041af5fc5 /tmp/ztreamer.tar.gz
 RUN tar -xzf /tmp/ztreamer.tar.gz --strip-components=1 -C /src \
     && rm /tmp/ztreamer.tar.gz
 ARG ZTREAMER_PROFILE=maxperf
@@ -20,7 +20,7 @@ RUN rustc --edition=2021 -D warnings -C opt-level=3 -C strip=symbols \
     && rm /tmp/extract.rs
 
 FROM fullstorydev/grpcurl:v1.9.3@sha256:085e183ca334eb4e81ca81ee12cbb2b2737505d1d77f5e33dabc5d066593d998 AS grpcurl
-FROM zakuracore/zakura:1.10.0@sha256:984265446e90b9b8a12ad9f4834161314a0b29cfd185660a2ec55ad5abd29b31
+FROM zakuracore/zakura:1.11.0@sha256:9ef71f74ff7dc8d934fda47f48d3389eb4743b55851985facd0cc51da0de0a5e
 
 USER root
 RUN apt-get update \
@@ -33,9 +33,9 @@ COPY docker/stack.py /opt/zovereign/stack.py
 RUN zakurad --version && ztreamerd --version && zovereign-extract --version && grpcurl --version && eatmydata true
 
 ENV DATA_DIR=/data \
-    ZAKURA_VERSION=1.10.0 \
+    ZAKURA_VERSION=1.11.0 \
     ZAKURA_DB_MAJOR=35 \
-    ZTREAMER_VERSION=v0.4.4 \
+    ZTREAMER_VERSION=v0.4.5 \
     PYTHONUNBUFFERED=1
 WORKDIR /opt/zovereign
 VOLUME ["/data"]

@@ -123,8 +123,8 @@ Zakura and grpcurl use pinned multi-platform upstream images. A prerelease Ztrea
 the stable channel. CI leaves the latest tag unchanged and blocks a stable release.
 See [NU8 acceptance](docs/testing/nu8.md) before changing the pin.
 
-Both architectures compile Ztreamer v0.4.4 from the same commit
-(`121360607b4a5a15a5bfff57fd558a1f10d9a80e`) with Rust (`rust:1.99-bookworm`
+Both architectures compile Ztreamer v0.4.5 from the same commit
+(`6fe91728acb7d95765d7c1d0ea295c1041af5fc5`) with Rust (`rust:1.99-bookworm`
 pinned by digest) using `--profile maxperf`. The Dockerfile verifies the source
 tarball's SHA-256 and builds `ztreamerd` with `--locked` against upstream
 `Cargo.lock`. Preserve the release version, commit, and tarball SHA-256 metadata

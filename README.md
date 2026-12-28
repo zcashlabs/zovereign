@@ -121,7 +121,7 @@ zovereign --testnet status --watch
 
 ```text
               ┌─────────────── zovereign container ───────────────┐
-Zcash peers ──┤► Zakura 1.10.0 ─── private RPC ──► ztreamer v0.4.4 ├──► your wallet
+Zcash peers ──┤► Zakura 1.11.0 ─── private RPC ──► ztreamer v0.4.5 ├──► your wallet
         :8233 │  full archive node                compact blocks  │ :9067
               └──────────────── one data volume ──────────────────┘
 ```
@@ -160,11 +160,11 @@ Snapshots save days of syncing, but the chain history in them comes from their p
 
 ## NU8 and updates
 
-NU8 has been active on Mainnet since block **3,685,000** and on public Testnet since block **4,726,000**. The current runtime, Zakura 1.10.0 (database format 35), supports Mainnet through block **3,728,739**.
+NU8 has been active on Mainnet since block **3,685,000** and on public Testnet since block **4,726,000**. The current runtime, Zakura 1.11.0 (database format 35), supports Mainnet through block **3,752,904**.
 
 | Your node | Do this |
 | --- | --- |
-| Zakura 1.9.3 (format 35) | Run `zovereign update`. It updates in place on the same volume |
+| Zakura 1.10.0 or 1.9.3 (format 35) | Run `zovereign update`. It updates in place on the same volume |
 | Database format 32 | Follow the [NU8 upgrade guide](docs/testing/nu8.md) |
 
 ## Benchmarks
