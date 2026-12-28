@@ -67,14 +67,15 @@ and builds the wallet index locally. Use the separate Testnet profile in the
    archive is used instead. Fail before downloading if no compatible archive is
    listed. Check the selected entry's height, checksum, URL, and size before use.
 3. Pin the selected manifest in `/data/bootstrap/zakura.json`. Download using
-   256 MiB HTTP ranges (`64 MiB` across the final `2 GiB` tail, with straggler
-   hedging) over eight persistent keep-alive HTTP(S) worker connections by
-   default, striping and failing over across all validated mirror URLs listed in
-   the entry's `urls` field. Returned HTTP status codes, range offsets, and byte
-   lengths are verified before writing directly into the `.part` archive.
-   Completed byte intervals (including out-of-order ranges) persist across
-   restarts so resuming continues that same snapshot without re-downloading
-   finished ranges, even if the publisher's `latest` entry has changed.
+   128 MiB HTTP ranges (`64 MiB` across the final `2 GiB` tail, with mid-stream
+   frontier and tail straggler hedging) over eight persistent keep-alive HTTP(S)
+   worker connections by default, striping and failing over across all validated
+   mirror URLs listed in the entry's `urls` field. Returned HTTP status codes,
+   range offsets, and byte lengths are verified before writing directly into the
+   `.part` archive. Completed byte intervals (including out-of-order ranges)
+   persist across restarts so resuming continues that same snapshot without
+   re-downloading finished ranges, even if the publisher's `latest` entry has
+   changed.
 4. Stream contiguous ordered download bytes simultaneously through incremental
    SHA-256 verification and `zstd` + the bundled `zovereign-extract` native
    helper into a quarantined staging directory (`/data/bootstrap/zakura.restore`),
@@ -161,7 +162,7 @@ exit, not to an `unhealthy` status.
 | `ZTREAMER_REPLICATE_FROM` | `https://snapshot.ztreamer.sh/mainnet` | Signed ztreamer snapshot URL for initial LMDB import. An empty value selects the published mainnet snapshot. |
 | `ZTREAMER_SNAPSHOT_KEY` | unset | Optional hex-encoded Ed25519 public key overriding ztreamer's built-in mainnet snapshot key. |
 | `ZTREAMER_INDEX_MAP_SIZE` | unset | Optional positive integer LMDB map size in bytes passed to `ztreamerd --index-map-size`. |
-| `DOWNLOAD_CHUNK_MIB` | `256` | Size of each retryable HTTP range for Zakura bootstrap. |
+| `DOWNLOAD_CHUNK_MIB` | `128` | Size of each retryable HTTP range for Zakura bootstrap. |
 | `ZOVEREIGN_MAX_ACTIVE_RPCS` | `32` | Maximum concurrent HTTP/2 gRPC streams per connection (`ztreamerd --grpc-max-concurrent-streams`). Maximum 4096. |
 | `ZOVEREIGN_MAX_BLOCK_SCANS` | `4` | Maximum concurrent `GetBlockRange` streams (`ztreamerd --max-concurrent-blockrange`). Must be at least 1 and strictly below `ZOVEREIGN_MAX_ACTIVE_RPCS`. |
 | `DOWNLOAD_WORKERS` | `8` | Parallel range requests, from 1 to 16. Completed ranges (including out-of-order ranges) persist across restarts; only unfinished in-flight ranges retry. |

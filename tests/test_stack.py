@@ -537,6 +537,7 @@ class BootstrapTests(unittest.TestCase):
             stack.download(item, source, 2048, 0, workers=16)
             self.assertEqual(source.read_bytes(), server["files"]["/node.tar.zst"])
             self.assertEqual(stack.DEFAULT_DOWNLOAD_WORKERS, 8)
+            self.assertEqual(stack.DEFAULT_DOWNLOAD_CHUNK_MIB, 128)
 
     def test_persistent_http11_connections_reuse_single_socket_and_follow_redirects_without_subprocesses(self):
         payload = os.urandom(32768)
@@ -656,6 +657,128 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(part.read_bytes(), expected)
             fast_ranges = {rng for path, rng in fast_server["requests"] if path == "/node.tar.zst"}
             self.assertIn(held_range, fast_ranges)
+
+        # Mid-download frontier hedging + single-winner arbitration: chunk 0 stalls on slow_server
+        # while chunks 1..7 still remain in todo; sibling worker hedges chunk 0 mid-download via
+        # fast_server without waiting for todo to empty, and late duplicate completion is ignored.
+        with publisher() as slow_server, publisher() as fast_server:
+            big_archive = archive({
+                "state/v35/mainnet/CURRENT": b"MANIFEST-000001\n",
+                "state/v35/mainnet/MANIFEST-000001": b"manifest",
+                "state/v35/mainnet/000001.sst": os.urandom(32 * 1024),
+                **{
+                    f"state/v35/mainnet/static_files/static_file_transactions_1_499999{ext}": b"fixture"
+                    for ext in ("", ".conf", ".off", ".blk", ".sum")
+                },
+            })
+            node_info = {
+                "network": "mainnet",
+                "snapshot_kind": "archive",
+                "roles": ["latest"],
+                "height": 100,
+                "zakura_version": "1.11.0",
+                "db_major": 35,
+                "size_bytes": len(big_archive),
+                "sha256": hashlib.sha256(big_archive).hexdigest(),
+                "url": slow_server["url"] + "/big.tar.zst",
+                "urls": [
+                    slow_server["url"] + "/big.tar.zst",
+                    fast_server["url"] + "/big.tar.zst",
+                ],
+            }
+            slow_server["files"].update({"/big.tar.zst": big_archive, "/big.json": json.dumps([node_info]).encode()})
+            fast_server["files"]["/big.tar.zst"] = big_archive
+            slow_server["hold_range"] = "bytes=0-2047"
+            item = stack.choose_snapshot("zakura", slow_server["url"] + "/big.json")
+            frontier_part = self.root / "bootstrap/frontier-hedged.tar.zst.part"
+            frontier_staging = self.root / "bootstrap/frontier-restore"
+            frontier_staging.mkdir()
+            extractor = stack.StreamExtractor("zakura", frontier_staging, 0)
+            t0 = time.monotonic()
+            try:
+                # Cap HASH_CACHE_BYTES to 2 chunks (4096 B) to simultaneously exercise contiguous-window
+                # RAM admission + eviction of farther out-of-order chunks + decoupled extractor feeder.
+                with patch.object(stack, "FRONTIER_STALL_HEDGE_SECONDS", 0.05), \
+                        patch.object(stack, "HASH_CACHE_BYTES", 4096):
+                    extracted = stack.download(
+                        item,
+                        frontier_part,
+                        2048,
+                        0,
+                        workers=2,
+                        stream_extractor=extractor,
+                    )
+            finally:
+                slow_server["hold_release"].set()
+                extractor.abort()
+            self.assertTrue(extracted)
+            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertEqual(frontier_part.read_bytes(), big_archive)
+            self.assertTrue(stack.valid_database("zakura", frontier_staging))
+            fast_frontier_ranges = {rng for path, rng in fast_server["requests"] if path == "/big.tar.zst"}
+            self.assertIn("bytes=0-2047", fast_frontier_ranges)
+
+    def test_contiguous_ram_priority_evicts_far_chunks_and_pipe_enlargement_handles_eperm(self):
+        # Verify try_enlarge_pipe falls back through halving sizes and ignores EPERM gracefully.
+        if sys.platform == "linux":
+            fcntl_calls = []
+
+            def fake_fcntl(fd, cmd, arg=0):
+                fcntl_calls.append((cmd, arg))
+                if arg > 262144:
+                    raise PermissionError(1, "Operation not permitted")
+                return arg
+
+            r_fd, w_fd = os.pipe()
+            try:
+                with os.fdopen(w_fd, "wb") as w_pipe, patch.object(stack.fcntl, "fcntl", side_effect=fake_fcntl):
+                    stack.try_enlarge_pipe(w_pipe, target_bytes=1048576)
+            finally:
+                os.close(r_fd)
+            self.assertEqual(
+                fcntl_calls,
+                [
+                    (stack.LINUX_F_SETPIPE_SZ, 1048576),
+                    (stack.LINUX_F_SETPIPE_SZ, 524288),
+                    (stack.LINUX_F_SETPIPE_SZ, 262144),
+                ],
+            )
+
+        # Verify contiguous-window RAM priority: hold chunk 0 until chunks 1 and 2 finish and fill
+        # HASH_CACHE_BYTES (4096 B), then release chunk 0 and confirm chunk 0 evicts chunk 2 from
+        # ready_ram_ranges so offset 0 is hashed directly from RAM (0 pread calls at offset 0).
+        with publisher() as server:
+            fixtures(server)
+            item = stack.choose_snapshot("zakura", server["url"] + "/node.json")
+            source = self.root / "bootstrap/priority-ram.tar.zst.part"
+            server["hold_range"] = "bytes=0-2047"
+            pread_offsets = []
+            real_pread = os.pread
+
+            def spy_pread(fd, count, offset):
+                pread_offsets.append(offset)
+                return real_pread(fd, count, offset)
+
+            def release_after_later_chunks():
+                self.assertTrue(server["hold_entered"].wait(timeout=5))
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    reqs = {rng for p, rng in server["requests"] if p == "/node.tar.zst"}
+                    if {"bytes=2048-4095", "bytes=4096-6143"}.issubset(reqs):
+                        time.sleep(0.03)
+                        server["hold_release"].set()
+                        return
+                    time.sleep(0.01)
+                server["hold_release"].set()
+
+            helper = threading.Thread(target=release_after_later_chunks, daemon=True)
+            helper.start()
+            with patch.object(stack, "HASH_CACHE_BYTES", 4096), \
+                    patch.object(stack.os, "pread", side_effect=spy_pread):
+                stack.download(item, source, 2048, 0, workers=3)
+            helper.join(timeout=5)
+            self.assertEqual(source.read_bytes(), server["files"]["/node.tar.zst"])
+            self.assertNotIn(0, pread_offsets, f"frontier chunk 0 should stay in RAM via eviction, saw pread at {pread_offsets}")
 
     def test_multi_mirror_striping_validation_and_automatic_503_failover(self):
         with publisher() as mirror_a, publisher() as mirror_b:

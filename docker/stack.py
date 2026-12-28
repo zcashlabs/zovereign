@@ -56,15 +56,20 @@ STARTUP_HEALTH_INTERVAL = 2
 STEADY_HEALTH_INTERVAL = 30
 DEFAULT_DOWNLOAD_WORKERS = 8
 MAX_DOWNLOAD_WORKERS = 16
+DEFAULT_DOWNLOAD_CHUNK_MIB = 128
 DOWNLOAD_BUFFER_BYTES = 1024 * 1024
 DOWNLOAD_CONNECT_TIMEOUT = 20
 DOWNLOAD_READ_TIMEOUT = 60
 TAIL_WINDOW_BYTES = 2 * 1024**3
 TAIL_CHUNK_BYTES = 64 * 1024 * 1024
+FRONTIER_STALL_HEDGE_SECONDS = 5.0
 STRAGGLER_HEDGE_SECONDS = 15.0
 MIRROR_MAX_COOLDOWN_SECONDS = 30.0
 HASH_CACHE_BYTES = 512 * 1024 * 1024
 HASH_READ_BYTES = 8 * 1024 * 1024
+EXTRACTOR_QUEUE_BYTES = 64 * 1024 * 1024
+LINUX_F_SETPIPE_SZ = 1031
+STREAM_PIPE_BYTES = 1024 * 1024
 CHECKPOINT_BYTES = 2 * 1024**3
 SPARSE_PUNCH_BYTES = 16 * 1024 * 1024
 SPARSE_PUNCH_ALIGN = 4096
@@ -895,6 +900,7 @@ def download(
         stop_event = threading.Event()
         active_clients = {}
         inflight_ranges = {}
+        claimed_winners = set()
         ready_ram_ranges = {}
         ram_budget_used = 0
         hashed_offset = 0
@@ -904,8 +910,14 @@ def download(
         digest = hashlib.sha256()
         first_error = None
         extract_error = None
+        extract_lock = threading.Lock()
+        extract_cond = threading.Condition(extract_lock)
+        extract_queue = deque()
+        extract_queued_bytes = 0
+        hasher_finished = False
         threads = []
         hasher_thread = None
+        extractor_thread = None
         pool_size = min(workers, max(len(todo), min(workers, 2) if len(mirrors.urls) > 1 else len(todo)))
         archive_fd = os.open(archive, os.O_RDWR | os.O_CREAT, 0o644)
         # Record verified intervals before any out-of-order pwrite extends the file length.
@@ -928,15 +940,35 @@ def download(
                 done, estimate = snapshot
                 progress("downloading", service, completed_bytes=done, total_bytes=size, **estimate)
 
+        def evict_farther_ready_ram_locked(min_evict_above, needed_bytes):
+            """Free cached RAM from already-persisted higher-offset chunks so a nearer chunk fits."""
+            nonlocal ram_budget_used
+            if ram_budget_used + needed_bytes <= HASH_CACHE_BYTES:
+                return True
+            evictable = sorted((s for s in ready_ram_ranges if s > min_evict_above), reverse=True)
+            freed = 0
+            available = HASH_CACHE_BYTES - ram_budget_used
+            if available + sum(ready_ram_ranges[s][0] - s for s in evictable) < needed_bytes:
+                return False
+            for hi_start in evictable:
+                hi_end, _ = ready_ram_ranges.pop(hi_start)
+                span = hi_end - hi_start
+                ram_budget_used = max(0, ram_budget_used - span)
+                freed += span
+                if ram_budget_used + needed_bytes <= HASH_CACHE_BYTES:
+                    return True
+            return ram_budget_used + needed_bytes <= HASH_CACHE_BYTES
+
         def record_chunk_written(start, buf, mem_chunks, mem_bytes):
-            """Update live byte progress and opportunistically retain in-RAM bytes for inline SHA-256."""
+            """Update live byte progress and prioritize contiguous-window RAM caching for inline SHA-256."""
             nonlocal inflight_bytes, ram_budget_used
             length = len(buf)
             with state_lock:
                 inflight_bytes = max(0, inflight_bytes + length)
                 pending_progress = claim_progress_snapshot(force=False)
                 if mem_chunks is not None:
-                    if start >= hashed_offset and ram_budget_used + length <= HASH_CACHE_BYTES:
+                    in_window = hashed_offset <= start < hashed_offset + max(HASH_CACHE_BYTES, 1)
+                    if in_window and evict_farther_ready_ram_locked(start, length):
                         ram_budget_used += length
                         mem_bytes += length
                         mem_chunks.append(buf)
@@ -987,14 +1019,55 @@ def download(
             for client in clients:
                 client.abort()
 
-        def feed_stream_extractor(buf):
-            nonlocal extract_error, first_error
-            if stream_extractor is None or extract_error is not None:
+        def enqueue_for_extractor(buf, end_off, committed_snap, notify_prestage):
+            nonlocal extract_queued_bytes
+            if stream_extractor is None:
                 return
+            length = len(buf)
+            with extract_cond:
+                while (
+                    extract_queued_bytes >= EXTRACTOR_QUEUE_BYTES
+                    and extract_error is None
+                    and not stop_event.is_set()
+                ):
+                    extract_cond.wait(timeout=0.2)
+                if extract_error is not None or stop_event.is_set():
+                    return
+                extract_queue.append((buf, end_off, committed_snap, notify_prestage))
+                extract_queued_bytes += length
+                extract_cond.notify_all()
+
+        def extractor_feeder():
+            nonlocal extract_error, first_error, extract_queued_bytes
             try:
-                stream_extractor.write(buf)
+                while not stop_event.is_set():
+                    item_to_feed = None
+                    with extract_cond:
+                        while not extract_queue and not hasher_finished and not stop_event.is_set():
+                            extract_cond.wait(timeout=0.2)
+                        if stop_event.is_set():
+                            return
+                        if extract_queue:
+                            item_to_feed = extract_queue.popleft()
+                        elif hasher_finished:
+                            return
+                    buf, end_off, committed_snap, notify_prestage = item_to_feed
+                    stream_extractor.write(buf)
+                    with extract_cond:
+                        extract_queued_bytes = max(0, extract_queued_bytes - len(buf))
+                        extract_cond.notify_all()
+                    if notify_prestage:
+                        prestager.update_extraction_progress(
+                            compressed_bytes_fed=end_off,
+                            archive_bytes_written=committed_snap,
+                        )
+                    maybe_reclaim_punched(end_off)
             except BaseException as err:
-                extract_error = err
+                with extract_cond:
+                    extract_error = err
+                    extract_queue.clear()
+                    extract_queued_bytes = 0
+                    extract_cond.notify_all()
                 should_abort = False
                 with hash_cond:
                     all_downloaded = committed_bytes == size
@@ -1008,7 +1081,7 @@ def download(
                     abort_all_clients()
 
         def hasher():
-            nonlocal hashed_offset, ram_budget_used, first_error
+            nonlocal hashed_offset, ram_budget_used, first_error, hasher_finished
             try:
                 while not stop_event.is_set() and hashed_offset < size:
                     ram_entry = None
@@ -1030,30 +1103,29 @@ def download(
                             continue
                     if ram_entry is not None:
                         end_off, chunks = ram_entry
-                        for buf in chunks:
+                        cursor_off = hashed_offset
+                        with hash_cond:
+                            committed_snap = committed_bytes
+                            notify_prestage = prestager is not None and prestage_started
+                        for idx, buf in enumerate(chunks):
                             if stop_event.is_set():
                                 return
                             digest.update(buf)
-                            feed_stream_extractor(buf)
+                            cursor_off += len(buf)
+                            is_last = idx + 1 == len(chunks)
+                            enqueue_for_extractor(buf, cursor_off, committed_snap, notify_prestage and is_last)
                             if stop_event.is_set():
                                 return
                         with hash_cond:
                             ram_budget_used = max(0, ram_budget_used - (end_off - hashed_offset))
                             hashed_offset = end_off
-                            committed_snap = committed_bytes
-                            notify_prestage = prestager is not None and prestage_started
-                        if notify_prestage:
-                            prestager.update_extraction_progress(
-                                compressed_bytes_fed=end_off,
-                                archive_bytes_written=committed_snap,
-                            )
-                        maybe_reclaim_punched(end_off)
+                        if stream_extractor is None:
+                            maybe_reclaim_punched(end_off)
                     elif pread_end > hashed_offset:
                         data = os.pread(archive_fd, pread_end - hashed_offset, hashed_offset)
                         if not data:
                             raise StackError(f"Unexpected end of archive while hashing {archive}")
                         digest.update(data)
-                        feed_stream_extractor(data)
                         if stop_event.is_set():
                             return
                         with hash_cond:
@@ -1061,12 +1133,9 @@ def download(
                             new_off = hashed_offset
                             committed_snap = committed_bytes
                             notify_prestage = prestager is not None and prestage_started
-                        if notify_prestage:
-                            prestager.update_extraction_progress(
-                                compressed_bytes_fed=new_off,
-                                archive_bytes_written=committed_snap,
-                            )
-                        maybe_reclaim_punched(new_off)
+                        enqueue_for_extractor(data, new_off, committed_snap, notify_prestage)
+                        if stream_extractor is None:
+                            maybe_reclaim_punched(new_off)
             except BaseException as error:
                 with hash_cond:
                     if first_error is None:
@@ -1074,15 +1143,20 @@ def download(
                     stop_event.set()
                     hash_cond.notify_all()
                 abort_all_clients()
+            finally:
+                with extract_cond:
+                    hasher_finished = True
+                    extract_cond.notify_all()
 
         def commit_finished_range(cur_start, cur_end, expected, written_direct, mem_chunks, mem_bytes, buffered_hedged=None):
             nonlocal inflight_bytes, completed, committed_bytes, ram_budget_used, bytes_since_checkpoint
             loser_client = None
             checkpoint_snapshot = None
             with hash_cond:
-                tracker = inflight_ranges.get((cur_start, cur_end))
-                if tracker is not None and tracker["done"]:
+                if (cur_start, cur_end) in claimed_winners:
                     return None
+                claimed_winners.add((cur_start, cur_end))
+                tracker = inflight_ranges.pop((cur_start, cur_end), None)
                 if tracker is not None:
                     tracker["done"] = True
                     loser_client = (
@@ -1090,7 +1164,6 @@ def download(
                         if buffered_hedged is None
                         else tracker["primary_client"]
                     )
-                    inflight_ranges.pop((cur_start, cur_end), None)
             if buffered_hedged is not None:
                 offset_cursor = cur_start
                 for piece in buffered_hedged:
@@ -1102,8 +1175,9 @@ def download(
                 inflight_bytes = max(0, inflight_bytes - written_direct)
                 completed = merge_intervals(completed + [[cur_start, cur_end + 1]])
                 committed_bytes = sum(hi - lo for lo, hi in completed)
+                in_window = hashed_offset <= cur_start < hashed_offset + max(HASH_CACHE_BYTES, 1)
                 if buffered_hedged is not None:
-                    if cur_start >= hashed_offset and ram_budget_used + expected <= HASH_CACHE_BYTES:
+                    if in_window and evict_farther_ready_ram_locked(cur_start, expected):
                         ram_budget_used += expected
                         ready_ram_ranges[cur_start] = (cur_end + 1, buffered_hedged)
                 elif mem_chunks is not None and mem_bytes == expected and cur_start >= hashed_offset:
@@ -1146,12 +1220,41 @@ def download(
                     now = time.monotonic()
                     hedge_max_bytes = max(chunk_bytes, TAIL_CHUNK_BYTES)
                     with hash_cond:
-                        if todo:
+                        frontier_offset = completed[0][1] if completed and completed[0][0] == 0 else 0
+                        if todo and (pool_size >= 3 or len(mirrors.urls) > 1):
+                            stall_limit = min(FRONTIER_STALL_HEDGE_SECONDS, STRAGGLER_HEDGE_SECONDS)
+                            frontier_candidates = [
+                                (rng, info)
+                                for rng, info in inflight_ranges.items()
+                                if rng[0] <= frontier_offset <= rng[1]
+                                and not info["done"]
+                                and not info["hedged"]
+                                and (rng[1] - rng[0] + 1) <= hedge_max_bytes
+                            ]
+                            if frontier_candidates:
+                                f_rng, f_info = frontier_candidates[0]
+                                f_span = f_rng[1] - f_rng[0] + 1
+                                since_byte = now - f_info["last_chunk_at"]
+                                elapsed_f = now - f_info["started_at"]
+                                ahead_done = any(lo > f_rng[1] for lo, _ in completed)
+                                stalled = since_byte >= stall_limit
+                                trailing = (
+                                    ahead_done
+                                    and elapsed_f >= stall_limit
+                                    and f_info["bytes_received"] < f_span // 2
+                                )
+                                if stalled or trailing:
+                                    f_info["hedged"] = True
+                                    hedge_client = PersistentRangeClient()
+                                    f_info["hedge_client"] = hedge_client
+                                    active_clients[f"hedge-{worker_id}"] = hedge_client
+                                    hedge_target = (f_rng[0], f_rng[1], f_info["mirror"], hedge_client)
+                        if hedge_target is None and todo:
                             claimed = todo.popleft()
                         if not todo and prestager is not None and not prestage_started:
                             prestage_started = True
                             trigger_prestage = (hashed_offset, committed_bytes)
-                        if claimed is None:
+                        if claimed is None and hedge_target is None:
                             candidates = [
                                 (rng, info)
                                 for rng, info in inflight_ranges.items()
@@ -1163,14 +1266,19 @@ def download(
                                 return
                             oldest_rng, oldest_info = min(candidates, key=lambda pair: pair[1]["started_at"])
                             elapsed_inflight = now - oldest_info["started_at"]
-                            if elapsed_inflight >= STRAGGLER_HEDGE_SECONDS:
+                            effective_hedge_wait = (
+                                min(FRONTIER_STALL_HEDGE_SECONDS, STRAGGLER_HEDGE_SECONDS)
+                                if oldest_rng[0] <= frontier_offset <= oldest_rng[1]
+                                else STRAGGLER_HEDGE_SECONDS
+                            )
+                            if elapsed_inflight >= effective_hedge_wait:
                                 oldest_info["hedged"] = True
                                 hedge_client = PersistentRangeClient()
                                 oldest_info["hedge_client"] = hedge_client
                                 active_clients[f"hedge-{worker_id}"] = hedge_client
                                 hedge_target = (oldest_rng[0], oldest_rng[1], oldest_info["mirror"], hedge_client)
                             else:
-                                wait_seconds = min(0.2, STRAGGLER_HEDGE_SECONDS - elapsed_inflight)
+                                wait_seconds = min(0.2, effective_hedge_wait - elapsed_inflight)
                                 hash_cond.wait(timeout=max(0.01, wait_seconds))
                     if trigger_prestage:
                         fed_now, written_now = trigger_prestage
@@ -1223,16 +1331,19 @@ def download(
                         mirror_url = mirrors.acquire(prefer_different_from=last_failed_mirror)
                         with hash_cond:
                             tracker = inflight_ranges.get((cur_start, cur_end))
-                            if tracker is not None and tracker["done"]:
+                            if (cur_start, cur_end) in claimed_winners or (tracker is not None and tracker["done"]):
                                 mirrors.release_success(mirror_url, 0, 1e-3)
                                 if attempt > 1:
                                     with state_lock:
                                         active_clients.pop(f"retry-{worker_id}", None)
                                     range_client.close()
                                 break
+                            started_now = time.monotonic()
                             if tracker is None:
                                 inflight_ranges[(cur_start, cur_end)] = {
-                                    "started_at": time.monotonic(),
+                                    "started_at": started_now,
+                                    "last_chunk_at": started_now,
+                                    "bytes_received": 0,
                                     "hedged": False,
                                     "done": False,
                                     "mirror": mirror_url,
@@ -1240,6 +1351,8 @@ def download(
                                     "hedge_client": None,
                                 }
                             else:
+                                tracker["last_chunk_at"] = started_now
+                                tracker["bytes_received"] = 0
                                 tracker["mirror"] = mirror_url
                                 tracker["primary_client"] = range_client
                         written = 0
@@ -1250,9 +1363,13 @@ def download(
                             def on_chunk(buf, rel_offset):
                                 nonlocal written, mem_chunks, mem_bytes
                                 with state_lock:
+                                    if (cur_start, cur_end) in claimed_winners:
+                                        raise StackError("Range completed by hedged sibling")
                                     trk = inflight_ranges.get((cur_start, cur_end))
                                     if trk is None or trk["done"]:
                                         raise StackError("Range completed by hedged sibling")
+                                    trk["bytes_received"] += len(buf)
+                                    trk["last_chunk_at"] = time.monotonic()
                                 pwrite_all(archive_fd, buf, cur_start + rel_offset)
                                 written += len(buf)
                                 mem_chunks, mem_bytes = record_chunk_written(
@@ -1273,7 +1390,11 @@ def download(
                             release_attempt_state(written, mem_bytes)
                             with hash_cond:
                                 trk = inflight_ranges.get((cur_start, cur_end))
-                                already_done = trk is None or trk["done"]
+                                already_done = (
+                                    (cur_start, cur_end) in claimed_winners
+                                    or trk is None
+                                    or trk["done"]
+                                )
                             if already_done:
                                 mirrors.release_success(mirror_url, 0, 1e-3)
                                 break
@@ -1316,6 +1437,9 @@ def download(
 
         discard_corrupt_partial = False
         try:
+            if stream_extractor is not None:
+                extractor_thread = threading.Thread(target=extractor_feeder, daemon=True)
+                extractor_thread.start()
             hasher_thread = threading.Thread(target=hasher, daemon=True)
             hasher_thread.start()
             for idx in range(pool_size):
@@ -1336,6 +1460,9 @@ def download(
             log(f"Verifying SHA-256 of {archive.name}")
             while hasher_thread.is_alive():
                 hasher_thread.join(timeout=0.1)
+            if extractor_thread is not None:
+                while extractor_thread.is_alive():
+                    extractor_thread.join(timeout=0.1)
             if first_error is not None:
                 if extract_error is first_error and str(first_error) == "Zstandard archive decompression failed":
                     discard_corrupt_partial = True
@@ -1348,11 +1475,16 @@ def download(
             with hash_cond:
                 workers_finished = True
                 hash_cond.notify_all()
+            with extract_cond:
+                hasher_finished = True
+                extract_cond.notify_all()
             abort_all_clients()
             for thread in threads:
                 thread.join(timeout=5)
             if hasher_thread is not None:
                 hasher_thread.join(timeout=5)
+            if extractor_thread is not None:
+                extractor_thread.join(timeout=5)
             try:
                 persist_intervals(
                     archive_fd,
@@ -1497,6 +1629,23 @@ def migration(source, destination, copy=False):
     return report
 
 
+def try_enlarge_pipe(pipe_obj, target_bytes=STREAM_PIPE_BYTES):
+    """Best-effort enlarge a Linux anonymous pipe buffer (ignoring EPERM/EINVAL)."""
+    if sys.platform != "linux" or pipe_obj is None:
+        return
+    try:
+        fd = pipe_obj.fileno()
+    except (OSError, ValueError):
+        return
+    size = target_bytes
+    while size >= 131072:
+        try:
+            fcntl.fcntl(fd, LINUX_F_SETPIPE_SZ, size)
+            return
+        except OSError:
+            size //= 2
+
+
 class StreamExtractor:
     """Stream compressed .tar.zst chunks directly into zstd and validated tar extraction."""
 
@@ -1525,6 +1674,8 @@ class StreamExtractor:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        try_enlarge_pipe(self.decompressor.stdin)
+        try_enlarge_pipe(self.decompressor.stdout)
         try:
             if self.extractor:
                 self.helper = spawn(
@@ -3121,7 +3272,10 @@ def run():
         write_json(root / ".network.json", {"network": network()})
     STATUS_ROOT = root
     progress("initializing")
-    chunk_bytes = positive_int(os.environ.get("DOWNLOAD_CHUNK_MIB", "256"), "DOWNLOAD_CHUNK_MIB") * 1024 * 1024
+    chunk_bytes = positive_int(
+        os.environ.get("DOWNLOAD_CHUNK_MIB", str(DEFAULT_DOWNLOAD_CHUNK_MIB)),
+        "DOWNLOAD_CHUNK_MIB",
+    ) * 1024 * 1024
     reserve_bytes = positive_int(os.environ.get("DISK_RESERVE_GIB", "20"), "DISK_RESERVE_GIB", minimum=0) * 1024**3
     positive_int(os.environ.get("RPC_READY_TIMEOUT", "86400"), "RPC_READY_TIMEOUT")
     sparse_reclaim_enabled()
