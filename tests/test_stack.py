@@ -718,6 +718,61 @@ class BootstrapTests(unittest.TestCase):
             fast_frontier_ranges = {rng for path, rng in fast_server["requests"] if path == "/big.tar.zst"}
             self.assertIn("bytes=0-2047", fast_frontier_ranges)
 
+        # Retry + concurrent hedge completion race: primary worker fails attempt 1 with HTTP 503
+        # on flaky_server and enters retry attempt 2 while a sibling worker hedges chunk 0 via
+        # fast_server (completing both during retry backoff AND during MirrorPool.acquire on
+        # attempt > 1). Regression test for nested state_lock/hash_cond self-deadlock.
+        with publisher() as flaky_server, publisher() as fast_server:
+            fixtures(flaky_server)
+            expected = flaky_server["files"]["/node.tar.zst"]
+            fast_server["files"]["/node.tar.zst"] = expected
+            flaky_server["fail_ranges"] = {"bytes=0-2047"}
+            item = stack.choose_snapshot("zakura", flaky_server["url"] + "/node.json")
+            item["urls"] = [
+                flaky_server["url"] + "/node.tar.zst",
+                fast_server["url"] + "/node.tar.zst",
+            ]
+            real_sleep = time.sleep
+            retry_entering_acquire = threading.Event()
+            hedge_committed = threading.Event()
+            original_acquire = stack.MirrorPool.acquire
+            original_release_cancel = stack.MirrorPool.release_cancel
+            cancel_calls = []
+
+            def synced_acquire(pool_self, prefer_different_from=None):
+                if prefer_different_from == flaky_server["url"] + "/node.tar.zst" and not retry_entering_acquire.is_set():
+                    # Pause primary worker's attempt 2 inside acquire() until the hedged sibling
+                    # finishes chunk 0, forcing attempt > 1 into the post-acquire already_completed path.
+                    retry_entering_acquire.set()
+                    hedge_committed.wait(timeout=2.0)
+                return original_acquire(pool_self, prefer_different_from=prefer_different_from)
+
+            def spy_release_cancel(pool_self, url):
+                cancel_calls.append(url)
+                return original_release_cancel(pool_self, url)
+
+            orig_pwrite = stack.pwrite_all
+
+            def notify_when_chunk0_written(fd, data, offset):
+                res = orig_pwrite(fd, data, offset)
+                if offset == 0:
+                    real_sleep(0.02)
+                    hedge_committed.set()
+                return res
+
+            race_part = self.root / "bootstrap/retry-hedge-race.tar.zst.part"
+            t0 = time.monotonic()
+            with patch.object(stack, "FRONTIER_STALL_HEDGE_SECONDS", 0.02), \
+                    patch.object(stack, "STRAGGLER_HEDGE_SECONDS", 0.02), \
+                    patch.object(stack.time, "sleep", side_effect=lambda _: real_sleep(0.005)), \
+                    patch.object(stack.MirrorPool, "acquire", autospec=True, side_effect=synced_acquire), \
+                    patch.object(stack.MirrorPool, "release_cancel", autospec=True, side_effect=spy_release_cancel), \
+                    patch.object(stack, "pwrite_all", side_effect=notify_when_chunk0_written):
+                stack.download(item, race_part, 2048, 0, workers=3)
+            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertEqual(race_part.read_bytes(), expected)
+            self.assertGreaterEqual(len(cancel_calls), 1)
+
     def test_contiguous_ram_priority_evicts_far_chunks_and_pipe_enlargement_handles_eperm(self):
         # Verify try_enlarge_pipe falls back through halving sizes and ignores EPERM gracefully.
         if sys.platform == "linux":
