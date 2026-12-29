@@ -684,6 +684,11 @@ class MirrorPool:
                 cooldown = min(MIRROR_MAX_COOLDOWN_SECONDS, 0.5 * (2 ** min(st["failures"], 6)))
                 st["cooldown_until"] = now + cooldown
 
+    def release_cancel(self, url):
+        with self.lock:
+            st = self.stats[url]
+            st["inflight"] = max(0, st["inflight"] - 1)
+
 
 class PersistentRangeClient:
     """Reusable HTTP/1.1 keep-alive range client per worker with instant socket abort."""
@@ -691,7 +696,7 @@ class PersistentRangeClient:
     def __init__(self, connect_timeout=DOWNLOAD_CONNECT_TIMEOUT, read_timeout=DOWNLOAD_READ_TIMEOUT):
         self.connect_timeout = connect_timeout
         self.read_timeout = read_timeout
-        self.ssl_ctx = ssl.create_default_context()
+        self.ssl_ctx = None
         self._lock = threading.Lock()
         self._conns = {}
         self._active_conn = None
@@ -710,7 +715,11 @@ class PersistentRangeClient:
                 return existing, True
             self._safe_close_conn(existing)
         if scheme == "https":
-            conn = HTTPSConnection(netloc, timeout=self.connect_timeout, context=self.ssl_ctx)
+            with self._lock:
+                if self.ssl_ctx is None:
+                    self.ssl_ctx = ssl.create_default_context()
+                ssl_ctx = self.ssl_ctx
+            conn = HTTPSConnection(netloc, timeout=self.connect_timeout, context=ssl_ctx)
         else:
             conn = HTTPConnection(netloc, timeout=self.connect_timeout)
         with self._lock:
@@ -915,7 +924,7 @@ def download(
         bytes_since_checkpoint = 0
         last_progress_at = 0.0
         started_at = time.monotonic()
-        state_lock = threading.Lock()
+        state_lock = threading.RLock()
         hash_cond = threading.Condition(state_lock)
         stop_event = threading.Event()
         active_clients = {}
@@ -1261,6 +1270,12 @@ def download(
                     direct_window = max(DIRECT_STREAM_WINDOW_BYTES, chunk_bytes)
                     with hash_cond:
                         frontier_offset = completed[0][1] if completed and completed[0][0] == 0 else 0
+                        total_new = max(0, committed_bytes - initial_committed)
+                        avg_worker_bps = (
+                            total_new / (max(now - started_at, 1e-3) * max(1, pool_size))
+                            if now - started_at >= 1.0 and total_new > 0
+                            else 0.0
+                        )
                         if todo and (pool_size >= 3 or len(mirrors.urls) > 1):
                             stall_limit = min(FRONTIER_STALL_HEDGE_SECONDS, STRAGGLER_HEDGE_SECONDS)
                             frontier_candidates = [
@@ -1276,12 +1291,14 @@ def download(
                                 f_span = f_rng[1] - f_rng[0] + 1
                                 since_byte = now - f_info["last_chunk_at"]
                                 elapsed_f = now - f_info["started_at"]
-                                ahead_done = any(lo > f_rng[1] for lo, _ in completed)
+                                ahead_bytes = sum(hi - lo for lo, hi in completed if lo > f_rng[1])
+                                f_bps = f_info["bytes_received"] / max(elapsed_f, 1e-3)
                                 stalled = since_byte >= stall_limit
                                 trailing = (
-                                    ahead_done
+                                    ahead_bytes >= max(f_span * 2, min(HASH_CACHE_BYTES // 2, size // 2))
                                     and elapsed_f >= stall_limit
                                     and f_info["bytes_received"] < f_span // 2
+                                    and (avg_worker_bps <= 0.0 or f_bps < 0.25 * avg_worker_bps)
                                 )
                                 if stalled or trailing:
                                     f_info["hedged"] = True
@@ -1313,20 +1330,33 @@ def download(
                                     return
                                 oldest_rng, oldest_info = min(candidates, key=lambda pair: pair[1]["started_at"])
                                 elapsed_inflight = now - oldest_info["started_at"]
+                                oldest_since_byte = now - oldest_info["last_chunk_at"]
+                                oldest_bps = oldest_info["bytes_received"] / max(elapsed_inflight, 1e-3)
                                 effective_hedge_wait = (
                                     min(FRONTIER_STALL_HEDGE_SECONDS, STRAGGLER_HEDGE_SECONDS)
                                     if oldest_rng[0] <= frontier_offset <= oldest_rng[1]
                                     else STRAGGLER_HEDGE_SECONDS
                                 )
-                                if elapsed_inflight >= effective_hedge_wait:
+                                should_tail_hedge = oldest_since_byte >= effective_hedge_wait or (
+                                    elapsed_inflight >= STRAGGLER_HEDGE_SECONDS
+                                    and (
+                                        len(mirrors.urls) > 1
+                                        or avg_worker_bps <= 0.0
+                                        or oldest_bps < 0.5 * avg_worker_bps
+                                    )
+                                )
+                                if should_tail_hedge:
                                     oldest_info["hedged"] = True
                                     hedge_client = PersistentRangeClient()
                                     oldest_info["hedge_client"] = hedge_client
                                     active_clients[f"hedge-{worker_id}"] = hedge_client
                                     hedge_target = (oldest_rng[0], oldest_rng[1], oldest_info["mirror"], hedge_client)
                                 else:
-                                    wait_seconds = min(0.2, effective_hedge_wait - elapsed_inflight)
-                                    hash_cond.wait(timeout=max(0.01, wait_seconds))
+                                    remaining_wait = effective_hedge_wait - oldest_since_byte
+                                    if remaining_wait <= 0:
+                                        remaining_wait = max(0.2, STRAGGLER_HEDGE_SECONDS - elapsed_inflight)
+                                    wait_seconds = min(0.2, max(0.01, remaining_wait))
+                                    hash_cond.wait(timeout=wait_seconds)
                     if trigger_prestage:
                         fed_now, written_now = trigger_prestage
                         prestager.begin_during_extraction(
@@ -1358,7 +1388,20 @@ def download(
                                 h_start, h_end, h_expected, 0, None, 0, buffered_hedged=pieces
                             )
                         except BaseException:
-                            mirrors.release_failure(mirror_url)
+                            with hash_cond:
+                                trk = inflight_ranges.get((h_start, h_end))
+                                already_done = (
+                                    (h_start, h_end) in claimed_winners
+                                    or trk is None
+                                    or trk["done"]
+                                )
+                                if not already_done and trk is not None and trk.get("hedge_client") is hedge_client:
+                                    trk["hedged"] = False
+                                    trk["hedge_client"] = None
+                            if already_done or stop_event.is_set():
+                                mirrors.release_cancel(mirror_url)
+                            else:
+                                mirrors.release_failure(mirror_url)
                         finally:
                             with state_lock:
                                 active_clients.pop(f"hedge-{worker_id}", None)
@@ -1371,108 +1414,113 @@ def download(
                     for attempt in range(1, 6):
                         if stop_event.is_set():
                             return
-                        range_client = PersistentRangeClient() if attempt > 1 else client
-                        if attempt > 1:
-                            with state_lock:
-                                active_clients[f"retry-{worker_id}"] = range_client
-                        mirror_url = mirrors.acquire(prefer_different_from=last_failed_mirror)
                         with hash_cond:
                             tracker = inflight_ranges.get((cur_start, cur_end))
                             if (cur_start, cur_end) in claimed_winners or (tracker is not None and tracker["done"]):
-                                mirrors.release_success(mirror_url, 0, 1e-3)
-                                if attempt > 1:
-                                    with state_lock:
-                                        active_clients.pop(f"retry-{worker_id}", None)
-                                    range_client.close()
                                 break
-                            started_now = time.monotonic()
-                            if tracker is None:
-                                inflight_ranges[(cur_start, cur_end)] = {
-                                    "started_at": started_now,
-                                    "last_chunk_at": started_now,
-                                    "bytes_received": 0,
-                                    "hedged": False,
-                                    "done": False,
-                                    "mirror": mirror_url,
-                                    "primary_client": range_client,
-                                    "hedge_client": None,
-                                }
-                            else:
-                                tracker["last_chunk_at"] = started_now
-                                tracker["bytes_received"] = 0
-                                tracker["mirror"] = mirror_url
-                                tracker["primary_client"] = range_client
-                        written = 0
-                        mem_chunks = []
-                        mem_bytes = 0
-                        t0 = time.monotonic()
+                        range_client = PersistentRangeClient() if attempt > 1 else client
                         try:
-                            def on_chunk(buf, rel_offset):
-                                nonlocal written, mem_chunks, mem_bytes
+                            if attempt > 1:
                                 with state_lock:
-                                    if (cur_start, cur_end) in claimed_winners:
-                                        raise StackError("Range completed by hedged sibling")
-                                    trk = inflight_ranges.get((cur_start, cur_end))
-                                    if trk is None or trk["done"]:
-                                        raise StackError("Range completed by hedged sibling")
-                                    trk["bytes_received"] += len(buf)
-                                    trk["last_chunk_at"] = time.monotonic()
-                                if not direct_stream:
-                                    pwrite_all(archive_fd, buf, cur_start + rel_offset)
-                                written += len(buf)
-                                mem_chunks, mem_bytes = record_chunk_written(
-                                    cur_start, buf, mem_chunks, mem_bytes
-                                )
-
-                            range_client.stream_range(mirror_url, cur_start, cur_end, size, stop_event, on_chunk)
-                            mirrors.release_success(mirror_url, expected, time.monotonic() - t0)
-                            committed_now = commit_finished_range(
-                                cur_start, cur_end, expected, written, mem_chunks, mem_bytes
-                            )
-                            if committed_now is None:
-                                release_attempt_state(written, mem_bytes)
-                            mem_chunks = None
-                            mem_bytes = 0
-                            break
-                        except BaseException as error:
-                            release_attempt_state(written, mem_bytes)
+                                    active_clients[f"retry-{worker_id}"] = range_client
+                            mirror_url = mirrors.acquire(prefer_different_from=last_failed_mirror)
+                            already_completed = False
                             with hash_cond:
-                                trk = inflight_ranges.get((cur_start, cur_end))
-                                already_done = (
-                                    (cur_start, cur_end) in claimed_winners
-                                    or trk is None
-                                    or trk["done"]
-                                )
-                            if already_done:
-                                mirrors.release_success(mirror_url, 0, 1e-3)
+                                tracker = inflight_ranges.get((cur_start, cur_end))
+                                if (cur_start, cur_end) in claimed_winners or (tracker is not None and tracker["done"]):
+                                    already_completed = True
+                                else:
+                                    started_now = time.monotonic()
+                                    if tracker is None:
+                                        inflight_ranges[(cur_start, cur_end)] = {
+                                            "started_at": started_now,
+                                            "last_chunk_at": started_now,
+                                            "bytes_received": 0,
+                                            "hedged": False,
+                                            "done": False,
+                                            "mirror": mirror_url,
+                                            "primary_client": range_client,
+                                            "hedge_client": None,
+                                        }
+                                    else:
+                                        tracker["last_chunk_at"] = started_now
+                                        tracker["bytes_received"] = 0
+                                        tracker["mirror"] = mirror_url
+                                        tracker["primary_client"] = range_client
+                            if already_completed:
+                                mirrors.release_cancel(mirror_url)
                                 break
-                            mirrors.release_failure(mirror_url)
-                            last_failed_mirror = mirror_url
-                            if not isinstance(error, StackError):
+                            written = 0
+                            mem_chunks = []
+                            mem_bytes = 0
+                            t0 = time.monotonic()
+                            try:
+                                def on_chunk(buf, rel_offset):
+                                    nonlocal written, mem_chunks, mem_bytes
+                                    with state_lock:
+                                        if (cur_start, cur_end) in claimed_winners:
+                                            raise StackError("Range completed by hedged sibling")
+                                        trk = inflight_ranges.get((cur_start, cur_end))
+                                        if trk is None or trk["done"]:
+                                            raise StackError("Range completed by hedged sibling")
+                                        trk["bytes_received"] += len(buf)
+                                        trk["last_chunk_at"] = time.monotonic()
+                                    if not direct_stream:
+                                        pwrite_all(archive_fd, buf, cur_start + rel_offset)
+                                    written += len(buf)
+                                    mem_chunks, mem_bytes = record_chunk_written(
+                                        cur_start, buf, mem_chunks, mem_bytes
+                                    )
+
+                                range_client.stream_range(mirror_url, cur_start, cur_end, size, stop_event, on_chunk)
+                                mirrors.release_success(mirror_url, expected, time.monotonic() - t0)
+                                committed_now = commit_finished_range(
+                                    cur_start, cur_end, expected, written, mem_chunks, mem_bytes
+                                )
+                                if committed_now is None:
+                                    release_attempt_state(written, mem_bytes)
+                                mem_chunks = None
+                                mem_bytes = 0
+                                break
+                            except BaseException as error:
+                                release_attempt_state(written, mem_bytes)
                                 with hash_cond:
-                                    inflight_ranges.pop((cur_start, cur_end), None)
-                                    if first_error is None:
-                                        first_error = error
-                                    stop_event.set()
-                                    hash_cond.notify_all()
-                                abort_all_clients()
-                                return
-                            if stop_event.is_set():
-                                with hash_cond:
-                                    inflight_ranges.pop((cur_start, cur_end), None)
-                                    hash_cond.notify_all()
-                                return
-                            if attempt == 5:
-                                with hash_cond:
-                                    inflight_ranges.pop((cur_start, cur_end), None)
-                                    if first_error is None:
-                                        first_error = error
-                                    stop_event.set()
-                                    hash_cond.notify_all()
-                                abort_all_clients()
-                                return
-                            log(f"Retrying range {cur_start}-{cur_end}, attempt {attempt + 1}/5")
-                            time.sleep(min(attempt * 2, 10))
+                                    trk = inflight_ranges.get((cur_start, cur_end))
+                                    already_done = (
+                                        (cur_start, cur_end) in claimed_winners
+                                        or trk is None
+                                        or trk["done"]
+                                    )
+                                if already_done:
+                                    mirrors.release_cancel(mirror_url)
+                                    break
+                                mirrors.release_failure(mirror_url)
+                                last_failed_mirror = mirror_url
+                                if not isinstance(error, StackError):
+                                    with hash_cond:
+                                        inflight_ranges.pop((cur_start, cur_end), None)
+                                        if first_error is None:
+                                            first_error = error
+                                        stop_event.set()
+                                        hash_cond.notify_all()
+                                    abort_all_clients()
+                                    return
+                                if stop_event.is_set():
+                                    with hash_cond:
+                                        inflight_ranges.pop((cur_start, cur_end), None)
+                                        hash_cond.notify_all()
+                                    return
+                                if attempt == 5:
+                                    with hash_cond:
+                                        inflight_ranges.pop((cur_start, cur_end), None)
+                                        if first_error is None:
+                                            first_error = error
+                                        stop_event.set()
+                                        hash_cond.notify_all()
+                                    abort_all_clients()
+                                    return
+                                log(f"Retrying range {cur_start}-{cur_end}, attempt {attempt + 1}/5")
+                                time.sleep(min(attempt * 2, 10))
                         finally:
                             if attempt > 1:
                                 with state_lock:
